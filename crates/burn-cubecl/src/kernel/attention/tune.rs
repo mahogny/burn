@@ -30,6 +30,17 @@ pub fn attention_autotune<R: CubeRuntime>(
         const PRIORITY_MAX: i8 = 3;
         const PRIORITY_MIN: i8 = 0;
 
+        let f16 = dtype_to_storage_type(DType::F16);
+        let blackbox_seq_q_tiles = client
+            .properties()
+            .features
+            .matmul
+            .cmma
+            .iter()
+            .filter(|config| config.a_type == f16 && config.b_type == f16)
+            .map(|config| config.m as usize)
+            .collect::<Vec<_>>();
+
         let flash_attention =
             TuneGroup::<AttentionAutotuneKey>::new("flash_attention", |_key| PRIORITY_MAX);
 
@@ -79,7 +90,7 @@ pub fn attention_autotune<R: CubeRuntime>(
         let seq_kv = 1;
         for num_planes in [2, 4, 8] {
             let name = format!("blackbox_accelerated_{num_planes}_planes_p_{seq_q}-{seq_kv}");
-            let client_accelerated = client.clone();
+            let blackbox_seq_q_tiles = blackbox_seq_q_tiles.clone();
             set = set.with(
                 Tunable::new(
                     &name,
@@ -102,27 +113,18 @@ pub fn attention_autotune<R: CubeRuntime>(
                         .map_err(|err| std::format!("{err:?}"))
                     },
                 )
-                .group(&flash_attention, move |_key| {
+                .group(&flash_attention, move |key| {
                     // The blackbox routine runs its tile matmuls on f16 fragments whatever the
                     // problem dtype is, and validates them against the `cmma` feature list, so
                     // that's what has to be available here — `mma` or `tma` support alone
                     // wouldn't let the kernel run.
-                    let f16 = dtype_to_storage_type(DType::F16);
-                    let has_accelerated = client_accelerated
-                        .properties()
-                        .features
-                        .matmul
-                        .cmma
-                        .iter()
-                        .any(|config| config.a_type == f16 && config.b_type == f16);
-
                     // Unsupported kernels keep the minimum priority rather than being
                     // discarded, so they remain a last resort and the tune plan can never end
                     // up empty.
-                    if has_accelerated {
+                    if blackbox_stage_divides_for(key.seq_q, num_planes, &blackbox_seq_q_tiles) {
                         PRIORITY_MAX
                     } else {
-                        PRIORITY_MIN
+                        -1
                     }
                 }),
             );
@@ -153,6 +155,25 @@ pub fn attention_autotune<R: CubeRuntime>(
         tunables,
         (query, key, value, mask, attn_bias, options),
     )
+}
+
+fn blackbox_stage_divides_for(seq_q: usize, num_planes: u8, seq_q_tiles: &[usize]) -> bool {
+    seq_q_tiles.iter().any(|tile_seq_q| {
+        *tile_seq_q > 0 && seq_q.is_multiple_of(*tile_seq_q * usize::from(num_planes))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blackbox_stage_divisibility_matches_registered_plane_counts() {
+        let seq_q_tiles = [8];
+
+        assert!(blackbox_stage_divides_for(32, 4, &seq_q_tiles));
+        assert!(!blackbox_stage_divides_for(2309, 2, &seq_q_tiles));
+    }
 }
 
 #[allow(clippy::type_complexity)]

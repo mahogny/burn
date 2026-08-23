@@ -36,8 +36,11 @@ const TILE_KV: usize = 64;
 ///
 /// Naive attention materializes a [seq_q, seq_kv] score matrix per head.
 /// When this exceeds the budget, flash attention is used instead.
-/// 256K elements = 1 MB for f32, fits comfortably in L2.
-const NAIVE_SCORE_BUDGET: usize = 256 * 1024;
+/// 8M elements = 32 MB for f32. This still keeps the per-head materialized score
+/// matrix bounded while avoiding the flash path for medium ViT token grids where
+/// two larger GEMMs are faster than many tiled GEMMs plus per-row online-softmax
+/// bookkeeping.
+const NAIVE_SCORE_BUDGET: usize = 8 * 1024 * 1024;
 
 /// Auto-selecting attention: picks the fastest strategy based on sequence length.
 ///
@@ -695,7 +698,7 @@ fn attention_naive_impl<T>(
     options: AttentionModuleOptions,
 ) -> FlexTensor
 where
-    T: FlashGemm + burn_backend::Element,
+    T: FlashGemm + burn_backend::Element + Send + Sync,
 {
     if let Some(softcap) = options.softcap {
         assert!(softcap > 0.0, "softcap must be positive, got {softcap}");
@@ -773,7 +776,6 @@ where
         .unwrap_or((0, 0));
 
     let mut output = vec![T::zero(); batch * heads * seq_q * val_dim];
-    let mut scores = vec![T::zero(); seq_q * seq_kv];
 
     let q_head_stride = seq_q * head_dim;
     let q_batch_stride = heads * q_head_stride;
@@ -795,6 +797,47 @@ where
         val_dim,
     };
 
+    #[cfg(feature = "rayon")]
+    if batch * heads > 1 && batch * heads * seq_q * seq_kv >= crate::ops::PARALLEL_THRESHOLD {
+        use rayon::prelude::*;
+
+        output
+            .par_chunks_mut(o_head_stride)
+            .enumerate()
+            .for_each(|(pair, out)| {
+                let b = pair / heads;
+                let h = pair % heads;
+                let kv_h = h / q_per_kv;
+                let q_off = b * q_batch_stride + h * q_head_stride;
+                let k_off = b * k_batch_stride + kv_h * k_head_stride;
+                let v_off = b * v_batch_stride + kv_h * v_head_stride;
+                let mask_off = b * mask_batch_step + h * mask_head_step;
+                let bias_off = b * bias_batch_step + h * bias_head_step;
+                let mut scores = vec![T::zero(); seq_q * seq_kv];
+
+                naive_attention_head(
+                    &q_data[q_off..q_off + q_head_stride],
+                    &k_data[k_off..k_off + k_head_stride],
+                    &v_data[v_off..v_off + v_head_stride],
+                    out,
+                    &mut scores,
+                    &params,
+                    (
+                        mask_data.map(|m| &m[mask_off..mask_off + mask_tile_len]),
+                        bias_data.map(|b| &b[bias_off..bias_off + mask_tile_len]),
+                    ),
+                );
+            });
+
+        let shape = burn_std::Shape::from(vec![batch, heads, seq_q, val_dim]);
+        return FlexTensor::new(
+            Bytes::from_elems(output),
+            Layout::contiguous(shape),
+            T::dtype(),
+        );
+    }
+
+    let mut scores = vec![T::zero(); seq_q * seq_kv];
     for b in 0..batch {
         for h in 0..heads {
             // Map query head `h` to its shared K/V head (GQA/MQA).
