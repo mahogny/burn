@@ -26,10 +26,10 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use burn_backend::DType;
-use burn_backend::ops::ConvOptions;
 use burn_backend::ops::conv::calculate_conv_output_size;
-use burn_std::{Bytes, Shape, f16};
+use burn_backend::ops::ConvOptions;
+use burn_backend::DType;
+use burn_std::{f16, Bytes, Shape};
 
 use crate::{FlexTensor, Layout};
 
@@ -314,39 +314,13 @@ fn conv3d_impl<
         }
     }
 
-    // Convert input to NHWC layout for cache-friendly access in im2col.
-    // Loop order (c innermost, spatial outer) is intentional: on aarch64
-    // M3 Max, strided loads + contiguous stores beat the inverse by
-    // 10-35% per layer. Load prefetchers outrun the store write buffer.
-    let nhwc_stride = (
-        in_d * in_h * in_w * channels_in,
-        in_h * in_w * channels_in,
-        in_w * channels_in,
-        channels_in,
+    let x_stride = (
+        channels_in * in_d * in_h * in_w,
+        in_d * in_h * in_w,
+        in_h * in_w,
+        in_w,
         1,
     );
-    let mut x_nhwc = vec![zero; batch_size * in_d * in_h * in_w * channels_in];
-    for b in 0..batch_size {
-        for d in 0..in_d {
-            for h in 0..in_h {
-                for w in 0..in_w {
-                    for c in 0..channels_in {
-                        let src_idx = b * channels_in * in_d * in_h * in_w
-                            + c * in_d * in_h * in_w
-                            + d * in_h * in_w
-                            + h * in_w
-                            + w;
-                        let dst_idx = b * nhwc_stride.0
-                            + d * nhwc_stride.1
-                            + h * nhwc_stride.2
-                            + w * nhwc_stride.3
-                            + c;
-                        x_nhwc[dst_idx] = x_data[src_idx];
-                    }
-                }
-            }
-        }
-    }
 
     // Use tiled parallel execution
     let output = {
@@ -374,7 +348,7 @@ fn conv3d_impl<
 
                         im2col_3d_tile(
                             &mut col_tile,
-                            &x_nhwc,
+                            x_data,
                             tile_start,
                             tile_end,
                             out_h,
@@ -398,7 +372,7 @@ fn conv3d_impl<
                             col_len,
                             b,
                             in_c_start,
-                            nhwc_stride,
+                            x_stride,
                         );
 
                         // Get weight slice for this group
@@ -455,7 +429,7 @@ fn conv3d_impl<
 
                         im2col_3d_tile(
                             &mut col_tile,
-                            &x_nhwc,
+                            x_data,
                             tile_start,
                             tile_end,
                             out_h,
@@ -479,7 +453,7 @@ fn conv3d_impl<
                             col_len,
                             b,
                             in_c_start,
-                            nhwc_stride,
+                            x_stride,
                         );
 
                         // Get weight slice for this group
@@ -541,7 +515,7 @@ fn conv3d_impl<
 #[allow(clippy::too_many_arguments)]
 fn im2col_3d_tile<T: bytemuck::Pod + Copy>(
     col_tile: &mut [T],
-    x_nhwc: &[T],
+    x_data: &[T],
     tile_start: usize,
     tile_end: usize,
     out_h: usize,
@@ -565,7 +539,7 @@ fn im2col_3d_tile<T: bytemuck::Pod + Copy>(
     col_len: usize,
     b: usize,
     in_c_start: usize,
-    nhwc_stride: (usize, usize, usize, usize, usize),
+    x_stride: (usize, usize, usize, usize, usize),
 ) {
     for (local_idx, global_idx) in (tile_start..tile_end).enumerate() {
         let out_d_idx = global_idx / (out_h * out_w);
@@ -591,13 +565,13 @@ fn im2col_3d_tile<T: bytemuck::Pod + Copy>(
                         let id = id as usize;
                         let ih = ih as usize;
                         let iw = iw as usize;
-                        let inp_base = b * nhwc_stride.0
-                            + id * nhwc_stride.1
-                            + ih * nhwc_stride.2
-                            + iw * nhwc_stride.3
-                            + in_c_start;
                         for c in 0..channels_per_group {
-                            col_tile[local_idx * col_len + col_offset] = x_nhwc[inp_base + c];
+                            let inp_idx = b * x_stride.0
+                                + (in_c_start + c) * x_stride.1
+                                + id * x_stride.2
+                                + ih * x_stride.3
+                                + iw * x_stride.4;
+                            col_tile[local_idx * col_len + col_offset] = x_data[inp_idx];
                             col_offset += 1;
                         }
                     } else {
