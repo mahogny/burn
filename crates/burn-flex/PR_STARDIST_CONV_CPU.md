@@ -110,6 +110,7 @@ Recorded baseline from the fixture summary:
 | Rust Burn CPU before fix | `0.4559s` |
 | Rust Burn CPU after fix | `0.3108s` |
 | Rust Burn CPU after fix, confirmation run | `0.3159s` |
+| Rust Burn CPU after push, confirmation run | `0.3097s` |
 
 Correctness from the same benchmark:
 
@@ -148,6 +149,27 @@ Results:
 ```text
 cargo check: passed
 blockflow_segment: 20 passed; 0 failed
+```
+
+Fresh validation after pushing `mahogny/burn` commit
+`ed3ba37973d2d55a3acad0979b33b2525fe4fd88`:
+
+```bash
+cargo +1.98.0 run --release --features burn --example bench_burn_real_data -- \
+  2d .tmp/bench_original_real_2d.npz
+```
+
+Result:
+
+```text
+raw_inference_seconds: 0.309729954
+predict_sparse_seconds: 0.298563025
+postprocess_seconds: 0.047925429
+labels mismatches: 0
+raw_prob max_abs: 0.000001013
+raw_dist max_abs: 0.000022888
+sparse_points max_abs: 0
+points max_abs: 0
 ```
 
 ## Notes for Review
