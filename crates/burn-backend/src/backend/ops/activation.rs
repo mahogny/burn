@@ -165,6 +165,27 @@ pub trait ActivationOps<B: Backend> {
         B::float_mul(value, grad)
     }
 
+    /// Applies the SiLU (swish) activation function.
+    fn silu(tensor: FloatTensor<B>) -> FloatTensor<B> {
+        B::float_mul(tensor.clone(), Self::sigmoid(tensor))
+    }
+
+    /// Applies the SiLU backward pass using the forward input.
+    fn silu_backward(input: FloatTensor<B>, grad: FloatTensor<B>) -> FloatTensor<B> {
+        let sigmoid = Self::sigmoid(input.clone());
+        let derivative = B::float_add(
+            sigmoid.clone(),
+            B::float_mul(
+                input,
+                B::float_mul(
+                    sigmoid.clone(),
+                    B::float_add_scalar(B::float_neg(sigmoid), 1.0.into()),
+                ),
+            ),
+        );
+        B::float_mul(derivative, grad)
+    }
+
     /// Applies the hard Sigmoid activation function.
     ///
     /// # Arguments
@@ -273,6 +294,26 @@ pub trait ActivationOps<B: Backend> {
         let shifted = B::float_sub(tensor, max);
         let log_sum_exp = B::float_log(B::float_sum_dim(B::float_exp(shifted.clone()), dim));
         B::float_sub(shifted, log_sum_exp)
+    }
+
+    /// Backward pass for softmax, expressed in terms of backend tensor ops.
+    fn softmax_backward(
+        output: FloatTensor<B>,
+        grad: FloatTensor<B>,
+        dim: usize,
+    ) -> FloatTensor<B> {
+        let projected = B::float_sum_dim(B::float_mul(grad.clone(), output.clone()), dim);
+        B::float_mul(output, B::float_sub(grad, projected))
+    }
+
+    /// Backward pass for log-softmax, expressed in terms of backend tensor ops.
+    fn log_softmax_backward(
+        output: FloatTensor<B>,
+        grad: FloatTensor<B>,
+        dim: usize,
+    ) -> FloatTensor<B> {
+        let sum = B::float_sum_dim(grad.clone(), dim);
+        B::float_sub(grad, B::float_mul(B::float_exp(output), sum))
     }
 
     /// Applies the softmin function along the given dimension.

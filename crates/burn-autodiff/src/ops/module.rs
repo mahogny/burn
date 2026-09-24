@@ -18,6 +18,213 @@ use burn_std::{IntDType, Slice};
 use super::OpsKind;
 
 impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B, C> {
+    fn batch_norm_training(
+        x: AutodiffTensor<B>,
+        gamma: AutodiffTensor<B>,
+        beta: AutodiffTensor<B>,
+        epsilon: f64,
+    ) -> BatchNormTraining<Self> {
+        #[derive(Debug)]
+        struct BatchNormTrain;
+
+        impl<B: Backend> Backward<B, 3> for BatchNormTrain {
+            type State = (
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+            );
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 3>,
+                grads: &mut Gradients,
+                _checkpointer: &mut Checkpointer,
+            ) {
+                let [node_x, node_gamma, node_beta] = ops.parents;
+                let grad = grads.consume::<B>(&ops.node);
+                let (x, gamma, mean, inv_std) = ops.state;
+                let backward = B::batch_norm_backward(x, gamma, grad, mean, inv_std);
+                if let Some(node) = node_x {
+                    grads.register::<B>(node.id, backward.x_grad);
+                }
+                if let Some(node) = node_gamma {
+                    grads.register::<B>(node.id, backward.gamma_grad);
+                }
+                if let Some(node) = node_beta {
+                    grads.register::<B>(node.id, backward.beta_grad);
+                }
+            }
+        }
+
+        let forward = B::batch_norm_training(
+            x.primitive.clone(),
+            gamma.primitive.clone(),
+            beta.primitive.clone(),
+            epsilon,
+        );
+        let mean = forward.mean.clone();
+        let inv_std = forward.inv_std.clone();
+        let output = match BatchNormTrain
+            .prepare::<C>([x.node.clone(), gamma.node.clone(), beta.node.clone()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(prep) => prep.finish(
+                (x.primitive, gamma.primitive, forward.mean, forward.inv_std),
+                forward.output,
+            ),
+            OpsKind::UnTracked(prep) => prep.finish(forward.output),
+        };
+        BatchNormTraining::new(
+            output,
+            AutodiffTensor::new(mean),
+            AutodiffTensor::new(inv_std),
+        )
+    }
+
+    fn batch_norm_backward(
+        _x: AutodiffTensor<B>,
+        _gamma: AutodiffTensor<B>,
+        _output_grad: AutodiffTensor<B>,
+        _mean: AutodiffTensor<B>,
+        _inv_std: AutodiffTensor<B>,
+    ) -> BatchNormBackward<Self> {
+        panic!("Can't differentiate batch normalization backward.");
+    }
+
+    fn batch_norm(
+        x: AutodiffTensor<B>,
+        gamma: AutodiffTensor<B>,
+        beta: AutodiffTensor<B>,
+        mean: AutodiffTensor<B>,
+        variance: AutodiffTensor<B>,
+        epsilon: f64,
+    ) -> AutodiffTensor<B> {
+        #[derive(Debug)]
+        struct BatchNorm;
+
+        impl<B: Backend> Backward<B, 5> for BatchNorm {
+            type State = (
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                f64,
+            );
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 5>,
+                grads: &mut Gradients,
+                _checkpointer: &mut Checkpointer,
+            ) {
+                let [node_x, node_gamma, node_beta, node_mean, node_variance] = ops.parents;
+                let grad = grads.consume::<B>(&ops.node);
+                let (x, gamma, mean, variance, epsilon) = ops.state;
+                let shape = x.shape();
+                let batch = shape[0];
+                let channels = shape[1];
+                let spatial = shape.num_elements() / (batch * channels);
+                let original_shape = shape.clone();
+                let shape_3d = burn_backend::Shape::new([batch, channels, spatial]);
+                let channel_shape = burn_backend::Shape::new([1, channels, 1]);
+                let x = B::float_reshape(x, shape_3d.clone());
+                let grad = B::float_reshape(grad, shape_3d);
+                let gamma = B::float_reshape(gamma, channel_shape.clone());
+                let mean = B::float_reshape(mean, channel_shape.clone());
+                let variance = B::float_reshape(variance, channel_shape);
+                let centered = B::float_sub(x, mean);
+                let inv_std = B::float_powf_scalar(
+                    B::float_add_scalar(variance, epsilon.into()),
+                    (-0.5).into(),
+                );
+                let grad_scaled = B::float_mul(grad.clone(), gamma);
+
+                if let Some(node) = node_x {
+                    let value = B::float_mul(grad_scaled.clone(), inv_std.clone());
+                    grads.register::<B>(node.id, B::float_reshape(value, original_shape));
+                }
+                if let Some(node) = node_gamma {
+                    let value = B::float_mul(
+                        grad.clone(),
+                        B::float_mul(centered.clone(), inv_std.clone()),
+                    );
+                    let value = B::float_sum_dim(B::float_sum_dim(value, 0), 2);
+                    grads.register::<B>(
+                        node.id,
+                        B::float_reshape(value, burn_backend::Shape::new([channels])),
+                    );
+                }
+                if let Some(node) = node_beta {
+                    let value = B::float_sum_dim(B::float_sum_dim(grad, 0), 2);
+                    grads.register::<B>(
+                        node.id,
+                        B::float_reshape(value, burn_backend::Shape::new([channels])),
+                    );
+                }
+                if let Some(node) = node_mean {
+                    let value = B::float_neg(B::float_mul(grad_scaled.clone(), inv_std.clone()));
+                    let value = B::float_sum_dim(B::float_sum_dim(value, 0), 2);
+                    grads.register::<B>(
+                        node.id,
+                        B::float_reshape(value, burn_backend::Shape::new([channels])),
+                    );
+                }
+                if let Some(node) = node_variance {
+                    let inv_std_cubed = B::float_powf_scalar(inv_std, 3.0.into());
+                    let value = B::float_mul_scalar(
+                        B::float_mul(B::float_mul(grad_scaled, centered), inv_std_cubed),
+                        (-0.5).into(),
+                    );
+                    let value = B::float_sum_dim(B::float_sum_dim(value, 0), 2);
+                    grads.register::<B>(
+                        node.id,
+                        B::float_reshape(value, burn_backend::Shape::new([channels])),
+                    );
+                }
+            }
+        }
+
+        match BatchNorm
+            .prepare::<C>([
+                x.node.clone(),
+                gamma.node.clone(),
+                beta.node.clone(),
+                mean.node.clone(),
+                variance.node.clone(),
+            ])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(prep) => prep.finish(
+                (
+                    x.primitive.clone(),
+                    gamma.primitive.clone(),
+                    mean.primitive.clone(),
+                    variance.primitive.clone(),
+                    epsilon,
+                ),
+                B::batch_norm(
+                    x.primitive,
+                    gamma.primitive,
+                    beta.primitive,
+                    mean.primitive,
+                    variance.primitive,
+                    epsilon,
+                ),
+            ),
+            OpsKind::UnTracked(prep) => prep.finish(B::batch_norm(
+                x.primitive,
+                gamma.primitive,
+                beta.primitive,
+                mean.primitive,
+                variance.primitive,
+                epsilon,
+            )),
+        }
+    }
+
     fn embedding(weights: AutodiffTensor<B>, indices: IntTensor<B>) -> AutodiffTensor<B> {
         #[derive(Debug)]
         struct Embedding;
@@ -481,23 +688,15 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                     checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(weight_state);
                 let bias = checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(bias_state);
 
+                let backward = B::conv2d_backward(x, weight, Some(bias), grad, options);
                 if let Some(node) = node_x {
-                    let grad = B::conv2d_x_backward(
-                        x.clone(),
-                        weight.clone(),
-                        grad.clone(),
-                        options.clone(),
-                    );
-                    grads.register::<B>(node.id, grad)
+                    grads.register::<B>(node.id, backward.x_grad)
                 }
                 if let Some(node) = node_weight {
-                    let grad =
-                        B::conv2d_weight_backward(x.clone(), weight.clone(), grad.clone(), options);
-                    grads.register::<B>(node.id, grad)
+                    grads.register::<B>(node.id, backward.weights_grad)
                 }
                 if let Some(node) = node_bias {
-                    let grad = B::conv2d_bias_backward(x, bias, grad);
-                    grads.register::<B>(node.id, grad)
+                    grads.register::<B>(node.id, backward.bias_grad.unwrap())
                 }
             }
         }
@@ -519,18 +718,12 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                 let weight =
                     checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(weight_state);
 
+                let backward = B::conv2d_backward(x, weight, None, grad, options);
                 if let Some(node) = node_x {
-                    let grad = B::conv2d_x_backward(
-                        x.clone(),
-                        weight.clone(),
-                        grad.clone(),
-                        options.clone(),
-                    );
-                    grads.register::<B>(node.id, grad)
+                    grads.register::<B>(node.id, backward.x_grad)
                 }
                 if let Some(node) = node_weight {
-                    let grad = B::conv2d_weight_backward(x, weight, grad, options);
-                    grads.register::<B>(node.id, grad)
+                    grads.register::<B>(node.id, backward.weights_grad)
                 }
             }
         }

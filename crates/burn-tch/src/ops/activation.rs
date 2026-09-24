@@ -24,6 +24,14 @@ impl ActivationOps<Self> for LibTorch {
         tensor.unary_ops(|mut tensor| tensor.sigmoid_(), |tensor| tensor.sigmoid())
     }
 
+    fn silu(tensor: TchTensor) -> TchTensor {
+        tensor.unary_ops(|mut tensor| tensor.silu_(), |tensor| tensor.silu())
+    }
+
+    fn silu_backward(input: TchTensor, grad: TchTensor) -> TchTensor {
+        TchTensor::new(grad.tensor.silu_backward(&input.tensor))
+    }
+
     fn log_sigmoid(tensor: TchTensor) -> TchTensor {
         // NOTE: we don't override log_sigmoid_backward because Torch has a special backward
         // formula that uses a buffer with computed values from the forward pass

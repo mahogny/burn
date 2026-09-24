@@ -35,6 +35,14 @@ impl ActivationOps<Self> for Dispatch {
         binary_float!((output, float), (grad, float), |output, grad| B::sigmoid_backward(output, grad) => Float)
     }
 
+    fn silu(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
+        unary_float!(tensor, float, |tensor| B::silu(tensor) => Float)
+    }
+
+    fn silu_backward(input: FloatTensor<Self>, grad: FloatTensor<Self>) -> FloatTensor<Self> {
+        binary_float!((input, float), (grad, float), |input, grad| B::silu_backward(input, grad) => Float)
+    }
+
     fn hard_sigmoid(tensor: FloatTensor<Self>, alpha: Scalar, beta: Scalar) -> FloatTensor<Self> {
         unary_float!(tensor, float, |tensor| B::hard_sigmoid(tensor, alpha, beta) => Float)
     }
@@ -43,8 +51,24 @@ impl ActivationOps<Self> for Dispatch {
         unary_float!(tensor, float, |tensor| B::softmax(tensor, dim) => Float)
     }
 
+    fn softmax_backward(
+        output: FloatTensor<Self>,
+        grad: FloatTensor<Self>,
+        dim: usize,
+    ) -> FloatTensor<Self> {
+        binary_float!((output, float), (grad, float), |output, grad| B::softmax_backward(output, grad, dim) => Float)
+    }
+
     fn log_softmax(tensor: FloatTensor<Self>, dim: usize) -> FloatTensor<Self> {
         unary_float!(tensor, float, |tensor| B::log_softmax(tensor, dim) => Float)
+    }
+
+    fn log_softmax_backward(
+        output: FloatTensor<Self>,
+        grad: FloatTensor<Self>,
+        dim: usize,
+    ) -> FloatTensor<Self> {
+        binary_float!((output, float), (grad, float), |output, grad| B::log_softmax_backward(output, grad, dim) => Float)
     }
 
     fn softmin(tensor: FloatTensor<Self>, dim: usize) -> FloatTensor<Self> {

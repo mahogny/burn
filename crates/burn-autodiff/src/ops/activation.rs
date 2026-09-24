@@ -127,6 +127,153 @@ impl<B: Backend, C: CheckpointStrategy> ActivationOps<Autodiff<B, C>> for Autodi
         }
     }
 
+    fn silu(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct Silu;
+
+        retro_unary!(RetroSilu, B::silu);
+
+        impl<B: Backend> Backward<B, 1> for Silu {
+            type State = NodeId;
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 1>,
+                grads: &mut Gradients,
+                checkpointer: &mut Checkpointer,
+            ) {
+                let input = checkpointer.retrieve_node_output(ops.state);
+                unary::<B, _>(ops.parents, ops.node, grads, |grad| {
+                    B::silu_backward(input, grad)
+                });
+            }
+        }
+
+        match Silu
+            .prepare::<C>([tensor.node.clone()])
+            .memory_bound()
+            .retro_forward(RetroSilu::<B>::new(tensor.node.id))
+            .parents([&tensor])
+            .stateful()
+        {
+            OpsKind::Tracked(mut prep) => {
+                let state = prep.checkpoint(&tensor);
+                prep.finish(state, B::silu(tensor.primitive))
+            }
+            OpsKind::UnTracked(prep) => prep.finish(B::silu(tensor.primitive)),
+        }
+    }
+
+    fn softmax(tensor: FloatTensor<Self>, dim: usize) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct Softmax;
+
+        #[derive(Debug)]
+        struct RetroSoftmax<B: Backend> {
+            input_id: NodeId,
+            dim: usize,
+            _backend: PhantomData<B>,
+        }
+
+        impl<B: Backend> RetroForward for RetroSoftmax<B> {
+            fn forward(&self, states: &mut BackwardStates, out_node: NodeId) {
+                let input = states.get_state::<B::FloatTensorPrimitive>(&self.input_id);
+                states.save(out_node, B::softmax(input, self.dim));
+            }
+        }
+
+        impl<B: Backend> Backward<B, 1> for Softmax {
+            type State = (NodeId, usize);
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 1>,
+                grads: &mut Gradients,
+                checkpointer: &mut Checkpointer,
+            ) {
+                let (input_id, dim) = ops.state;
+                let input = checkpointer.retrieve_node_output(input_id);
+                let output = B::softmax(input, dim);
+                unary::<B, _>(ops.parents, ops.node, grads, |grad| {
+                    B::softmax_backward(output, grad, dim)
+                });
+            }
+        }
+
+        match Softmax
+            .prepare::<C>([tensor.node.clone()])
+            .memory_bound()
+            .retro_forward(RetroSoftmax::<B> {
+                input_id: tensor.node.id,
+                dim,
+                _backend: PhantomData,
+            })
+            .parents([&tensor])
+            .stateful()
+        {
+            OpsKind::Tracked(mut prep) => {
+                let input_id = prep.checkpoint(&tensor);
+                prep.finish((input_id, dim), B::softmax(tensor.primitive, dim))
+            }
+            OpsKind::UnTracked(prep) => prep.finish(B::softmax(tensor.primitive, dim)),
+        }
+    }
+
+    fn log_softmax(tensor: FloatTensor<Self>, dim: usize) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct LogSoftmax;
+
+        #[derive(Debug)]
+        struct RetroLogSoftmax<B: Backend> {
+            input_id: NodeId,
+            dim: usize,
+            _backend: PhantomData<B>,
+        }
+
+        impl<B: Backend> RetroForward for RetroLogSoftmax<B> {
+            fn forward(&self, states: &mut BackwardStates, out_node: NodeId) {
+                let input = states.get_state::<B::FloatTensorPrimitive>(&self.input_id);
+                states.save(out_node, B::log_softmax(input, self.dim));
+            }
+        }
+
+        impl<B: Backend> Backward<B, 1> for LogSoftmax {
+            type State = (NodeId, usize);
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 1>,
+                grads: &mut Gradients,
+                checkpointer: &mut Checkpointer,
+            ) {
+                let (input_id, dim) = ops.state;
+                let input = checkpointer.retrieve_node_output(input_id);
+                let output = B::log_softmax(input, dim);
+                unary::<B, _>(ops.parents, ops.node, grads, |grad| {
+                    B::log_softmax_backward(output, grad, dim)
+                });
+            }
+        }
+
+        match LogSoftmax
+            .prepare::<C>([tensor.node.clone()])
+            .memory_bound()
+            .retro_forward(RetroLogSoftmax::<B> {
+                input_id: tensor.node.id,
+                dim,
+                _backend: PhantomData,
+            })
+            .parents([&tensor])
+            .stateful()
+        {
+            OpsKind::Tracked(mut prep) => {
+                let input_id = prep.checkpoint(&tensor);
+                prep.finish((input_id, dim), B::log_softmax(tensor.primitive, dim))
+            }
+            OpsKind::UnTracked(prep) => prep.finish(B::log_softmax(tensor.primitive, dim)),
+        }
+    }
+
     fn log_sigmoid(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
         #[derive(Debug)]
         struct LogSigmoid;

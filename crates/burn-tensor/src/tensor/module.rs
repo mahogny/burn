@@ -11,6 +11,27 @@ use crate::{
     },
 };
 
+/// Applies training batch normalization and returns `(output, mean, inv_std)`.
+pub fn batch_norm_training<const D: usize>(
+    input: Tensor<D>,
+    gamma: Tensor<1>,
+    beta: Tensor<1>,
+    epsilon: f64,
+) -> (Tensor<D>, Tensor<1>, Tensor<1>) {
+    assert!(D >= 2, "batch norm requires an input rank of at least 2");
+    let result = Dispatch::batch_norm_training(
+        input.primitive.into_float(),
+        gamma.primitive.into_float(),
+        beta.primitive.into_float(),
+        epsilon,
+    );
+    (
+        Tensor::new(BridgeTensor::float(result.output)),
+        Tensor::new(BridgeTensor::float(result.mean)),
+        Tensor::new(BridgeTensor::float(result.inv_std)),
+    )
+}
+
 /// Applies batch normalization using explicitly supplied channel statistics.
 ///
 /// `input` has shape `[batch, channels, ...]`; `gamma`, `beta`, `mean`, and

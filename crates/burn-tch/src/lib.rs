@@ -6,6 +6,7 @@
 
 mod backend;
 mod element;
+mod native_ops;
 mod ops;
 mod tensor;
 

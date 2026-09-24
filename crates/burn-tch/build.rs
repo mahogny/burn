@@ -92,9 +92,16 @@ impl SystemInfo {
             }
         } else {
             let libtorch = Self::prepare_libtorch_dir(os)?;
+            // torch-sys exports DEP_TCH_LIBTORCH_LIB as the library directory,
+            // while LIBTORCH normally names the installation root.
+            let libtorch_root = if libtorch.ends_with("lib") {
+                libtorch.parent().unwrap_or(&libtorch).to_path_buf()
+            } else {
+                libtorch.clone()
+            };
             let includes = env_var_rerun("LIBTORCH_INCLUDE")
                 .map(PathBuf::from)
-                .unwrap_or_else(|_| libtorch.clone());
+                .unwrap_or(libtorch_root);
             let lib = env_var_rerun("LIBTORCH_LIB")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| libtorch.clone());
@@ -145,6 +152,7 @@ impl SystemInfo {
             "src/cuda_hack/fake_cuda_dependency.cpp"
         };
         println!("cargo:rerun-if-changed={cuda_dependency}");
+        println!("cargo:rerun-if-changed=src/native_ops.cpp");
 
         match self.os {
             Os::Linux | Os::Macos => {
@@ -156,7 +164,7 @@ impl SystemInfo {
                     .flag(format!("-Wl,-rpath={}", self.libtorch_lib_dir.display()))
                     .flag("-std=c++17")
                     .flag(format!("-D_GLIBCXX_USE_CXX11_ABI={}", self.cxx11_abi))
-                    .files(&[cuda_dependency])
+                    .files(&[cuda_dependency, "src/native_ops.cpp"])
                     .compile("burn-tch");
             }
             Os::Windows => {

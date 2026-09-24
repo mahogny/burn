@@ -1,8 +1,9 @@
 use burn_backend::{
     IntDType,
     ops::{
-        DeformConv2dBackward, MaxPool1dBackward, MaxPool1dWithIndices, MaxPool2dBackward,
-        MaxPool2dWithIndices, ModuleOps,
+        BatchNormBackward, BatchNormTraining, Conv2dBackward, DeformConv2dBackward,
+        MaxPool1dBackward, MaxPool1dWithIndices, MaxPool2dBackward, MaxPool2dWithIndices,
+        ModuleOps,
     },
     tensor::{FloatTensor, IntTensor},
 };
@@ -10,6 +11,41 @@ use burn_backend::{
 use crate::Dispatch;
 
 impl ModuleOps<Self> for Dispatch {
+    fn batch_norm_training(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        epsilon: f64,
+    ) -> BatchNormTraining<Self> {
+        let (output, mean, inv_std) = multi_op!(
+            inputs[(x, float), (gamma, float), (beta, float)],
+            outputs[(output, Float), (mean, Float), (inv_std, Float)],
+            {
+                let result = B::batch_norm_training(x, gamma, beta, epsilon);
+                (result.output, result.mean, result.inv_std)
+            }
+        );
+        BatchNormTraining::new(output, mean, inv_std)
+    }
+
+    fn batch_norm_backward(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        output_grad: FloatTensor<Self>,
+        mean: FloatTensor<Self>,
+        inv_std: FloatTensor<Self>,
+    ) -> BatchNormBackward<Self> {
+        let (x_grad, gamma_grad, beta_grad) = multi_op!(
+            inputs[(x, float), (gamma, float), (output_grad, float), (mean, float), (inv_std, float)],
+            outputs[(x_grad, Float), (gamma_grad, Float), (beta_grad, Float)],
+            {
+                let result = B::batch_norm_backward(x, gamma, output_grad, mean, inv_std);
+                (result.x_grad, result.gamma_grad, result.beta_grad)
+            }
+        );
+        BatchNormBackward::new(x_grad, gamma_grad, beta_grad)
+    }
+
     fn batch_norm(
         x: FloatTensor<Self>,
         gamma: FloatTensor<Self>,
@@ -37,6 +73,26 @@ impl ModuleOps<Self> for Dispatch {
             => Float,
             B::conv2d(x, weight, bias, options)
         )
+    }
+
+    fn conv2d_backward(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        bias: Option<FloatTensor<Self>>,
+        output_grad: FloatTensor<Self>,
+        options: burn_backend::ops::ConvOptions<2>,
+    ) -> Conv2dBackward<Self> {
+        let (x_grad, weights_grad, bias_grad) = multi_op!(
+            inputs[(x, float), (weight, float), (output_grad, float)],
+            opt_inputs[(bias, float)],
+            outputs[(x_grad, Float), (weights_grad, Float)],
+            opt_outputs[bias_grad],
+            {
+                let result = B::conv2d_backward(x, weight, bias, output_grad, options);
+                (result.x_grad, result.weights_grad, result.bias_grad)
+            }
+        );
+        Conv2dBackward::new(x_grad, weights_grad, bias_grad)
     }
 
     fn deform_conv2d(

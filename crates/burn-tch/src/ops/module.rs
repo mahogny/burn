@@ -2,14 +2,58 @@ use crate::{IntoKind, LibTorch, TchTensor};
 use burn_backend::{
     IntDType, TensorMetadata,
     ops::{
-        AttentionModuleOptions, ConvOptions, ConvTransposeOptions, DeformConv2dBackward,
-        DeformConvOptions, InterpolateMode, InterpolateOptions, MaxPool1dWithIndices,
-        MaxPool2dBackward, MaxPool2dWithIndices, ModuleOps, attention::attention_fallback,
+        AttentionModuleOptions, BatchNormBackward, BatchNormTraining, Conv2dBackward, ConvOptions,
+        ConvTransposeOptions, DeformConv2dBackward, DeformConvOptions, InterpolateMode,
+        InterpolateOptions, MaxPool1dWithIndices, MaxPool2dBackward, MaxPool2dWithIndices,
+        ModuleOps, attention::attention_fallback,
     },
     tensor::{FloatTensor, IntTensor},
 };
 
 impl ModuleOps<Self> for LibTorch {
+    fn batch_norm_training(
+        x: TchTensor,
+        gamma: TchTensor,
+        beta: TchTensor,
+        epsilon: f64,
+    ) -> BatchNormTraining<Self> {
+        let (output, mean, inv_std) =
+            crate::native_ops::batch_norm_training(x, gamma, beta, epsilon);
+        BatchNormTraining::new(output, mean, inv_std)
+    }
+
+    fn batch_norm_backward(
+        x: TchTensor,
+        gamma: TchTensor,
+        output_grad: TchTensor,
+        mean: TchTensor,
+        inv_std: TchTensor,
+    ) -> BatchNormBackward<Self> {
+        let (x_grad, gamma_grad, beta_grad) =
+            crate::native_ops::batch_norm_backward(x, gamma, output_grad, mean, inv_std);
+        BatchNormBackward::new(x_grad, gamma_grad, beta_grad)
+    }
+
+    fn batch_norm(
+        x: TchTensor,
+        gamma: TchTensor,
+        beta: TchTensor,
+        mean: TchTensor,
+        variance: TchTensor,
+        epsilon: f64,
+    ) -> TchTensor {
+        TchTensor::new(x.tensor.batch_norm(
+            Some(&gamma.tensor),
+            Some(&beta.tensor),
+            Some(&mean.tensor),
+            Some(&variance.tensor),
+            false,
+            0.0,
+            epsilon,
+            true,
+        ))
+    }
+
     fn embedding(weights: TchTensor, indices: TchTensor) -> TchTensor {
         // Workaround for MPS "Placeholder storage has not been allocated" error.
         // See: https://github.com/pytorch/pytorch/issues/123995
@@ -96,6 +140,27 @@ impl ModuleOps<Self> for LibTorch {
         );
 
         TchTensor::new(tensor)
+    }
+
+    fn conv2d_backward(
+        x: TchTensor,
+        weight: TchTensor,
+        bias: Option<TchTensor>,
+        output_grad: TchTensor,
+        options: ConvOptions<2>,
+    ) -> Conv2dBackward<Self> {
+        let with_bias = bias.is_some();
+        let (x_grad, weights_grad, bias_grad) = crate::native_ops::convolution_backward(
+            x,
+            weight,
+            output_grad,
+            options.stride,
+            options.padding,
+            options.dilation,
+            options.groups,
+            with_bias,
+        );
+        Conv2dBackward::new(x_grad, weights_grad, bias_grad)
     }
 
     fn conv3d(

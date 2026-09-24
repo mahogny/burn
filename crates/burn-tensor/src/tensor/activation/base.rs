@@ -353,7 +353,7 @@ $$
 )]
 #[cfg_attr(not(doc), doc = "`SiLU(x) = x * sigmoid(x) = x / (1 + exp(-x))`")]
 pub fn silu<const D: usize>(tensor: Tensor<D>) -> Tensor<D> {
-    tensor.clone().mul(sigmoid(tensor))
+    Tensor::new(silu_impl(tensor.primitive))
 }
 
 /// Applies the hard swish function element-wise.
@@ -686,6 +686,10 @@ fn log_softmax_impl(p: BridgeTensor, dim: usize) -> BridgeTensor {
 
 fn sigmoid_impl(p: BridgeTensor) -> BridgeTensor {
     BridgeTensor::float(Dispatch::sigmoid(p.into_float()))
+}
+
+fn silu_impl(p: BridgeTensor) -> BridgeTensor {
+    BridgeTensor::float(Dispatch::silu(p.into_float()))
 }
 
 fn hard_sigmoid_impl(p: BridgeTensor, alpha: f64, beta: f64) -> BridgeTensor {

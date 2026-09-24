@@ -95,8 +95,110 @@ pub struct InterpolateBackward<B: Backend> {
     pub x_grad: FloatTensor<B>,
 }
 
+/// Batch normalization output and saved training statistics.
+#[derive(new)]
+pub struct BatchNormTraining<B: Backend> {
+    /// Normalized output.
+    pub output: FloatTensor<B>,
+    /// Per-channel batch mean.
+    pub mean: FloatTensor<B>,
+    /// Per-channel inverse standard deviation.
+    pub inv_std: FloatTensor<B>,
+}
+
+/// Gradients for a training batch normalization operation.
+#[derive(new)]
+pub struct BatchNormBackward<B: Backend> {
+    /// Input gradient.
+    pub x_grad: FloatTensor<B>,
+    /// Scale gradient.
+    pub gamma_grad: FloatTensor<B>,
+    /// Bias gradient.
+    pub beta_grad: FloatTensor<B>,
+}
+
 /// Module operations trait.
 pub trait ModuleOps<B: Backend> {
+    /// Applies training batch normalization and returns the statistics needed
+    /// by both the backward pass and running-state updates.
+    fn batch_norm_training(
+        x: FloatTensor<B>,
+        gamma: FloatTensor<B>,
+        beta: FloatTensor<B>,
+        epsilon: f64,
+    ) -> BatchNormTraining<B> {
+        let shape = x.shape();
+        let batch = shape[0];
+        let channels = shape[1];
+        let spatial = shape.num_elements() / (batch * channels);
+        let x_stats = B::float_reshape(x.clone(), Shape::new([batch, channels, spatial]));
+        let mean = B::float_reshape(
+            B::float_mean_dim(B::float_mean_dim(x_stats.clone(), 0), 2),
+            Shape::new([channels]),
+        );
+        let centered = B::float_sub(
+            x_stats,
+            B::float_reshape(mean.clone(), Shape::new([1, channels, 1])),
+        );
+        let variance = B::float_reshape(
+            B::float_mean_dim(
+                B::float_mean_dim(B::float_powf_scalar(centered, 2.0.into()), 0),
+                2,
+            ),
+            Shape::new([channels]),
+        );
+        let inv_std = B::float_powf_scalar(
+            B::float_add_scalar(variance.clone(), epsilon.into()),
+            (-0.5).into(),
+        );
+        let output = Self::batch_norm(x, gamma, beta, mean.clone(), variance, epsilon);
+        BatchNormTraining::new(output, mean, inv_std)
+    }
+
+    /// Backward pass for training batch normalization.
+    fn batch_norm_backward(
+        x: FloatTensor<B>,
+        gamma: FloatTensor<B>,
+        output_grad: FloatTensor<B>,
+        mean: FloatTensor<B>,
+        inv_std: FloatTensor<B>,
+    ) -> BatchNormBackward<B> {
+        let shape = x.shape();
+        let batch = shape[0];
+        let channels = shape[1];
+        let spatial = shape.num_elements() / (batch * channels);
+        let count = (batch * spatial) as f64;
+        let original_shape = shape;
+        let x = B::float_reshape(x, Shape::new([batch, channels, spatial]));
+        let grad = B::float_reshape(output_grad, Shape::new([batch, channels, spatial]));
+        let gamma = B::float_reshape(gamma, Shape::new([1, channels, 1]));
+        let mean = B::float_reshape(mean, Shape::new([1, channels, 1]));
+        let inv_std = B::float_reshape(inv_std, Shape::new([1, channels, 1]));
+        let normalized = B::float_mul(B::float_sub(x, mean), inv_std.clone());
+        let grad_sum = B::float_sum_dim(B::float_sum_dim(grad.clone(), 0), 2);
+        let grad_norm_sum = B::float_sum_dim(
+            B::float_sum_dim(B::float_mul(grad.clone(), normalized.clone()), 0),
+            2,
+        );
+        let centered_grad = B::float_sub(
+            B::float_sub(
+                B::float_mul_scalar(grad.clone(), count.into()),
+                grad_sum.clone(),
+            ),
+            B::float_mul(normalized.clone(), grad_norm_sum.clone()),
+        );
+        let x_grad = B::float_reshape(
+            B::float_mul_scalar(
+                B::float_mul(B::float_mul(centered_grad, gamma), inv_std),
+                (1.0 / count).into(),
+            ),
+            original_shape,
+        );
+        let gamma_grad = B::float_reshape(grad_norm_sum, Shape::new([channels]));
+        let beta_grad = B::float_reshape(grad_sum, Shape::new([channels]));
+        BatchNormBackward::new(x_grad, gamma_grad, beta_grad)
+    }
+
     /// Applies batch normalization using explicitly supplied channel statistics.
     ///
     /// The input has shape `[batch, channels, ...]`; all other tensors have
@@ -257,6 +359,28 @@ pub trait ModuleOps<B: Backend> {
         bias: Option<FloatTensor<B>>,
         options: ConvOptions<2>,
     ) -> FloatTensor<B>;
+    /// Combined backward pass for [conv2d](ModuleOps::conv2d).
+    ///
+    /// Backends should override this when the underlying library can compute
+    /// input, weight, and bias gradients in one optimized operation.
+    fn conv2d_backward(
+        x: FloatTensor<B>,
+        weight: FloatTensor<B>,
+        bias: Option<FloatTensor<B>>,
+        output_grad: FloatTensor<B>,
+        options: ConvOptions<2>,
+    ) -> Conv2dBackward<B> {
+        let x_grad = Self::conv2d_x_backward(
+            x.clone(),
+            weight.clone(),
+            output_grad.clone(),
+            options.clone(),
+        );
+        let weights_grad =
+            Self::conv2d_weight_backward(x.clone(), weight, output_grad.clone(), options);
+        let bias_grad = bias.map(|bias| Self::conv2d_bias_backward(x, bias, output_grad));
+        Conv2dBackward::new(x_grad, weights_grad, bias_grad)
+    }
     /// Backward pass for the [conv2d](ModuleOps::conv2d) operation, returning the gradient for `x`.
     fn conv2d_x_backward(
         x: FloatTensor<B>,
