@@ -317,7 +317,11 @@ impl<const D: usize> AutodiffModule for Param<Tensor<D>> {
         // Preserve initialized param `require_grad` state, but reset the inner value's.
         // `val()` folds any reparameterization into the base for inference.
         let require_grad = self.require_grad;
-        let mut param = Param::initialized(self.id, self.val().no_grad().set_require_grad(false));
+        let mut param = Param::from_mapped_value(
+            self.id,
+            self.val().no_grad().set_require_grad(false),
+            self.param_mapper.clone(),
+        );
         param.require_grad = require_grad;
         param
     }
@@ -325,9 +329,10 @@ impl<const D: usize> AutodiffModule for Param<Tensor<D>> {
     fn from_inner(mut module: Self) -> Self {
         // Keep the reparameterization structure and its parameters on the autodiff backend.
         let reparameterization = module.reparameterization.take();
+        let param_mapper = module.param_mapper.clone();
         // Reinstate the param's `require_grad` state
         let tensor = Tensor::from_inner(module.val()).set_require_grad(module.require_grad);
-        let base = Param::initialized(module.id, tensor);
+        let base = Param::from_mapped_value(module.id, tensor, param_mapper);
         match reparameterization {
             None => base,
             Some(reparameterization) => {
@@ -339,21 +344,23 @@ impl<const D: usize> AutodiffModule for Param<Tensor<D>> {
 
 impl<const D: usize> AutodiffModule for Param<Tensor<D, Int>> {
     fn valid(&self) -> Self {
-        Param::initialized(self.id, self.val().no_grad())
+        Param::from_mapped_value(self.id, self.val().no_grad(), self.param_mapper.clone())
     }
 
     fn from_inner(module: Self) -> Self {
-        Param::initialized(module.id, Tensor::from_inner(module.val()))
+        let param_mapper = module.param_mapper.clone();
+        Param::from_mapped_value(module.id, Tensor::from_inner(module.val()), param_mapper)
     }
 }
 
 impl<const D: usize> AutodiffModule for Param<Tensor<D, Bool>> {
     fn valid(&self) -> Self {
-        Param::initialized(self.id, self.val().no_grad())
+        Param::from_mapped_value(self.id, self.val().no_grad(), self.param_mapper.clone())
     }
 
     fn from_inner(module: Self) -> Self {
-        Param::initialized(module.id, Tensor::from_inner(module.val()))
+        let param_mapper = module.param_mapper.clone();
+        Param::from_mapped_value(module.id, Tensor::from_inner(module.val()), param_mapper)
     }
 }
 
@@ -392,5 +399,29 @@ mod tests {
         let param = param.train();
         assert!(!param.is_require_grad());
         assert!(!param.require_grad); // stateful
+    }
+
+    #[test]
+    fn valid_and_train_preserve_parameter_save_mapper() {
+        let device = test_device().autodiff();
+        let param = Param::initialized(
+            ParamId::new(),
+            Tensor::<1>::ones([2], &device).require_grad(),
+        )
+        .save_mapper(|tensor| tensor * 3.0);
+
+        let valid = param.valid();
+        valid
+            .transform_for_save()
+            .val()
+            .into_data()
+            .assert_eq(&TensorData::from([3.0_f32, 3.0]), true);
+
+        let trained = valid.train();
+        trained
+            .transform_for_save()
+            .val()
+            .into_data()
+            .assert_eq(&TensorData::from([3.0_f32, 3.0]), true);
     }
 }

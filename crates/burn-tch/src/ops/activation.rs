@@ -29,7 +29,7 @@ impl ActivationOps<Self> for LibTorch {
     }
 
     fn silu_backward(input: TchTensor, grad: TchTensor) -> TchTensor {
-        TchTensor::new(grad.tensor.silu_backward(&input.tensor))
+        TchTensor::new(input.tensor.silu_backward(&grad.tensor))
     }
 
     fn log_sigmoid(tensor: TchTensor) -> TchTensor {

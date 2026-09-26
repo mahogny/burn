@@ -106,7 +106,13 @@ impl BatchNorm {
         }
     }
 
-    fn forward_inference<const D: usize>(&self, input: Tensor<D>) -> Tensor<D> {
+    /// Applies normalization with the stored running statistics, even when the
+    /// input belongs to an autodiff backend.
+    ///
+    /// This is useful for transfer learning where gradients should still flow
+    /// through the normalization operation but its population statistics must
+    /// remain fixed.
+    pub fn forward_inference<const D: usize>(&self, input: Tensor<D>) -> Tensor<D> {
         let device = input.device();
         let mean = self.running_mean.value().to_device(&device);
         let var = self.running_var.value().to_device(&device);

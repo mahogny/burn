@@ -79,6 +79,11 @@ impl<const D: usize> Module for RunningState<Tensor<D>> {
     }
 
     fn map<M: ModuleMapper>(self, mapper: &mut M) -> Self {
+        // A module can have pending updates (for example, BatchNorm statistics
+        // produced by a constructor's shape-probing forward pass). Flush them
+        // before a mapper replaces the visible value so a later `valid()` does
+        // not overwrite freshly loaded checkpoint state with stale updates.
+        self.sync();
         let mut tensor = self.value.lock();
         let param = Param::initialized(self.id, tensor.clone());
         let param_out = mapper.map_float(param);
@@ -229,5 +234,34 @@ impl<const D: usize> AutodiffModule for RunningState<Tensor<D>> {
         let value = module.value();
 
         RunningState::with_id(module.id, Tensor::from_inner(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::module::ModuleMapper;
+    use crate::test_device;
+
+    struct ReplaceWithTwo;
+
+    impl ModuleMapper for ReplaceWithTwo {
+        fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+            param.map(|tensor| Tensor::full(tensor.shape(), 2.0, &tensor.device()))
+        }
+    }
+
+    #[test]
+    fn mapping_clears_pending_updates_before_replacing_running_state() {
+        let device = test_device();
+        let state = RunningState::new(Tensor::<1>::zeros([2], &device));
+        state.update(Tensor::ones([2], &device));
+
+        let mapped = state.map(&mut ReplaceWithTwo);
+
+        mapped
+            .value_sync()
+            .into_data()
+            .assert_eq(&burn_tensor::TensorData::from([2.0_f32, 2.0]), true);
     }
 }

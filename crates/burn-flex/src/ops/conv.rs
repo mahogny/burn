@@ -26,10 +26,10 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use burn_backend::ops::conv::calculate_conv_output_size;
-use burn_backend::ops::ConvOptions;
 use burn_backend::DType;
-use burn_std::{f16, Bytes, Shape};
+use burn_backend::ops::ConvOptions;
+use burn_backend::ops::conv::calculate_conv_output_size;
+use burn_std::{Bytes, Shape, f16};
 
 use crate::{FlexTensor, Layout};
 

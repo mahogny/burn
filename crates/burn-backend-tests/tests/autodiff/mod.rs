@@ -74,6 +74,7 @@ mod round;
 mod select;
 mod sigmoid;
 mod sign;
+mod silu;
 mod slice;
 mod slice_assign;
 mod softmax;

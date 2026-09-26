@@ -426,15 +426,23 @@ impl ModuleMapper for ModuleOptimizerMapper<'_> {
             #[cfg(feature = "std")]
             let is_distributed = tensor.is_distributed();
 
-            let entry = self.states.remove_entry(&id);
-            let key = entry.as_ref().map(|(k, _)| *k);
+            let path = self.path.join(".");
+            // A model reconstructed in another process can have different
+            // ParamIds. Optimizer records retain module paths, so remap a
+            // loaded state lazily the first time its current parameter is
+            // visited.
+            let entry = self.states.remove_entry(&id).or_else(|| {
+                let saved_id = self.states.iter().find_map(|(saved_id, state)| {
+                    (state.path.as_deref() == Some(path.as_str())).then_some(*saved_id)
+                });
+                saved_id.and_then(|saved_id| self.states.remove_entry(&saved_id))
+            });
             let tensor = if tensor.device() != device {
                 tensor.to_device(&device)
             } else {
                 tensor
             };
 
-            let path = self.path.join(".");
             let (optim, grad_clipping, existing_dyn_state) = match entry.map(|(_, s)| s) {
                 Some(OptimizationContext {
                     optim,
@@ -477,7 +485,7 @@ impl ModuleMapper for ModuleOptimizerMapper<'_> {
 
             if let Some(state) = state {
                 self.states.insert(
-                    key.unwrap_or(id),
+                    id,
                     OptimizationContext {
                         optim,
                         path: Some(path),
@@ -513,7 +521,7 @@ mod tests {
         AdamConfig, GradientsParams, SgdConfig,
         lr_scheduler::module_lr_scheduler::ModuleLearningRate,
     };
-    use burn::module::ParamGroup;
+    use burn::module::{Module as ModuleTrait, ParamGroup};
     use burn::tensor::{Distribution, Tensor, Tolerance};
     use burn_derive::Module;
     use burn_nn::{Linear, LinearConfig};
@@ -573,6 +581,44 @@ mod tests {
             .into_data()
             .assert_approx_eq::<f32>(
                 &from_reload.layer_a.weight.val().into_data(),
+                Tolerance::absolute(1e-6),
+            );
+    }
+
+    #[test]
+    fn optimizer_state_follows_parameter_paths_after_model_reconstruction() {
+        let device = Device::default().autodiff();
+        let mut model = make_model(&device);
+        let mut optim: ModuleOptimizer = AdamConfig::new().init();
+
+        for _ in 0..3 {
+            let x = Tensor::<2>::random([2, 4], Distribution::Default, &device);
+            model = optim.step(lr(), model.clone(), make_grads(&model, x));
+        }
+
+        let mut reloaded_optim = AdamConfig::new().init().load_record(optim.to_record());
+        let reconstructed = make_model(&device).load_record(model.clone().into_record());
+        let x = Tensor::<2>::random([2, 4], Distribution::Default, &device);
+        let expected = optim.step(lr(), model.clone(), make_grads(&model, x.clone()));
+        let actual =
+            reloaded_optim.step(lr(), reconstructed.clone(), make_grads(&reconstructed, x));
+
+        expected
+            .layer_a
+            .weight
+            .val()
+            .into_data()
+            .assert_approx_eq::<f32>(
+                &actual.layer_a.weight.val().into_data(),
+                Tolerance::absolute(1e-6),
+            );
+        expected
+            .layer_b
+            .weight
+            .val()
+            .into_data()
+            .assert_approx_eq::<f32>(
+                &actual.layer_b.weight.val().into_data(),
                 Tolerance::absolute(1e-6),
             );
     }
