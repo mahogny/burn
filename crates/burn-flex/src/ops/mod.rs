@@ -120,3 +120,4 @@ pub mod sort;
 mod transaction;
 pub mod unary;
 pub mod unfold;
+pub(crate) mod vec_math;

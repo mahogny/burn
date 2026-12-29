@@ -56,7 +56,16 @@ impl ActivationOps<Flex> for Flex {
         )
     }
 
-    fn gelu(tensor: FloatTensor<Flex>) -> FloatTensor<Flex> {
+    fn gelu(mut tensor: FloatTensor<Flex>) -> FloatTensor<Flex> {
+        if tensor.dtype() == DType::F32
+            && tensor.layout().is_contiguous()
+            && tensor.layout().start_offset() == 0
+        {
+            // Copies the data first if it is shared.
+            let n = tensor.layout().num_elements();
+            crate::ops::vec_math::gelu_inplace(&mut tensor.storage_mut::<f32>()[..n]);
+            return tensor;
+        }
         // 0.5 * x * (1 + erf(x / sqrt(2)))
         use crate::ops::unary::{erf_f32, erf_f64};
         let sqrt2_f32: f32 = core::f32::consts::SQRT_2;
