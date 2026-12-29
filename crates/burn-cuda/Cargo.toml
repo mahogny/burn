@@ -31,6 +31,12 @@ burn-backend = { workspace = true, features = [
     "cubecl-cuda",
 ] }
 cubecl = { workspace = true, features = ["cuda"] }
+# Not used directly. pliron-llvm 0.20.0 (through cubecl) does not compile with newer 231.0.x
+# releases, which hide functions it imports when `disable-alltargets-init` is set.
+llvm-sys = { version = "=231.0.1", features = [
+    "no-llvm-linking",
+    "disable-alltargets-init",
+] }
 
 [package.metadata.docs.rs]
 features = ["doc"]

@@ -36,8 +36,10 @@ const TILE_KV: usize = 64;
 ///
 /// Naive attention materializes a [seq_q, seq_kv] score matrix per head.
 /// When this exceeds the budget, flash attention is used instead.
-/// 256K elements = 1 MB for f32, fits comfortably in L2.
-const NAIVE_SCORE_BUDGET: usize = 256 * 1024;
+/// 8M elements = 32 MB for f32. This keeps the per-head score matrix bounded while avoiding
+/// the flash path for medium ViT token grids, where two larger GEMMs are faster than many
+/// tiled GEMMs plus per-row online-softmax bookkeeping.
+const NAIVE_SCORE_BUDGET: usize = 8 * 1024 * 1024;
 
 /// Minimum total multiply-accumulates across both GEMMs for outer parallelism.
 /// Smaller workloads cannot amortize Rayon scheduling and scratch allocation.
@@ -424,6 +426,11 @@ trait FlashGemm: Float + Pod + Copy + core::ops::AddAssign + Send + Sync {
     /// # Safety
     /// All pointers must be valid for the given dimensions and strides.
     unsafe fn block_gemm(args: BlockGemmArgs<Self>);
+
+    /// `row = softmax(row * scale)`, or `false` if there is no fused version for this type.
+    fn scaled_softmax(_row: &mut [Self], _scale: Self) -> bool {
+        false
+    }
 }
 
 /// Arguments for a block matrix multiply: dst = alpha * dst + beta * (lhs @ rhs).
@@ -446,8 +453,10 @@ struct BlockGemmArgs<T> {
 }
 
 macro_rules! impl_flash_gemm {
-    ($ty:ty) => {
+    ($ty:ty $(, $scaled_softmax:item)?) => {
         impl FlashGemm for $ty {
+            $($scaled_softmax)?
+
             unsafe fn block_gemm(a: BlockGemmArgs<Self>) {
                 unsafe {
                     gemm::gemm(
@@ -477,7 +486,13 @@ macro_rules! impl_flash_gemm {
     };
 }
 
-impl_flash_gemm!(f32);
+impl_flash_gemm!(
+    f32,
+    fn scaled_softmax(row: &mut [f32], scale: f32) -> bool {
+        crate::ops::vec_math::scaled_softmax_inplace(row, scale);
+        true
+    }
+);
 impl_flash_gemm!(f64);
 
 /// Scratch buffers reused across heads within a Rayon job or the serial loop.
@@ -972,8 +987,16 @@ fn naive_attention_head<T: FlashGemm>(
         });
     }
 
+    let plain = softcap.is_none()
+        && causal_offset.is_none()
+        && sliding_window.is_none()
+        && mask.is_none()
+        && bias.is_none();
     for qi in 0..seq_q {
         let row = &mut scores[qi * seq_kv..(qi + 1) * seq_kv];
+        if plain && T::scaled_softmax(row, scale) {
+            continue;
+        }
 
         let mut row_max = neg_inf;
         for (ki, s) in row.iter_mut().enumerate() {
