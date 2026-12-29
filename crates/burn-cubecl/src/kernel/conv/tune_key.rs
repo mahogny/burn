@@ -1,13 +1,42 @@
-use burn_backend::DType;
+use burn_backend::{DType, cubecl::dtype_to_storage_type};
 use cubecl::AutotuneKey;
 use serde::{Deserialize, Serialize};
 
+use crate::tensor::CubeTensor;
+
+/// The widest stride factor a key tells apart: 2^10, the repeat of a 128-byte swizzle, the
+/// largest alignment that changes performance.
+const MAX_STRIDE_FACTOR: u32 = 10;
+
+/// The largest power of two of vectorization a key tells apart.
+const MAX_SHAPE_FACTOR: u32 = 4;
+
+/// How aligned the strides of `tensor` leave its rows, and how wide its `channels` can be read
+/// through them, both as powers of two: `(shape_align, stride_align)`. Zero when its channels are
+/// not contiguous.
+pub(crate) fn channel_alignment(tensor: &CubeTensor, channels: usize) -> (u8, u8) {
+    let strides = tensor.meta.strides();
+    let dim_c = strides.len() - 1;
+    if strides[dim_c] != 1 {
+        return (0, 0);
+    }
+    let elem = dtype_to_storage_type(tensor.dtype);
+    let stride_align = strides[..dim_c]
+        .iter()
+        .map(|stride| (stride * elem.size_bits() / 8).trailing_zeros())
+        .min()
+        .unwrap_or(MAX_STRIDE_FACTOR)
+        .min(MAX_STRIDE_FACTOR) as u8;
+    let shape_align = (channels.trailing_zeros().min(MAX_SHAPE_FACTOR) as u8).min(stride_align);
+    (shape_align, stride_align)
+}
+
 #[derive(Hash, Eq, PartialEq, Debug, Clone, Serialize, Deserialize, AutotuneKey)]
-/// Autotune key representative of matmul versions
+/// The key [`CubeAutotuneKey::Conv`](crate::CubeAutotuneKey::Conv) holds.
 pub struct ConvAutotuneKey {
     pub kernel_size: Vec<usize>,
     pub stride: Vec<usize>,
-    pub padding: Vec<usize>,
+    pub padding: Vec<(usize, usize)>,
     pub dilation: Vec<usize>,
     pub groups: usize,
     #[autotune(anchor)]
@@ -47,4 +76,59 @@ pub struct ConvTranspose2dAutotuneKey {
     pub batch_size: usize,
     pub has_bias: bool,
     pub dtype: DType,
+}
+
+#[derive(Hash, Eq, PartialEq, Debug, Clone, Serialize, Deserialize, AutotuneKey)]
+/// Autotune key representative of 3D transposed convolution versions
+pub struct ConvTranspose3dAutotuneKey {
+    pub kernel_size: [usize; 3],
+    pub stride: [usize; 3],
+    pub padding: [usize; 3],
+    pub padding_out: [usize; 3],
+    pub dilation: [usize; 3],
+    pub groups: usize,
+    #[autotune(anchor)]
+    pub in_channels: usize,
+    #[autotune(anchor)]
+    pub out_channels: usize,
+    #[autotune(anchor)]
+    pub depth: usize,
+    #[autotune(anchor)]
+    pub height: usize,
+    #[autotune(anchor)]
+    pub width: usize,
+    #[autotune(anchor)]
+    pub batch_size: usize,
+    pub has_bias: bool,
+    pub dtype: DType,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(padding: Vec<(usize, usize)>) -> ConvAutotuneKey {
+        ConvAutotuneKey {
+            kernel_size: vec![3, 3],
+            stride: vec![1, 1],
+            padding,
+            dilation: vec![1, 1],
+            groups: 1,
+            in_channels: 4,
+            out_channels: 8,
+            shape: vec![16, 16],
+            batch_size: 2,
+            has_bias: false,
+            dtype: DType::F32,
+            lhs_shape_align: 1,
+            lhs_stride_align: 1,
+            rhs_shape_align: 1,
+            rhs_stride_align: 1,
+        }
+    }
+
+    #[test]
+    fn convolution_key_distinguishes_end_padding() {
+        assert_ne!(key(vec![(0, 1), (0, 0)]), key(vec![(0, 2), (0, 0)]));
+    }
 }

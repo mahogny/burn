@@ -4,9 +4,10 @@ use crate::{
 };
 use burn_backend::{
     ops::{
-        ConvOptions, ConvTransposeOptions, DeformConv2dBackward, DeformConvOptions,
-        InterpolateOptions, MaxPool1dBackward, MaxPool1dWithIndices, MaxPool2dBackward,
-        MaxPool2dWithIndices, ModuleOps,
+        AttentionBackward, AttentionCache, AttentionModuleOptions, ConvOptions,
+        ConvTransposeOptions, DeformConv2dBackward, DeformConvOptions, InterpolateOptions,
+        MaxPool1dBackward, MaxPool1dWithIndices, MaxPool2dBackward, MaxPool2dWithIndices,
+        MaxPool3dBackward, MaxPool3dWithIndices, ModuleOps,
     },
     tensor::{FloatTensor, IntTensor},
 };
@@ -23,9 +24,14 @@ macro_rules! make_ops {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for $name<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), $crate::ExecutionError> {
                 #[allow(clippy::redundant_closure_call)]
-                $fn(&self.desc, handles)
+                $fn(&self.desc, handles);
+
+                Ok(())
             }
         }
     };
@@ -681,6 +687,42 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
             .output()
     }
 
+    fn conv_transpose1d_bias_backward(
+        x: FloatTensor<Fusion<B>>,
+        bias: FloatTensor<Fusion<B>>,
+        output_grad: FloatTensor<Fusion<B>>,
+    ) -> FloatTensor<Fusion<B>> {
+        make_ops!(
+            ConvTranspose1dBiasBackwardOps,
+            ConvTranspose1dBiasBackwardOpIr,
+            |desc: &ConvTranspose1dBiasBackwardOpIr, handles: &mut HandleContainer<B::Handle>| {
+                let x = handles.get_float_tensor::<B>(&desc.x);
+                let bias = handles.get_float_tensor::<B>(&desc.bias);
+                let output_grad = handles.get_float_tensor::<B>(&desc.output_grad);
+                let output = B::conv_transpose1d_bias_backward(x, bias, output_grad);
+                handles.register_float_tensor::<B>(&desc.out.id, output);
+            }
+        );
+
+        let streams = StreamId::current();
+
+        let client = x.client.clone();
+        let desc = ConvTranspose1dBiasBackwardOpIr::create(
+            x.into_ir(),
+            bias.into_ir(),
+            output_grad.into_ir(),
+            || client.create_empty_handle(),
+        );
+
+        client
+            .register(
+                streams,
+                OperationIr::Module(ModuleOperationIr::ConvTranspose1dBiasBackward(desc.clone())),
+                ConvTranspose1dBiasBackwardOps::<B>::new(desc),
+            )
+            .output()
+    }
+
     fn conv_transpose2d(
         x: FloatTensor<Self>,
         weight: FloatTensor<Self>,
@@ -719,6 +761,42 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
                 streams,
                 OperationIr::Module(ModuleOperationIr::ConvTranspose2d(desc.clone())),
                 ConvTranspose2dOps::<B>::new(desc),
+            )
+            .output()
+    }
+
+    fn conv_transpose2d_bias_backward(
+        x: FloatTensor<Fusion<B>>,
+        bias: FloatTensor<Fusion<B>>,
+        output_grad: FloatTensor<Fusion<B>>,
+    ) -> FloatTensor<Fusion<B>> {
+        make_ops!(
+            ConvTranspose2dBiasBackwardOps,
+            ConvTranspose2dBiasBackwardOpIr,
+            |desc: &ConvTranspose2dBiasBackwardOpIr, handles: &mut HandleContainer<B::Handle>| {
+                let x = handles.get_float_tensor::<B>(&desc.x);
+                let bias = handles.get_float_tensor::<B>(&desc.bias);
+                let output_grad = handles.get_float_tensor::<B>(&desc.output_grad);
+                let output = B::conv_transpose2d_bias_backward(x, bias, output_grad);
+                handles.register_float_tensor::<B>(&desc.out.id, output);
+            }
+        );
+
+        let streams = StreamId::current();
+
+        let client = x.client.clone();
+        let desc = ConvTranspose2dBiasBackwardOpIr::create(
+            x.into_ir(),
+            bias.into_ir(),
+            output_grad.into_ir(),
+            || client.create_empty_handle(),
+        );
+
+        client
+            .register(
+                streams,
+                OperationIr::Module(ModuleOperationIr::ConvTranspose2dBiasBackward(desc.clone())),
+                ConvTranspose2dBiasBackwardOps::<B>::new(desc),
             )
             .output()
     }
@@ -765,11 +843,48 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
             .output()
     }
 
+    fn conv_transpose3d_bias_backward(
+        x: FloatTensor<Fusion<B>>,
+        bias: FloatTensor<Fusion<B>>,
+        output_grad: FloatTensor<Fusion<B>>,
+    ) -> FloatTensor<Fusion<B>> {
+        make_ops!(
+            ConvTranspose3dBiasBackwardOps,
+            ConvTranspose3dBiasBackwardOpIr,
+            |desc: &ConvTranspose3dBiasBackwardOpIr, handles: &mut HandleContainer<B::Handle>| {
+                let x = handles.get_float_tensor::<B>(&desc.x);
+                let bias = handles.get_float_tensor::<B>(&desc.bias);
+                let output_grad = handles.get_float_tensor::<B>(&desc.output_grad);
+                let output = B::conv_transpose3d_bias_backward(x, bias, output_grad);
+                handles.register_float_tensor::<B>(&desc.out.id, output);
+            }
+        );
+
+        let streams = StreamId::current();
+
+        let client = x.client.clone();
+        let desc = ConvTranspose3dBiasBackwardOpIr::create(
+            x.into_ir(),
+            bias.into_ir(),
+            output_grad.into_ir(),
+            || client.create_empty_handle(),
+        );
+
+        client
+            .register(
+                streams,
+                OperationIr::Module(ModuleOperationIr::ConvTranspose3dBiasBackward(desc.clone())),
+                ConvTranspose3dBiasBackwardOps::<B>::new(desc),
+            )
+            .output()
+    }
+
     fn avg_pool1d(
         x: FloatTensor<Self>,
         kernel_size: usize,
         stride: usize,
         padding: usize,
+        dilation: usize,
         count_include_pad: bool,
         ceil_mode: bool,
     ) -> FloatTensor<Self> {
@@ -783,6 +898,7 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
                     args.kernel_size,
                     args.stride,
                     args.padding,
+                    args.dilation,
                     args.count_include_pad,
                     args.ceil_mode,
                 );
@@ -798,6 +914,7 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
             kernel_size,
             stride,
             padding,
+            dilation,
             count_include_pad,
             ceil_mode,
             || client.create_empty_handle(),
@@ -817,6 +934,7 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
         kernel_size: [usize; 2],
         stride: [usize; 2],
         padding: [usize; 2],
+        dilation: [usize; 2],
         count_include_pad: bool,
         ceil_mode: bool,
     ) -> FloatTensor<Self> {
@@ -830,6 +948,7 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
                     args.kernel_size,
                     args.stride,
                     args.padding,
+                    args.dilation,
                     args.count_include_pad,
                     args.ceil_mode,
                 );
@@ -846,6 +965,7 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
             kernel_size,
             stride,
             padding,
+            dilation,
             count_include_pad,
             ceil_mode,
             || client.create_empty_handle(),
@@ -860,12 +980,64 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
             .output()
     }
 
+    fn avg_pool3d(
+        x: FloatTensor<Self>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        count_include_pad: bool,
+        ceil_mode: bool,
+    ) -> FloatTensor<Self> {
+        make_ops!(
+            AvgPool3dOps,
+            AvgPool3dOpIr,
+            |args: &AvgPool3dOpIr, handles: &mut HandleContainer<B::Handle>| {
+                let x = handles.get_float_tensor::<B>(&args.x);
+                let output = B::avg_pool3d(
+                    x,
+                    args.kernel_size,
+                    args.stride,
+                    args.padding,
+                    args.dilation,
+                    args.count_include_pad,
+                    args.ceil_mode,
+                );
+
+                handles.register_float_tensor::<B>(&args.out.id, output);
+            }
+        );
+
+        let streams = StreamId::current();
+
+        let client = x.client.clone();
+        let desc = AvgPool3dOpIr::create(
+            x.into_ir(),
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            count_include_pad,
+            ceil_mode,
+            || client.create_empty_handle(),
+        );
+
+        client
+            .register(
+                streams,
+                OperationIr::Module(ModuleOperationIr::AvgPool3d(desc.clone())),
+                AvgPool3dOps::<B>::new(desc),
+            )
+            .output()
+    }
+
     fn avg_pool1d_backward(
         x: FloatTensor<Self>,
         grad: FloatTensor<Self>,
         kernel_size: usize,
         stride: usize,
         padding: usize,
+        dilation: usize,
         count_include_pad: bool,
         ceil_mode: bool,
     ) -> FloatTensor<Self> {
@@ -881,6 +1053,7 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
                     args.kernel_size,
                     args.stride,
                     args.padding,
+                    args.dilation,
                     args.count_include_pad,
                     args.ceil_mode,
                 );
@@ -898,6 +1071,7 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
             kernel_size,
             stride,
             padding,
+            dilation,
             count_include_pad,
             ceil_mode,
             || client.create_empty_handle(),
@@ -918,6 +1092,7 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
         kernel_size: [usize; 2],
         stride: [usize; 2],
         padding: [usize; 2],
+        dilation: [usize; 2],
         count_include_pad: bool,
         ceil_mode: bool,
     ) -> FloatTensor<Self> {
@@ -933,6 +1108,7 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
                     args.kernel_size,
                     args.stride,
                     args.padding,
+                    args.dilation,
                     args.count_include_pad,
                     args.ceil_mode,
                 );
@@ -950,6 +1126,7 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
             kernel_size,
             stride,
             padding,
+            dilation,
             count_include_pad,
             ceil_mode,
             || client.create_empty_handle(),
@@ -960,6 +1137,61 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
                 streams,
                 OperationIr::Module(ModuleOperationIr::AvgPool2dBackward(desc.clone())),
                 AvgPool2dBackwardOps::<B>::new(desc),
+            )
+            .output()
+    }
+
+    fn avg_pool3d_backward(
+        x: FloatTensor<Self>,
+        grad: FloatTensor<Self>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        count_include_pad: bool,
+        ceil_mode: bool,
+    ) -> FloatTensor<Self> {
+        make_ops!(
+            AvgPool3dBackwardOps,
+            AvgPool3dBackwardOpIr,
+            |args: &AvgPool3dBackwardOpIr, handles: &mut HandleContainer<B::Handle>| {
+                let x = handles.get_float_tensor::<B>(&args.x);
+                let grad = handles.get_float_tensor::<B>(&args.grad);
+                let output = B::avg_pool3d_backward(
+                    x,
+                    grad,
+                    args.kernel_size,
+                    args.stride,
+                    args.padding,
+                    args.dilation,
+                    args.count_include_pad,
+                    args.ceil_mode,
+                );
+
+                handles.register_float_tensor::<B>(&args.out.id, output);
+            }
+        );
+
+        let streams = StreamId::current();
+
+        let client = x.client.clone();
+        let desc = AvgPool3dBackwardOpIr::create(
+            x.into_ir(),
+            grad.into_ir(),
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            count_include_pad,
+            ceil_mode,
+            || client.create_empty_handle(),
+        );
+
+        client
+            .register(
+                streams,
+                OperationIr::Module(ModuleOperationIr::AvgPool3dBackward(desc.clone())),
+                AvgPool3dBackwardOps::<B>::new(desc),
             )
             .output()
     }
@@ -1056,6 +1288,54 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
                 streams,
                 OperationIr::Module(ModuleOperationIr::MaxPool2d(desc.clone())),
                 MaxPool2dOps::<B>::new(desc),
+            )
+            .output()
+    }
+
+    fn max_pool3d(
+        x: FloatTensor<Self>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        ceil_mode: bool,
+    ) -> FloatTensor<Self> {
+        make_ops!(
+            MaxPool3dOps,
+            MaxPool3dOpIr,
+            |args: &MaxPool3dOpIr, handles: &mut HandleContainer<B::Handle>| {
+                let x = handles.get_float_tensor::<B>(&args.x);
+                let output = B::max_pool3d(
+                    x,
+                    args.kernel_size,
+                    args.stride,
+                    args.padding,
+                    args.dilation,
+                    args.ceil_mode,
+                );
+
+                handles.register_float_tensor::<B>(&args.out.id, output);
+            }
+        );
+
+        let streams = StreamId::current();
+
+        let client = x.client.clone();
+        let desc = MaxPool3dOpIr::create(
+            x.into_ir(),
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            ceil_mode,
+            || client.create_empty_handle(),
+        );
+
+        client
+            .register(
+                streams,
+                OperationIr::Module(ModuleOperationIr::MaxPool3d(desc.clone())),
+                MaxPool3dOps::<B>::new(desc),
             )
             .output()
     }
@@ -1166,6 +1446,60 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
             .outputs();
 
         MaxPool2dWithIndices::new(out, out_indices)
+    }
+
+    fn max_pool3d_with_indices(
+        x: FloatTensor<Self>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        ceil_mode: bool,
+        indices_dtype: IntDType,
+    ) -> MaxPool3dWithIndices<Self> {
+        make_ops!(
+            MaxPool3dWithIndicesOps,
+            MaxPool3dWithIndicesOpIr,
+            |args: &MaxPool3dWithIndicesOpIr, handles: &mut HandleContainer<B::Handle>| {
+                let x = handles.get_float_tensor::<B>(&args.x);
+                let output = B::max_pool3d_with_indices(
+                    x,
+                    args.kernel_size,
+                    args.stride,
+                    args.padding,
+                    args.dilation,
+                    args.ceil_mode,
+                    args.out_indices.dtype.into(),
+                );
+
+                handles.register_float_tensor::<B>(&args.out.id, output.output);
+                handles.register_int_tensor::<B>(&args.out_indices.id, output.indices);
+            }
+        );
+
+        let streams = StreamId::current();
+
+        let client = x.client.clone();
+        let desc = MaxPool3dWithIndicesOpIr::create(
+            x.into_ir(),
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            ceil_mode,
+            indices_dtype.into(),
+            || client.create_empty_handle(),
+        );
+
+        let [out, out_indices] = client
+            .register(
+                streams,
+                OperationIr::Module(ModuleOperationIr::MaxPool3dWithIndices(desc.clone())),
+                MaxPool3dWithIndicesOps::<B>::new(desc),
+            )
+            .outputs();
+
+        MaxPool3dWithIndices::new(out, out_indices)
     }
 
     fn max_pool1d_with_indices_backward(
@@ -1286,6 +1620,66 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
             .output();
 
         MaxPool2dBackward::new(out)
+    }
+
+    fn max_pool3d_with_indices_backward(
+        x: FloatTensor<Self>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        ceil_mode: bool,
+        output_grad: FloatTensor<Self>,
+        indices: IntTensor<Self>,
+    ) -> MaxPool3dBackward<Self> {
+        make_ops!(
+            MaxPool3dWithIndicesBackwardOps,
+            MaxPool3dWithIndicesBackwardOpIr,
+            |args: &MaxPool3dWithIndicesBackwardOpIr, handles: &mut HandleContainer<B::Handle>| {
+                let x = handles.get_float_tensor::<B>(&args.x);
+                let grad = handles.get_float_tensor::<B>(&args.grad);
+                let indices = handles.get_int_tensor::<B>(&args.indices);
+                let output = B::max_pool3d_with_indices_backward(
+                    x,
+                    args.kernel_size,
+                    args.stride,
+                    args.padding,
+                    args.dilation,
+                    args.ceil_mode,
+                    grad,
+                    indices,
+                );
+
+                handles.register_float_tensor::<B>(&args.out.id, output.x_grad);
+            }
+        );
+
+        let streams = StreamId::current();
+
+        let client = x.client.clone();
+        let desc = MaxPool3dWithIndicesBackwardOpIr::create(
+            x.into_ir(),
+            output_grad.into_ir(),
+            indices.into_ir(),
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            ceil_mode,
+            || client.create_empty_handle(),
+        );
+
+        let out = client
+            .register(
+                streams,
+                OperationIr::Module(ModuleOperationIr::MaxPool3dWithIndicesBackward(
+                    desc.clone(),
+                )),
+                MaxPool3dWithIndicesBackwardOps::<B>::new(desc),
+            )
+            .output();
+
+        MaxPool3dBackward::new(out)
     }
 
     fn adaptive_avg_pool1d(x: FloatTensor<Self>, output_size: usize) -> FloatTensor<Self> {
@@ -1542,6 +1936,7 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
         value: FloatTensor<Fusion<B>>,
         mask: Option<burn_backend::tensor::BoolTensor<Fusion<B>>>,
         attn_bias: Option<FloatTensor<Fusion<B>>>,
+        cache: Option<AttentionCache<Fusion<B>>>,
         options: burn_backend::ops::AttentionModuleOptions,
     ) -> FloatTensor<Fusion<B>> {
         make_ops!(
@@ -1556,6 +1951,15 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
                     .attn_bias
                     .as_ref()
                     .map(|ab| handles.get_float_tensor::<B>(ab));
+                let cache = args
+                    .lengths
+                    .as_ref()
+                    .zip(args.depth)
+                    .map(|(lengths, depth)| AttentionCache {
+                        lengths: handles.get_int_tensor::<B>(lengths),
+                        pages: args.pages.as_ref().map(|p| handles.get_int_tensor::<B>(p)),
+                        depth,
+                    });
 
                 let output = B::attention(
                     query,
@@ -1563,6 +1967,7 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
                     value,
                     mask,
                     attn_bias,
+                    cache,
                     args.options.clone().into(),
                 );
 
@@ -1573,12 +1978,27 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
         let streams = StreamId::current();
 
         let client = query.client.clone();
+        let (lengths, pages, depth) = match cache {
+            Some(AttentionCache {
+                lengths,
+                pages,
+                depth,
+            }) => (
+                Some(lengths.into_ir()),
+                pages.map(|p| p.into_ir()),
+                Some(depth),
+            ),
+            None => (None, None, None),
+        };
         let desc = AttentionOpIr::create(
             query.into_ir(),
             key.into_ir(),
             value.into_ir(),
             mask.map(|m| m.into_ir()),
             attn_bias.map(|ab| ab.into_ir()),
+            lengths,
+            pages,
+            depth,
             options.into(),
             || client.create_empty_handle(),
         );
@@ -1586,77 +2006,111 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
         client
             .register(
                 streams,
-                OperationIr::Module(ModuleOperationIr::Attention(desc.clone())),
+                OperationIr::Module(ModuleOperationIr::Attention(Box::new(desc.clone()))),
                 AttentionOps::<B>::new(desc),
             )
             .output()
     }
 
-    fn rfft(
-        signal: FloatTensor<Fusion<B>>,
-        dim: usize,
-        n: Option<usize>,
-    ) -> (FloatTensor<Fusion<B>>, FloatTensor<Fusion<B>>) {
-        make_ops!(RfftOps, RfftOpIr, |desc: &RfftOpIr,
-                                      handles: &mut HandleContainer<
-            B::Handle,
-        >| {
-            let signal = handles.get_float_tensor::<B>(&desc.signal);
-            let (re, im) = B::rfft(signal, desc.dim, desc.n);
-
-            handles.register_float_tensor::<B>(&desc.out_re.id, re);
-            handles.register_float_tensor::<B>(&desc.out_im.id, im);
-        });
-
-        let streams = StreamId::current();
-        let client = signal.client.clone();
-
-        let desc = RfftOpIr::create(signal.into_ir(), dim, n, || client.create_empty_handle());
-
-        let mut outputs = client
-            .register(
-                streams,
-                OperationIr::Module(ModuleOperationIr::Rfft(desc.clone())),
-                RfftOps::<B>::new(desc),
-            )
-            .into_iter();
-
-        (outputs.next().unwrap(), outputs.next().unwrap())
+    fn has_attention_backward() -> bool {
+        B::has_attention_backward()
     }
 
-    fn irfft(
-        spectrum_re: FloatTensor<Fusion<B>>,
-        spectrum_im: FloatTensor<Fusion<B>>,
-        dim: usize,
-        n: Option<usize>,
-    ) -> FloatTensor<Fusion<B>> {
-        make_ops!(IRfftOps, IRfftOpIr, |desc: &IRfftOpIr,
-                                        handles: &mut HandleContainer<
-            B::Handle,
-        >| {
-            let input_re = handles.get_float_tensor::<B>(&desc.input_re);
-            let input_im = handles.get_float_tensor::<B>(&desc.input_im);
-
-            let signal = B::irfft(input_re, input_im, desc.dim, desc.n);
-            handles.register_float_tensor::<B>(&desc.out_signal.id, signal);
-        });
+    fn attention_with_logsumexp(
+        query: FloatTensor<Self>,
+        key: FloatTensor<Self>,
+        value: FloatTensor<Self>,
+        options: AttentionModuleOptions,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        make_ops!(
+            AttentionWithLogsumexpOps,
+            AttentionWithLogsumexpOpIr,
+            |args: &AttentionWithLogsumexpOpIr, handles: &mut HandleContainer<B::Handle>| {
+                let query = handles.get_float_tensor::<B>(&args.query);
+                let key = handles.get_float_tensor::<B>(&args.key);
+                let value = handles.get_float_tensor::<B>(&args.value);
+                let (out, logsumexp) =
+                    B::attention_with_logsumexp(query, key, value, args.options.clone().into());
+                handles.register_float_tensor::<B>(&args.out.id, out);
+                handles.register_float_tensor::<B>(&args.logsumexp.id, logsumexp);
+            }
+        );
 
         let streams = StreamId::current();
-        let client = spectrum_re.client.clone();
+        let client = query.client.clone();
+        let desc = AttentionWithLogsumexpOpIr::create(
+            query.into_ir(),
+            key.into_ir(),
+            value.into_ir(),
+            options.into(),
+            || client.create_empty_handle(),
+        );
 
-        let desc = IRfftOpIr::create(spectrum_re.into_ir(), spectrum_im.into_ir(), dim, n, || {
-            client.create_empty_handle()
-        });
-
-        let mut outputs = client
+        let [out, logsumexp] = client
             .register(
                 streams,
-                OperationIr::Module(ModuleOperationIr::IRfft(desc.clone())),
-                IRfftOps::<B>::new(desc),
+                OperationIr::Module(ModuleOperationIr::AttentionWithLogsumexp(desc.clone())),
+                AttentionWithLogsumexpOps::<B>::new(desc),
             )
-            .into_iter();
+            .outputs();
+        (out, logsumexp)
+    }
 
-        outputs.next().unwrap()
+    fn attention_backward(
+        query: FloatTensor<Self>,
+        key: FloatTensor<Self>,
+        value: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        logsumexp: FloatTensor<Self>,
+        out_grad: FloatTensor<Self>,
+        options: AttentionModuleOptions,
+    ) -> AttentionBackward<Self> {
+        make_ops!(
+            AttentionBackwardOps,
+            AttentionBackwardOpIr,
+            |args: &AttentionBackwardOpIr, handles: &mut HandleContainer<B::Handle>| {
+                let query = handles.get_float_tensor::<B>(&args.query);
+                let key = handles.get_float_tensor::<B>(&args.key);
+                let value = handles.get_float_tensor::<B>(&args.value);
+                let out = handles.get_float_tensor::<B>(&args.out);
+                let logsumexp = handles.get_float_tensor::<B>(&args.logsumexp);
+                let out_grad = handles.get_float_tensor::<B>(&args.out_grad);
+                let gradients = B::attention_backward(
+                    query,
+                    key,
+                    value,
+                    out,
+                    logsumexp,
+                    out_grad,
+                    args.options.clone().into(),
+                );
+                handles.register_float_tensor::<B>(&args.query_grad.id, gradients.query_grad);
+                handles.register_float_tensor::<B>(&args.key_grad.id, gradients.key_grad);
+                handles.register_float_tensor::<B>(&args.value_grad.id, gradients.value_grad);
+            }
+        );
+
+        let streams = StreamId::current();
+        let client = query.client.clone();
+        let desc = AttentionBackwardOpIr::create(
+            query.into_ir(),
+            key.into_ir(),
+            value.into_ir(),
+            out.into_ir(),
+            logsumexp.into_ir(),
+            out_grad.into_ir(),
+            options.into(),
+            || client.create_empty_handle(),
+        );
+
+        let [query_grad, key_grad, value_grad] = client
+            .register(
+                streams,
+                OperationIr::Module(ModuleOperationIr::AttentionBackward(Box::new(desc.clone()))),
+                AttentionBackwardOps::<B>::new(desc),
+            )
+            .outputs();
+        AttentionBackward::new(query_grad, key_grad, value_grad)
     }
 
     fn has_ctc_loss_backward() -> bool {
@@ -1673,7 +2127,7 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
         // CTC is treated as its own non-fuseable IR node, the same way
         // `attention` and `conv2d` are. The execute callback drains the input
         // handles and dispatches to `B::ctc_loss` on the inner backend, which
-        // either runs a native kernel (cubecl, libtorch) or the decomposed
+        // either runs a native kernel (cubecl) or the decomposed
         // default - either way it executes on raw inner-backend tensors,
         // never re-entering the fusion stream.
         make_ops!(CtcLossOps, CtcLossOpIr, |args: &CtcLossOpIr,

@@ -1,19 +1,18 @@
 use crate::optim::{
     elemwise::ElemwiseOptimization,
-    reduce::{FusedReduce, ReduceFuser, ReduceFuserInfo},
-    reduce_broadcasted::{ReduceBlockOptimInfo, fuser::full::ReduceBroadcastedFullFuser},
+    reduce::{ReduceFuser, ReduceFuserInfo},
+    reduce_broadcasted::ReduceBlockOptimInfo,
 };
 use burn_fusion::{FuserProperties, OperationFuser};
 use burn_ir::OperationIr;
 use burn_std::Shape;
-use cubecl::Runtime;
 use std::sync::Arc;
 
 /// Responsible for fusing a single reduce block or elementwise block.
 ///
 /// When the block kind is reduce, it supports fuse-on-read and fuse-on-write fusion.
 /// Broadcasting isn't supported; another block should handle it instead.
-pub struct ReduceBlockFuser<R: Runtime> {
+pub struct ReduceBlockFuser {
     /// We use [ReduceFuser] for both elementwise and reduce blocks, keeping only the
     /// fuse-on-read trace if the block is tagged as elementwise.
     ///
@@ -21,8 +20,7 @@ pub struct ReduceBlockFuser<R: Runtime> {
     ///
     /// A single elementwise block can only exist at the end of a full [ReduceBlockFuser],
     /// otherwise the optimization will be included in the reduce fusion block.
-    pub fuser: ReduceFuser<R>,
-    pub(crate) ops: Vec<OperationIr>,
+    pub fuser: ReduceFuser,
     pub(crate) kind: ReduceBlockKind,
 }
 
@@ -54,12 +52,11 @@ pub enum ReduceBlockFusionAnalysis {
     NewBlockRequired,
 }
 
-impl<R: Runtime> ReduceBlockFuser<R> {
+impl ReduceBlockFuser {
     /// Creates a new block.
-    pub fn new(fuser: ReduceFuser<R>) -> Self {
+    pub fn new(fuser: ReduceFuser) -> Self {
         Self {
             fuser: fuser.clone(),
-            ops: Vec::new(),
             kind: ReduceBlockKind::Elemwise,
         }
     }
@@ -74,7 +71,7 @@ impl<R: Runtime> ReduceBlockFuser<R> {
         &self,
         op: &OperationIr,
         status: &ReduceBroadcastedStatus,
-        default_node: &ReduceFuser<R>,
+        default_node: &ReduceFuser,
     ) -> ReduceBlockFusionAnalysis {
         let mut fuser_try = self.fuser.clone();
         let before = fuser_try.len();
@@ -155,14 +152,10 @@ impl<R: Runtime> ReduceBlockFuser<R> {
     /// Ensure [Self::analyze()] is called before this function to confirm the operation is accepted.
     pub fn fuse(&mut self, op: &OperationIr) {
         self.fuser.fuse(op);
-        self.ops.push(op.clone());
 
-        // Update the kind if a reduction is introduced to an elementwise block.
-        if let (Some(reduce), ReduceBlockKind::Elemwise) = (&self.fuser.reduce, &self.kind) {
-            self.kind = ReduceBlockKind::Reduce {
-                ops_index: self.ops.len() - 1,
-                reduce: Box::new(reduce.clone()),
-            };
+        // The block becomes a reduce block once the reduction is fused.
+        if self.fuser.reduce.is_some() {
+            self.kind = ReduceBlockKind::Reduce;
         }
     }
 
@@ -176,24 +169,18 @@ impl<R: Runtime> ReduceBlockFuser<R> {
         properties
     }
 
-    pub fn finish(
-        &mut self,
-        num_ops: &mut usize,
-        full: &mut ReduceBroadcastedFullFuser,
-    ) -> ReduceBlockOptimInfo<R> {
-        full.register(self);
-
+    pub fn finish(&mut self, num_ops: &mut usize) -> ReduceBlockOptimInfo {
         match &self.kind {
             ReduceBlockKind::Elemwise => {
                 let len = self.fuser.fuser_read_fallback.len();
                 let device = self.fuser.device.clone();
                 *num_ops += len;
                 let trace = self.fuser.fuser_read_fallback.finish();
-                let client = R::client(&device);
+                let client = device.client();
                 let elementwise = ElemwiseOptimization::new(trace, client, device, len);
                 ReduceBlockOptimInfo::Elemwise(Arc::new(elementwise))
             }
-            ReduceBlockKind::Reduce { .. } => {
+            ReduceBlockKind::Reduce => {
                 *num_ops += self.fuser.len();
                 ReduceBlockOptimInfo::Reduce(self.fuser.finish_reduce().info)
             }
@@ -201,21 +188,17 @@ impl<R: Runtime> ReduceBlockFuser<R> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum ReduceBlockKind {
     Elemwise,
-    Reduce {
-        ops_index: usize,
-        reduce: Box<FusedReduce>,
-    },
+    Reduce,
 }
 
-impl<R: Runtime> Clone for ReduceBlockFuser<R> {
+impl Clone for ReduceBlockFuser {
     fn clone(&self) -> Self {
         Self {
             fuser: self.fuser.clone(),
-            ops: self.ops.clone(),
-            kind: self.kind.clone(),
+            kind: self.kind,
         }
     }
 }

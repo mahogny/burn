@@ -3,6 +3,38 @@ use burn_tensor::TensorData;
 use burn_tensor::Tolerance;
 
 #[test]
+#[should_panic(expected = "Incompatible size at dimension '1'")]
+fn mask_fill_rejects_incompatible_mask() {
+    let device = Default::default();
+    let input = TestTensor::<2>::zeros([1, 2], &device);
+    let mask = TestTensorBool::<2>::zeros([1, 3], &device);
+
+    let _ = input.mask_fill(mask, 1.0);
+}
+
+#[test]
+#[should_panic(expected = "Incompatible sizes at dimension 1 (input=1, mask=3, replacement=2)")]
+fn mask_where_rejects_incompatible_mask_and_replacement() {
+    let device = Default::default();
+    let input = TestTensor::<2>::zeros([1, 1], &device);
+    let mask = TestTensorBool::<2>::zeros([1, 3], &device);
+    let replacement = TestTensor::<2>::zeros([1, 2], &device);
+
+    let _ = input.mask_where(mask, replacement);
+}
+
+#[test]
+#[should_panic(expected = "Incompatible sizes at dimension 0 (input=2, mask=3, replacement=1)")]
+fn mask_where_rejects_incompatible_input_and_mask() {
+    let device = Default::default();
+    let input = TestTensor::<1>::zeros([2], &device);
+    let mask = TestTensorBool::<1>::zeros([3], &device);
+    let replacement = TestTensor::<1>::zeros([1], &device);
+
+    let _ = input.mask_where(mask, replacement);
+}
+
+#[test]
 fn should_support_mask_fill_swap_dims() {
     let device = Default::default();
     let tensor_1 = TestTensorInt::arange(0..16, &device).float();
@@ -74,6 +106,78 @@ fn should_support_mask_where_broadcast_value_small() {
     let expected = TensorData::from([1., 3.]);
 
     output.into_data().assert_eq(&expected, false);
+}
+
+#[test]
+fn should_support_mask_where_broadcast_inputs_smaller_than_mask() {
+    let device = Default::default();
+    // Concrete, uniquely owned inputs expose the standalone kernel's in-place path.
+    let tensor = TestTensor::<2>::from_data([[2.0]], &device);
+    let value = TestTensor::<2>::from_data([[7.0]], &device);
+    let mask = TestTensorBool::<2>::from_data([[true, false], [false, true]], &device);
+
+    let output = tensor.mask_where(mask, value);
+
+    assert_eq!(output.dims(), [2, 2]);
+    output
+        .into_data()
+        .assert_eq(&TensorData::from([[7.0, 2.0], [2.0, 7.0]]), false);
+}
+
+#[test]
+fn should_support_mask_fill_broadcast_input_smaller_than_mask() {
+    let device = Default::default();
+    let tensor = TestTensor::<2>::from_data([[2.0]], &device);
+    let mask = TestTensorBool::<2>::from_data([[true, false], [false, true]], &device);
+
+    let output = tensor.mask_fill(mask, 7.0);
+
+    assert_eq!(output.dims(), [2, 2]);
+    output
+        .into_data()
+        .assert_eq(&TensorData::from([[7.0, 2.0], [2.0, 7.0]]), false);
+}
+
+#[test]
+fn should_support_mask_fill_broadcast_shared_input_smaller_than_mask() {
+    let device = Default::default();
+    let tensor = TestTensor::<2>::from_data([[2.0]], &device);
+    let mask = TestTensorBool::<2>::from_data([[true, false], [false, true]], &device);
+
+    let output = tensor.clone().mask_fill(mask, 7.0);
+
+    output
+        .into_data()
+        .assert_eq(&TensorData::from([[7.0, 2.0], [2.0, 7.0]]), false);
+    tensor
+        .into_data()
+        .assert_eq(&TensorData::from([[2.0]]), false);
+}
+
+#[test]
+fn should_support_mask_fill_broadcast_row_input_and_column_mask() {
+    let device = Default::default();
+    let tensor = TestTensor::<2>::from_data([[1.0, 2.0, 3.0]], &device);
+    let mask = TestTensorBool::<2>::from_data([[true], [false]], &device);
+
+    let output = tensor.mask_fill(mask, 7.0);
+
+    output
+        .into_data()
+        .assert_eq(&TensorData::from([[7.0, 7.0, 7.0], [1.0, 2.0, 3.0]]), false);
+}
+
+#[test]
+fn should_support_mask_fill_broadcast_to_empty_output() {
+    let device = Default::default();
+    let tensor = TestTensor::<1>::from_data([2.0], &device);
+    let mask = TestTensorBool::<1>::from_data(TensorData::new(Vec::<bool>::new(), [0]), &device);
+
+    let output = tensor.mask_fill(mask, 7.0);
+
+    output
+        .into_data()
+        .assert_eq(&TensorData::new(Vec::<f32>::new(), [0]), false);
 }
 
 #[test]
@@ -243,4 +347,17 @@ fn should_support_mask_fill_narrowed_tensor() {
     output
         .into_data()
         .assert_eq(&TensorData::from([0.0, 3.0, 4.0, 0.0]), false);
+}
+
+#[test]
+fn mask_scatter_uses_logical_order_of_transposed_mask() {
+    let tensor = TestTensor::<2>::from([[1., 2., 3.], [4., 5., 6.]]);
+    let mask = TestTensorBool::<2>::from([[false, true], [true, false], [true, false]]).transpose();
+    let source = TestTensor::<1>::from([10., 20., 30.]);
+
+    let output = tensor.mask_scatter(mask, source);
+
+    output
+        .into_data()
+        .assert_eq(&TensorData::from([[1., 10., 20.], [30., 5., 6.]]), false);
 }

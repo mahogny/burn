@@ -1,12 +1,12 @@
 use super::{HandleInput, HandleOutput, LaunchPlan, ReferenceSelection};
-use crate::engine::launch::layout::permuted_innermost_axis;
 use crate::engine::launch::runner::TraceRunner;
 use crate::engine::trace::{FuseResources, TensorView, TraceError, TuneOutput, block::FuseBlock};
 use crate::{
     CubeFusionHandle,
     engine::{
         codegen::ir::{
-            FuseBlockConfig, FuseOp, FuseType, GlobalArgsLaunch, RefLayout, VirtualLayout,
+            ConcatArgsLaunch, FuseArg, FuseBlockConfig, FuseOp, FuseType, GlobalArgsLaunch,
+            RefLayout, VirtualLayout,
         },
         codegen::tensor::GlobalTensorArg,
     },
@@ -14,43 +14,36 @@ use crate::{
 use burn_fusion::stream::{Context, ScalarId};
 use burn_ir::ScalarIr;
 use cubecl::{
-    Runtime,
-    client::ComputeClient,
+    client::Client,
     ir::{AddressType, Type},
     prelude::{InputScalar, TensorArg},
 };
-use std::marker::PhantomData;
 
 /// Execute a [plan](LaunchPlan) using a [runner](TraceRunner) modifying the [context](Context).
-pub struct LaunchPlanExecutor<'a, R: Runtime> {
+pub struct LaunchPlanExecutor<'a> {
     resources: &'a FuseResources,
     blocks: &'a Vec<FuseBlock>,
-    _r: PhantomData<R>,
 }
 
 #[derive(new, Debug)]
-pub struct ExecutionError<R: Runtime, Runner: TraceRunner<R>> {
+pub struct ExecutionError<Runner: TraceRunner> {
     pub error: TraceError<Runner::Error>,
-    pub handles_input: Vec<HandleInput<R>>,
-    pub handles_output: Vec<HandleOutput<R>>,
+    pub handles_input: Vec<HandleInput>,
+    pub handles_output: Vec<HandleOutput>,
 }
 
-impl<'a, R: Runtime> LaunchPlanExecutor<'a, R> {
+impl<'a> LaunchPlanExecutor<'a> {
     pub fn new(resources: &'a FuseResources, blocks: &'a Vec<FuseBlock>) -> Self {
-        Self {
-            resources,
-            blocks,
-            _r: PhantomData,
-        }
+        Self { resources, blocks }
     }
 
-    pub fn execute<Runner: TraceRunner<R>>(
+    pub fn execute<Runner: TraceRunner>(
         self,
-        client: &ComputeClient<R>,
+        client: &Client,
         runner: &Runner,
-        context: &mut Context<CubeFusionHandle<R>>,
-        plan: LaunchPlan<'a, R>,
-    ) -> Result<TuneOutput<R>, ExecutionError<R, Runner>> {
+        context: &mut Context<CubeFusionHandle>,
+        plan: LaunchPlan<'a>,
+    ) -> Result<TuneOutput, ExecutionError<Runner>> {
         let mut num_writes = 0;
         for b in plan.blocks.iter() {
             for writes in b.writes.values() {
@@ -64,10 +57,11 @@ impl<'a, R: Runtime> LaunchPlanExecutor<'a, R> {
         };
 
         #[cfg(not(feature = "autotune-checks"))]
-        let mut tune_output = TuneOutput::UnChecked(PhantomData);
+        let mut tune_output = TuneOutput::UnChecked;
 
         if num_writes == 0 {
             // Nothing to write, can skip execution.
+            self.drop_unused_handles(context);
             return Ok(tune_output);
         }
 
@@ -94,7 +88,7 @@ impl<'a, R: Runtime> LaunchPlanExecutor<'a, R> {
             context,
             &mut inputs,
         );
-        register_outputs::<R>(
+        register_outputs(
             plan.handle_outputs.clone(),
             &input_vector_sizes,
             &mut outputs,
@@ -113,32 +107,55 @@ impl<'a, R: Runtime> LaunchPlanExecutor<'a, R> {
         let mut configs = Vec::with_capacity(plan.blocks.len());
 
         for (block_plan, block) in plan.blocks.into_iter().zip(self.blocks) {
-            // Which axis a vector runs along. Only a concrete reference can be
-            // permuted; the virtual ones are indexed through a transform written
-            // against the last dimension. The vectorization planner picks a tensor's
-            // axis by the same rule, so the axis a vector is sized along and the one
-            // it is stepped along are the same.
-            let vector_axis = match &block_plan.reference {
-                ReferenceSelection::Concrete { shape, strides, .. } => {
-                    permuted_innermost_axis(shape, strides)
+            let vector_axis = block_plan
+                .vector_axis
+                .unwrap_or(plan.rank.saturating_sub(1));
+
+            let mut ops = Vec::<FuseOp>::new();
+
+            for read_ops in block_plan.reads.into_values() {
+                for op in read_ops {
+                    ops.push(op);
                 }
-                _ => None,
             }
-            .unwrap_or(plan.rank.saturating_sub(1));
+
+            let concat_args_offset = inputs.concats.values.len();
+            for op in &block.ops {
+                if let FuseOp::Cat {
+                    inputs: tensors,
+                    dim,
+                    ..
+                } = op
+                {
+                    let args = concat_args(
+                        &inputs,
+                        tensors,
+                        *dim,
+                        vector_axis,
+                        block_plan.width,
+                        &block_plan.reference,
+                    );
+                    inputs.concats.push(args);
+                }
+                ops.push(op.clone());
+            }
+
+            for opsw in block_plan.writes.into_values() {
+                for op in opsw {
+                    ops.push(op);
+                }
+            }
 
             let reference = match block_plan.reference {
                 ReferenceSelection::Concrete { layout, .. } => RefLayout::Concrete(layout),
                 ReferenceSelection::VirtualShape { original, .. } => {
-                    RefLayout::Virtual(VirtualLayout::Shape(original, block_plan.width))
+                    RefLayout::Virtual(VirtualLayout::Shape(original))
                 }
                 ReferenceSelection::SwapDims { original, dims } => {
                     RefLayout::Virtual(VirtualLayout::SwapDims(original, dims))
                 }
                 ReferenceSelection::Reshaped { reshape_pos } => {
-                    RefLayout::Virtual(VirtualLayout::Reshaped {
-                        reshape_pos,
-                        vector_size: block_plan.width,
-                    })
+                    RefLayout::Virtual(VirtualLayout::Reshaped { reshape_pos })
                 }
                 ReferenceSelection::Runtime { pos } => {
                     RefLayout::Virtual(VirtualLayout::Runtime { pos })
@@ -152,28 +169,11 @@ impl<'a, R: Runtime> LaunchPlanExecutor<'a, R> {
                 }
             };
 
-            let mut ops = Vec::<FuseOp>::new();
-
-            for read_ops in block_plan.reads.into_values() {
-                for op in read_ops {
-                    ops.push(op);
-                }
-            }
-
-            for op in block.ops.iter() {
-                ops.push(op.clone());
-            }
-
-            for opsw in block_plan.writes.into_values() {
-                for op in opsw {
-                    ops.push(op);
-                }
-            }
-
             let config = FuseBlockConfig {
                 rank: plan.rank,
                 ref_layout: reference,
                 ops,
+                concat_args_offset,
                 width: block_plan.width,
                 vector_axis,
             };
@@ -188,14 +188,61 @@ impl<'a, R: Runtime> LaunchPlanExecutor<'a, R> {
             )
         })?;
 
+        self.drop_unused_handles(context);
         Ok(tune_output)
     }
 }
 
-fn register_inputs<R: Runtime>(
-    handle_inputs: Vec<HandleInput<R>>,
-    inputs: &mut GlobalArgsLaunch<R>,
-) {
+impl<'a> LaunchPlanExecutor<'a> {
+    /// Removes handles for tensors dropped inside this trace only after the runner succeeds, so
+    /// rollback on a runner error still leaves every dropped operand handle intact for fallback.
+    fn drop_unused_handles(&self, context: &mut Context<CubeFusionHandle>) {
+        for id in self.resources.dropped.iter() {
+            if let Some(tensor_global) = context.tensors.get(id) {
+                context.handles.remove_handle(tensor_global.id);
+            }
+        }
+    }
+}
+
+fn concat_args(
+    inputs: &GlobalArgsLaunch,
+    tensors: &[FuseArg],
+    dim: usize,
+    vector_axis: usize,
+    width: usize,
+    reference: &ReferenceSelection,
+) -> ConcatArgsLaunch {
+    let mut contiguous = match reference {
+        ReferenceSelection::Concrete { shape, strides, .. } => {
+            burn_std::is_contiguous(shape, strides)
+        }
+        ReferenceSelection::VirtualShape { .. }
+        | ReferenceSelection::Reshaped { .. }
+        | ReferenceSelection::SwapDims { .. } => true,
+        ReferenceSelection::Runtime { .. } | ReferenceSelection::Searching => false,
+    };
+    let mut boundaries = cubecl::prelude::SequenceArg::new();
+    let mut end = 0;
+    let mut whole_vectors = true;
+    for (i, tensor) in tensors.iter().enumerate() {
+        let arg = inputs.resolve_arg(tensor);
+        contiguous = contiguous && burn_std::is_contiguous(arg.shape(), arg.strides());
+        end += arg.shape()[dim];
+        // Only interior boundaries can split a vector between two inputs.
+        if i + 1 < tensors.len() {
+            boundaries.push(end);
+            whole_vectors &= dim != vector_axis || end.is_multiple_of(width);
+        }
+    }
+    ConcatArgsLaunch {
+        boundaries,
+        whole_vectors,
+        contiguous,
+    }
+}
+
+fn register_inputs(handle_inputs: Vec<HandleInput>, inputs: &mut GlobalArgsLaunch) {
     for hi in handle_inputs {
         match hi {
             HandleInput::Normal(hi) => {
@@ -232,11 +279,11 @@ fn register_inputs<R: Runtime>(
     }
 }
 
-fn register_outputs<R: Runtime>(
-    handle_outputs: Vec<HandleOutput<R>>,
+fn register_outputs(
+    handle_outputs: Vec<HandleOutput>,
     input_vector_sizes: &[usize],
-    outputs: &mut GlobalArgsLaunch<R>,
-    #[allow(unused_variables)] tune_output: &mut TuneOutput<R>,
+    outputs: &mut GlobalArgsLaunch,
+    #[allow(unused_variables)] tune_output: &mut TuneOutput,
 ) {
     for item in handle_outputs {
         match item {
@@ -300,11 +347,11 @@ fn register_outputs<R: Runtime>(
     }
 }
 
-fn register_scalars<'h, R: Runtime>(
+fn register_scalars<'h>(
     scalars: impl Iterator<Item = &'h (FuseType, u64)>,
     views: impl DoubleEndedIterator<Item = &'h TensorView>,
-    context: &mut Context<CubeFusionHandle<R>>,
-    inputs: &mut GlobalArgsLaunch<R>,
+    context: &mut Context<CubeFusionHandle>,
+    inputs: &mut GlobalArgsLaunch,
 ) {
     for (precision, id) in scalars {
         let dtype = precision.into_storage_type();

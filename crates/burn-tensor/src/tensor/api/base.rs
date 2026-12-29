@@ -1,5 +1,5 @@
 #![allow(clippy::single_range_in_vec_init)]
-use crate::check::{unwrap_dim_index, unwrap_shape_reshape};
+use crate::check::{reshape_size, unwrap_dim_index};
 use crate::kind::Basic;
 use crate::ops::BridgeTensor;
 
@@ -137,17 +137,26 @@ where
         self.primitive.dtype()
     }
 
-    /// Whether this tensor's buffer can be mutated in place — i.e. this handle
-    /// uniquely owns the allocation, so an in-place op writes it directly
-    /// instead of copying first (see `TensorMetadata::can_mut`).
+    /// Whether the backend considers this tensor eligible for an in-place write.
+    /// Unfused CubeCL checks whether this handle uniquely owns the buffer. Fusion
+    /// checks whether the logical tensor is uniquely held. Backends that cannot
+    /// determine ownership conservatively return `false`.
     ///
-    /// Backends that track buffer ownership (cubecl, fusion, tch) answer
-    /// precisely from the handle reference count; others conservatively return
-    /// `false` — they may alias the buffer, so an in-place write can't be
-    /// assumed safe. Useful to assert a hot-path op (e.g. a KV-cache
-    /// `slice_assign`) stays in place rather than silently copying.
+    /// Even when this returns `true`, an operation may allocate a separate output
+    /// buffer. For example, while CubeCL plans or records a graph, a uniquely held fusion
+    /// tensor can return `true` even though the fused kernel writes to a separate
+    /// output buffer. An unfused CubeCL tensor returns `false` during capture.
     pub fn can_mut(&self) -> bool {
         self.primitive.can_mut()
+    }
+
+    /// Returns the unique identifier of the tensor if allocated on `CaptureBackend`.
+    ///
+    /// # Panics
+    /// Panics if the tensor is not allocated on `CaptureBackend`.
+    #[cfg(feature = "capture")]
+    pub fn capture_id(&self) -> burn_capture::TensorId {
+        burn_capture::CaptureTensor::capture_id(self)
     }
 
     /// Create an empty tensor of the given shape.
@@ -169,12 +178,16 @@ where
         let opt = options.into();
         let shape = shape.into();
         let dtype = opt.resolve_dtype::<K>();
-        check!(TensorCheck::creation_ops::<D>("Empty", &shape));
+        check!(TensorCheck::creation_ops(Some(D), "Empty", &shape));
         Self::new(K::empty(shape, &opt.device, dtype))
     }
 
     /// Create an empty tensor with the same shape, dtype, and device as the current tensor.
     ///
+    /// # Panics
+    ///
+    /// If the tensor is quantized. This method preserves the input dtype,
+    /// but quantized tensor creation is not supported.
     ///
     /// # Example
     /// ```rust
@@ -187,7 +200,20 @@ where
     /// let tensor = tensor.empty_like();
     /// ```
     pub fn empty_like(&self) -> Self {
-        Self::new(K::empty(self.shape(), &self.device(), self.dtype()))
+        let dtype = self.dtype();
+        check!(TensorCheck::quantized_unsupported("Empty Like", dtype));
+        Self::new(K::empty(self.shape(), &self.device(), dtype))
+    }
+
+    /// The dtype to create a new tensor with so that it matches this one, used by ops that
+    /// build their output from scratch (e.g. short-circuiting to an empty result). Quantized
+    /// dtypes fall back to the device default float dtype, since tensors can't be created
+    /// directly in a quantized dtype.
+    pub(crate) fn creation_dtype(&self) -> DType {
+        match self.dtype() {
+            DType::QFloat(_) => TensorCreationOptions::new(self.device()).resolve_dtype::<K>(),
+            dtype => dtype,
+        }
     }
 
     /// Create a tensor of the given shape where each element is zero.
@@ -206,11 +232,16 @@ where
         let opt = options.into();
         let shape = shape.into();
         let dtype = opt.resolve_dtype::<K>();
-        check!(TensorCheck::creation_ops::<D>("Zeros", &shape));
+        check!(TensorCheck::creation_ops(Some(D), "Zeros", &shape));
         Self::new(K::zeros(shape, &opt.device, dtype))
     }
 
     /// Returns a new tensor with the same shape, dtype, and device as the current tensor filled with zeros.
+    ///
+    /// # Panics
+    ///
+    /// If the tensor is quantized. This method preserves the input dtype,
+    /// but quantized tensor creation is not supported.
     ///
     /// # Example
     ///
@@ -224,7 +255,9 @@ where
     /// // [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
     /// ```
     pub fn zeros_like(&self) -> Self {
-        Self::new(K::zeros(self.shape(), &self.device(), self.dtype()))
+        let dtype = self.dtype();
+        check!(TensorCheck::quantized_unsupported("Zeros Like", dtype));
+        Self::new(K::zeros(self.shape(), &self.device(), dtype))
     }
 
     /// Create a tensor of the given shape where each element is one.
@@ -243,11 +276,16 @@ where
         let opt = options.into();
         let shape = shape.into();
         let dtype = opt.resolve_dtype::<K>();
-        check!(TensorCheck::creation_ops::<D>("Ones", &shape));
+        check!(TensorCheck::creation_ops(Some(D), "Ones", &shape));
         Self::new(K::ones(shape, &opt.device, dtype))
     }
 
     /// Returns a new tensor with the same shape, dtype, and device as the current tensor filled with ones.
+    ///
+    /// # Panics
+    ///
+    /// If the tensor is quantized. This method preserves the input dtype,
+    /// but quantized tensor creation is not supported.
     ///
     /// # Example
     ///
@@ -261,7 +299,9 @@ where
     /// // [[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]]
     /// ```
     pub fn ones_like(&self) -> Self {
-        Self::new(K::ones(self.shape(), &self.device(), self.dtype()))
+        let dtype = self.dtype();
+        check!(TensorCheck::quantized_unsupported("Ones Like", dtype));
+        Self::new(K::ones(self.shape(), &self.device(), dtype))
     }
 
     /// Create a tensor of the given shape where each element is equal to the provided value.
@@ -284,7 +324,7 @@ where
         let opt = options.into();
         let shape = shape.into();
         let dtype = opt.resolve_dtype::<K>();
-        check!(TensorCheck::creation_ops::<D>("Full", &shape));
+        check!(TensorCheck::creation_ops(Some(D), "Full", &shape));
         Self::new(K::full(
             shape,
             Scalar::new(fill_value, &dtype),
@@ -295,6 +335,11 @@ where
 
     /// Returns a new tensor with the same shape, dtype, and device as the current tensor,
     /// filled with the provided value.
+    ///
+    /// # Panics
+    ///
+    /// If the tensor is quantized. This method preserves the input dtype,
+    /// but quantized tensor creation is not supported.
     ///
     /// # Example
     ///
@@ -309,6 +354,7 @@ where
     /// ```
     pub fn full_like<E: ElementConversion>(&self, fill_value: E) -> Self {
         let dtype = self.dtype();
+        check!(TensorCheck::quantized_unsupported("Full Like", dtype));
         Self::new(K::full(
             self.shape(),
             Scalar::new(fill_value, &dtype),
@@ -351,34 +397,51 @@ where
     ///
     /// The tensor has the same data and number of elements as the input.
     ///
-    /// A `-1` in the shape is used to infer the remaining dimensions, e.g.: `[2, -1]`
-    /// will reshape the tensor with [2, 3, 4] dimensions to [2, 12].
+    /// Nonnegative dimensions are literal sizes, including zero-length dimensions. An array
+    /// can contain a single `-1` to infer a dimension from the element count. For example,
+    /// `[2, -1]` reshapes an input of shape `[2, 3, 4]` to `[2, 12]`.
     ///
-    /// A `0` in the shape instructs to keep the current dimension from the original tensor,
-    /// e.g.: `[2, 0, 4]` will reshape the tensor with [2, 3, 4] dimensions to [2, 3, 4].
-    /// This is useful when reshaping tensors with unknown dimensions and combining with `-1`
-    /// to infer the remaining dimensions, e.g. `[0, -1]` will reshape the tensor
-    /// with [1, 3, 4] dimensions to [1, 12].
+    /// A [`Shape`] is an already-resolved result containing concrete dimension sizes. It is
+    /// used as given, including any zero-length dimensions, with no dimension inference.
+    ///
+    /// Wrap an array in [`ZeroDimPlaceholders`] to make `0` copy the input dimension at the
+    /// same position instead. For example, `ZeroDimPlaceholders([0, -1])` reshapes an input
+    /// of shape `[2, 3, 4]` to `[2, 12]`. This opt-in follows ONNX's `allowzero=0` semantics;
+    /// ordinary arrays follow `allowzero=1` semantics.
     ///
     /// # Arguments
-    /// - `shape`: The new shape of the tensor.
+    /// - `shape`: An array, a resolved [`Shape`], or an array wrapped in [`ZeroDimPlaceholders`].
     ///
     /// # Panics
-    /// - If the tensor contains more than one `-1` in the shape.
-    /// - If the tensor contains values that are not positive (other than -1).
-    /// - If the shape does not match the number of elements of the original shape.
+    /// - If the shape array contains more than one `-1`.
+    /// - If the shape array contains a dimension below `-1`.
+    /// - If `-1` cannot be inferred uniquely, including when another resolved dimension is zero.
+    /// - If a `0` in [`ZeroDimPlaceholders`] has no corresponding input dimension to copy.
+    /// - If the product of the known dimensions overflows `usize`.
+    /// - If the resolved shape does not have the same number of elements as the original shape.
+    /// - If a given [`Shape`] does not have `D2` dimensions.
     ///
     /// # Example
     ///
     /// ```rust
-    /// use burn_tensor::Tensor;
+    /// use burn_tensor::{Shape, Tensor, ZeroDimPlaceholders};
     ///
     /// let device = Default::default();
     /// // Create a tensor with dimensions [2, 3, 4]
     /// let tensor = Tensor::<3>::ones([2, 3, 4], &device);
-    /// // Reshape it to [2, 12], where 12 is inferred from the number of elements.
-    /// let reshaped = tensor.reshape([2, -1]);
-    /// println!("{reshaped}");
+    /// // Infer the second dimension.
+    /// let reshaped = tensor.clone().reshape([2, -1]);
+    /// assert_eq!(reshaped.dims(), [2, 12]);
+    /// // Explicitly copy the first input dimension and infer the second.
+    /// let reshaped = tensor.reshape(ZeroDimPlaceholders([0, -1]));
+    /// assert_eq!(reshaped.dims(), [2, 12]);
+    ///
+    /// // Arrays and Shape both preserve literal zeros.
+    /// let empty = Tensor::<3>::zeros([1, 24, 0], &device);
+    /// let reshaped = empty.clone().reshape([1, 24, 16, 0]);
+    /// assert_eq!(reshaped.dims(), [1, 24, 16, 0]);
+    /// let reshaped: Tensor<4> = empty.reshape(Shape::new([1, 24, 16, 0]));
+    /// assert_eq!(reshaped.dims(), [1, 24, 16, 0]);
     /// ```
     pub fn reshape<const D2: usize, S: ReshapeArgs<D2>>(self, shape: S) -> Tensor<D2, K> {
         // Convert reshape args to shape
@@ -388,9 +451,9 @@ where
 
     /// Transpose the tensor.
     ///
-    /// For a 2D tensor, this is the standard matrix transpose. For `D > 2`, the transpose is
-    /// applied on the last two dimensions. For example, the transpose of a tensor with shape
-    /// `[1, 2, 3, 4]` will have shape `[1, 2, 4, 3]`.
+    /// For a 2D tensor, this is the standard matrix transpose. For `D > 2`, it swaps the last
+    /// two dimensions. For example, a tensor with shape `[1, 2, 3, 4]` becomes `[1, 2, 4, 3]`.
+    /// For a 1D tensor, the transpose is the identity.
     ///
     /// See also [`permute`](Tensor::permute).
     ///
@@ -418,6 +481,9 @@ where
     /// println!("{transposed}");
     /// ```
     pub fn transpose(self) -> Tensor<D, K> {
+        if D == 1 {
+            return self;
+        }
         Tensor::new(K::transpose(self.primitive))
     }
 
@@ -519,7 +585,7 @@ where
         if no_op {
             self
         } else {
-            check!(TensorCheck::permute(fixed_axes));
+            check!(TensorCheck::permute(D, &fixed_axes));
             Tensor::new(K::permute(self.primitive, &fixed_axes))
         }
     }
@@ -668,6 +734,10 @@ where
     ///
     /// A new `Tensor<D2, K>` instance with the specified range of dimensions flattened.
     ///
+    /// # Panics
+    ///
+    /// Panics if the range is invalid or `D2` differs from the flattened rank.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -690,7 +760,7 @@ where
     ) -> Tensor<D2, K> {
         let start_dim = unwrap_dim_index(start_dim.try_dim_index(D), "Flatten");
         let end_dim = unwrap_dim_index(end_dim.try_dim_index(D), "Flatten");
-        check!(TensorCheck::flatten::<D, D2>(start_dim, end_dim));
+        check!(TensorCheck::flatten(D, D2, start_dim, end_dim));
         let new_shape = self.shape().flatten_dims(start_dim, end_dim);
 
         Tensor::new(K::reshape(self.primitive, new_shape))
@@ -731,7 +801,7 @@ where
             .iter()
             .filter_map(|&dim| if dim == 1 { None } else { Some(dim) })
             .collect::<Vec<_>>();
-        check!(TensorCheck::squeeze_dims_len::<D2>(new_dims.len()));
+        check!(TensorCheck::squeeze_dims_len(Some(D2), new_dims.len()));
 
         Tensor::new(K::reshape(self.primitive, new_dims.into()))
     }
@@ -749,7 +819,8 @@ where
     ///
     /// # Panics
     ///
-    /// If the size in the squeezed dimension is not 1.
+    /// Panics if the axis is invalid, its size differs from 1, or `D2` differs from
+    /// the resulting positive rank.
     ///
     /// # Returns
     ///
@@ -774,37 +845,21 @@ where
     /// println!("{squeezed}");
     /// ```
     pub fn squeeze_dim<const D2: usize>(self, dim: impl AsIndex) -> Tensor<D2, K> {
-        let dim = unwrap_dim_index(dim.try_dim_index(D), "Squeeze");
-        check!(TensorCheck::squeeze::<D2>(dim, &self.shape()));
-
-        let current_dims = self.shape();
-        let mut new_dims: [usize; D2] = [0; D2];
-
-        new_dims[..dim].copy_from_slice(&current_dims[..dim]);
-        new_dims[dim..].copy_from_slice(&current_dims[dim + 1..]);
-
-        check!(TensorCheck::squeeze_dims_len::<D2>(new_dims.len()));
-        Tensor::new(K::reshape(self.primitive, new_dims.into()))
+        let mut shape = self.shape();
+        let dim = unwrap_dim_index(dim.try_dim_index(shape.len()), "Squeeze");
+        check!(TensorCheck::squeeze(dim, &shape));
+        shape.remove(dim);
+        check!(TensorCheck::squeeze_dims_len(Some(D2), shape.len()));
+        Tensor::new(K::reshape(self.primitive, shape))
     }
 
-    /// Removes specified dimensions of size 1 from a tensor's shape. This function takes a tensor and
-    /// an array of dimensions (`dims`) to be squeezed. If `dims` is provided, only the dimensions
-    /// specified in this array will be removed. Each dimension in `dims` should correspond to a size of 1
-    /// in the tensor; otherwise, the dimension will not be squeezed. If `dims` is empty, all single-dimensional entries
-    /// in the tensor will be removed. If entries in `dims` are negative, then dimensions will be counted
-    /// from the back.
+    /// Removes the selected singleton dimensions. An empty list selects all singleton
+    /// dimensions. Negative indices count from the end of the original shape.
     ///
-    /// # Arguments
+    /// # Panics
     ///
-    /// - `dims`: The dimension(s) to be squeezed.
-    ///
-    /// # Type Parameters
-    ///
-    ///  - `D2`: The resulting number of dimensions in the squeezed tensor.
-    ///
-    /// # Returns
-    ///
-    /// A new `Tensor<D2, K>` instance with the specified dimensions removed.
+    /// Panics if an axis is invalid, a selected dimension has size other than one,
+    /// or the resulting rank is zero or differs from `D2`.
     ///
     /// # Example
     ///
@@ -844,24 +899,21 @@ where
         dim_indices.dedup();
 
         // Make sure squeeze_dims doesn't result in a tensor with < 1 dimensions
-        check!(TensorCheck::squeeze_dims_input::<D2>(
-            &dim_indices,
-            &current_dims
-        ));
+        check!(TensorCheck::squeeze_dims_input(&dim_indices, &current_dims));
 
         // Calculate new dimensions
         let mut new_dims = Vec::new();
         for (index, &dim_size) in current_dims.iter().enumerate() {
             // Exclude the dimension if it's explicitly marked for squeezing
             if dim_indices.contains(&index) {
-                check!(TensorCheck::squeeze::<D2>(index, &current_dims));
+                check!(TensorCheck::squeeze(index, &current_dims));
                 continue;
             }
             new_dims.push(dim_size);
         }
 
         // Check that after squeezing, we still respect the D2 size
-        check!(TensorCheck::squeeze_dims_len::<D2>(new_dims.len()));
+        check!(TensorCheck::squeeze_dims_len(Some(D2), new_dims.len()));
 
         Tensor::new(K::reshape(self.primitive, new_dims.into()))
     }
@@ -894,7 +946,7 @@ where
     /// println!("{unsqueezed}");
     /// ```
     pub fn unsqueeze<const D2: usize>(self) -> Tensor<D2, K> {
-        check!(TensorCheck::unsqueeze::<D, D2>());
+        check!(TensorCheck::unsqueeze(D, D2));
 
         let mut dims = [1; D2];
         let num_ones = D2 - D;
@@ -925,7 +977,7 @@ where
     /// ```
     pub fn unsqueeze_dim<const D2: usize>(self, dim: impl AsIndex) -> Tensor<D2, K> {
         let dim = unwrap_dim_index(dim.try_dim_index(D + 1), "Unsqueeze");
-        check!(TensorCheck::unsqueeze_dim::<D, D2>(dim));
+        check!(TensorCheck::unsqueeze_dim(D, D2, dim));
 
         let mut dims = [1; D2];
         let shape = self.shape();
@@ -972,7 +1024,7 @@ where
             .map(|d| {
                 let d = d.as_index();
                 // check if the dimension is in the acceptable range
-                check!(TensorCheck::unsqueeze_dims::<{ D2 }>(d));
+                check!(TensorCheck::unsqueeze_dims(D2, d));
                 (if d < 0 {
                     neg_offset -= 1; // handle multiple negative indices (decrease dim value in reverse)
                     d + neg_offset as isize + 1
@@ -1002,7 +1054,7 @@ where
         // so we re-check here to surface a clear `TensorCheck` error instead of
         // letting the copy loop panic on an out-of-bounds `old_dims` read.
         for &dim_index in &dim_indices {
-            check!(TensorCheck::unsqueeze_dims::<{ D2 }>(dim_index as isize));
+            check!(TensorCheck::unsqueeze_dims(D2, dim_index as isize));
         }
 
         // Loop over the entries/indices of the `new_dims` array.
@@ -1088,10 +1140,11 @@ where
             );
         }
 
+        let split = self.shape()[dim] - shift;
         Tensor::cat(
             vec![
-                self.clone().slice_dim(dim, shift..),
-                self.slice_dim(dim, ..shift),
+                self.clone().slice_dim(dim, split..),
+                self.slice_dim(dim, ..split),
             ],
             dim,
         )
@@ -1308,7 +1361,7 @@ where
         let slices = slices.into_slices(&shape);
 
         // Validate slices
-        check!(TensorCheck::slice::<D>(&shape, &slices));
+        check!(TensorCheck::slice(&shape, &slices));
 
         // Calculate output shape and check for empty slices
         let mut output_dims = shape.clone();
@@ -1318,7 +1371,7 @@ where
 
         // Return empty tensor if any dimension is 0 (empty slice)
         if output_dims.contains(&0) {
-            return Self::empty(output_dims, &self.device());
+            return Self::new(K::empty(output_dims, &self.device(), self.creation_dtype()));
         }
         Self::new(K::slice(self.primitive, &slices))
     }
@@ -1403,11 +1456,7 @@ where
             return self;
         }
 
-        check!(TensorCheck::slice_assign::<D>(
-            &shape,
-            &values.shape(),
-            &slices
-        ));
+        check!(TensorCheck::slice_assign(&shape, &values.shape(), &slices));
 
         Self::new(K::slice_assign(self.primitive, &slices, values.primitive))
     }
@@ -1475,7 +1524,7 @@ where
         let shape = self.shape();
         let slices = slices.into_slices(&shape);
 
-        check!(TensorCheck::slice::<D>(&shape, &slices));
+        check!(TensorCheck::slice(&shape, &slices));
 
         let slice_shape = shape.slice(&slices).unwrap();
         let value = Tensor::<1, K>::from_data([value], (&self.device(), self.dtype()));
@@ -1594,9 +1643,40 @@ where
         K::device(&self.primitive)
     }
 
-    /// Move the tensor to the given device.
+    /// Moves the tensor to the target device's compute resource.
+    ///
+    /// Boolean values and storage dtype are preserved when the destination supports that storage.
+    /// Otherwise, boolean tensors use the destination's configured bool storage dtype.
+    ///
+    /// This operation preserves the tensor's autodiff association and gradient-checkpointing
+    /// strategy; the target device's autodiff configuration isn't applied. Tensors newly created
+    /// on a device inherit its configuration, while tensors moved to that device retain their
+    /// existing one. Change it explicitly with [`autodiff`](Tensor::autodiff),
+    /// [`without_autodiff`](Tensor::without_autodiff), or
+    /// `Tensor::with_gradient_checkpointing_strategy`.
+    ///
+    /// For tracked floating-point tensors, `to_device` is a recorded operation, including when
+    /// the target is the current device. Its output is a non-leaf tensor and cannot retain its
+    /// own gradient: calling `require_grad()` on it panics. To create a new leaf on the destination,
+    /// use `tensor.to_device(device).detach().require_grad()`, which severs the source connection.
+    /// Supported transfers between compute backends preserve the graph connection; backward
+    /// transfers gradients to the original source device.
+    /// Distributed backward currently requires every distributed parameter to use the same
+    /// backend as the loss. Incompatible graphs panic before synchronization or gradient
+    /// computation begins.
+    ///
+    /// Transfers between different compute backends currently read values into host memory as
+    /// [`TensorData`] and upload them to the destination backend. This also applies to gradients
+    /// transferred during backward and can incur synchronization and data-copy overhead.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the backend doesn't support the requested transfer, including transfers to a
+    /// capture device with autodiff enabled.
+    #[must_use]
     pub fn to_device(self, device: &Device) -> Self {
-        Self::new(K::to_device(self.primitive, device))
+        let target_device = device.clone().with_autodiff_context_from(&self.device());
+        Self::new(K::to_device(self.primitive, &target_device))
     }
 
     /// Select tensor elements along the given dimension corresponding to the given indices.
@@ -1627,16 +1707,22 @@ where
     /// from the value tensor to the original tensor using the requested update operation.
     ///
     /// # Note
-    /// - `IndexingUpdateOp::Add` accumulates values at the selected positions (`+=`). For
-    ///   booleans, `Add` is logical or.
+    /// - `IndexingUpdateOp::Add` accumulates values at the selected positions (`+=`).
     /// - `IndexingUpdateOp::Assign` replaces values at the selected positions (`=`), when
     ///   supported by the backend.
+    /// - `IndexingUpdateOp::Mul` multiplies values at the selected positions (`*=`), when
+    ///   supported by the backend.
+    /// - For booleans, `Add` and `Max` are logical or, and `Mul` and `Min` are logical and.
     ///
     /// When `indices` contains duplicate entries, behavior varies by operation:
     /// - For `Add`, accumulation is supported, though results may be non-deterministic on GPU
     ///   backends.
     /// - For `Assign`, duplicate indices result in undefined behavior for both the forward result
     ///   and the backward gradients.
+    /// - For `Mul`, duplicate indices are multiplied in an unspecified order and backward
+    ///   gradients are undefined.
+    /// - For `Min` and `Max`, duplicate indices are reduced to the minimum/maximum over all
+    ///   contributions, but the backward gradients are undefined.
     ///
     /// For deterministic results and correct gradient calculation across all operations,
     /// `indices` should contain unique entries.
@@ -1665,6 +1751,13 @@ where
     /// `input[i, indices[j], k] = values[i, j, k]; // dim = 1`
     /// `input[i, j, indices[k]] = values[i, j, k]; // dim = 2`
     ///
+    /// With `IndexingUpdateOp::Mul`, when supported by the backend, the selected values are
+    /// multiplied instead:
+    ///
+    /// `input[indices[i], j, k] *= values[i, j, k]; // dim = 0`
+    /// `input[i, indices[j], k] *= values[i, j, k]; // dim = 1`
+    /// `input[i, j, indices[k]] *= values[i, j, k]; // dim = 2`
+    ///
     /// # Warning
     ///
     /// Not all backends have runtime bound checks for the indices, so make sure they are valid.
@@ -1680,7 +1773,8 @@ where
         update: IndexingUpdateOp,
     ) -> Self {
         let dim = unwrap_dim_index(dim.try_dim_index(D), "Select Assign");
-        check!(TensorCheck::select_assign::<D>(
+        check!(TensorCheck::select_assign(
+            D,
             dim,
             &indices.shape(),
             &values.shape()
@@ -1700,6 +1794,10 @@ where
     /// This is similar to [mask_fill](Tensor::mask_fill), however the value is a tensor instead of
     /// a scalar.
     ///
+    /// # Panics
+    ///
+    /// Panics if the input, mask, and value cannot be broadcast to a common shape.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -1714,6 +1812,11 @@ where
     /// // [[2.0, -2.0, 4.0], [5.0, 2.0, 6.0]]
     /// ```
     pub fn mask_where(self, mask: Tensor<D, Bool>, value: Self) -> Self {
+        check!(TensorCheck::mask_where(
+            &self.shape(),
+            &mask.shape(),
+            &value.shape()
+        ));
         Self::new(K::mask_where(
             self.primitive,
             mask.primitive,
@@ -1725,6 +1828,10 @@ where
     ///
     /// This is similar to [mask_where](Tensor::mask_where), however the value is a scalar instead of
     /// a tensor.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the input and mask cannot be broadcast to a common shape.
     ///
     /// # Example
     ///
@@ -1739,6 +1846,7 @@ where
     /// // [[3.0, -2.0, 3.0], [5.0, 3.0, 6.0]]
     /// ```
     pub fn mask_fill<E: ElementConversion>(self, mask: Tensor<D, Bool>, value: E) -> Self {
+        check!(TensorCheck::Ok.binary_ops_ew_shape("Mask Fill", &self.shape(), &mask.shape()));
         let value = Scalar::new(value, &self.dtype());
         Self::new(K::mask_fill(self.primitive, mask.primitive, value))
     }
@@ -1799,8 +1907,80 @@ where
     ///
     /// If `mask` does not have the same shape as the tensor.
     pub async fn mask_select_async(self, mask: Tensor<D, Bool>) -> Tensor<1, K> {
-        check!(TensorCheck::mask_select(&self.shape(), &mask.shape()));
+        check!(TensorCheck::mask_shape(
+            "Mask Select",
+            &self.shape(),
+            &mask.shape()
+        ));
         Tensor::new(K::mask_select(self.primitive, mask.primitive).await)
+    }
+
+    /// Replaces elements where `mask` is `true` with consecutive values from `source`
+    /// in the same row-major order as [`mask_select`](Self::mask_select).
+    /// The output keeps the input shape and all unselected values.
+    ///
+    /// The mask must have the same shape as the input and `source` must contain exactly
+    /// one element per `true` entry. All three tensors must be on the same device.
+    /// Quantized tensors are dequantized before assignment, and the input and source
+    /// dtypes must match after dequantization.
+    ///
+    /// On an autodiff backend, gradients flow to `source` at selected positions and to
+    /// the input everywhere else.
+    ///
+    /// Computing the indices synchronizes with the device and may read the entire mask
+    /// back to the host. This operation does not support graph capture.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the input requirements are violated, no supported integer dtype can
+    /// index the flattened input, or the mask cannot be read synchronously (e.g. on
+    /// wasm). For asynchronous reads, use [`mask_scatter_async`](Self::mask_scatter_async).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use burn_tensor::{Bool, Tensor};
+    ///
+    /// let tensor = Tensor::<1>::from([1., 2., 3., 4.]);
+    /// let mask = Tensor::<1, Bool>::from([false, true, true, false]);
+    /// let source = Tensor::<1>::from([10., 20.]);
+    /// let output = tensor.mask_scatter(mask, source);
+    /// // [1., 10., 20., 4.]
+    /// ```
+    pub fn mask_scatter(self, mask: Tensor<D, Bool>, source: Tensor<1, K>) -> Self {
+        crate::try_read_sync(self.mask_scatter_async(mask, source)).expect(
+            "Failed to read tensor data synchronously. Try using mask_scatter_async instead.",
+        )
+    }
+
+    /// Asynchronous version of [`mask_scatter`](Self::mask_scatter) for backends where
+    /// the mask cannot be read synchronously (e.g. wasm). The same input requirements
+    /// apply, and the result and gradients are identical.
+    ///
+    /// Reading the mask still synchronizes with the device and may copy the entire mask
+    /// to the host. This operation does not support graph capture.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the input requirements are violated or no supported integer dtype
+    /// can index the flattened input.
+    pub async fn mask_scatter_async(self, mask: Tensor<D, Bool>, source: Tensor<1, K>) -> Self {
+        check!(TensorCheck::mask_scatter(&self, &mask, &source));
+        let shape = self.shape();
+        let flat_shape = [shape.num_elements()];
+        let indices = mask.reshape(flat_shape).flat_indices().await;
+        let count = indices.dims()[0];
+        check!(TensorCheck::mask_scatter_source(source.len(), count));
+
+        // A packed axis may no longer exist after flattening.
+        let flat = Self::new(self.primitive.dequantize()).reshape(flat_shape);
+        let output = if count == 0 {
+            // scatter_nd rejects empty indices. Keep the empty source in the autodiff graph.
+            flat.scatter(0, indices.squeeze_dim(1), source, IndexingUpdateOp::Assign)
+        } else {
+            flat.scatter_nd(indices, source, IndexingUpdateOp::Assign)
+        };
+        output.reshape(shape)
     }
 
     /// Gather tensor elements corresponding to the given indices from the specified dim.
@@ -1814,19 +1994,16 @@ where
     ///
     /// # Notes
     ///
-    /// The index tensor should have the same shape as the original tensor except for the dim
-    /// specified.
+    /// The index tensor must not be larger than the original tensor on any dimension except the
+    /// specified dim (`indices.shape[d] <= tensor.shape[d]` for `d != dim`), like PyTorch's
+    /// `gather`. The output has the shape of the index tensor.
     ///
     /// # Warning
-    /// Not all backends have runtime bound checks for the indices, so make sure the they are valid.
+    /// Not all backends have runtime bound checks for the indices, so make sure they are valid.
     /// Otherwise, out of bounds indices could lead to unexpected results instead of panicking.
     pub fn gather(self, dim: impl AsIndex, indices: Tensor<D, Int>) -> Self {
         let dim = unwrap_dim_index(dim.try_dim_index(D), "Gather");
-        check!(TensorCheck::gather::<D>(
-            dim,
-            &self.shape(),
-            &indices.shape()
-        ));
+        check!(TensorCheck::gather(dim, &self.shape(), &indices.shape()));
 
         Self::new(K::gather(dim, self.primitive, indices.primitive))
     }
@@ -1849,6 +2026,13 @@ where
     /// `input[i, indices[i, j, k], k] = values[i, j, k]; // dim = 1`
     /// `input[i, j, indices[i, j, k]] = values[i, j, k]; // dim = 2`
     ///
+    /// With `IndexingUpdateOp::Mul`, when supported by the backend, the indexed values are
+    /// multiplied instead:
+    ///
+    /// `input[indices[i, j, k], j, k] *= values[i, j, k]; // dim = 0`
+    /// `input[i, indices[i, j, k], k] *= values[i, j, k]; // dim = 1`
+    /// `input[i, j, indices[i, j, k]] *= values[i, j, k]; // dim = 2`
+    ///
     /// # Arguments
     /// * `dim` - The axis along which to scatter elements. Supports negative indexing.
     /// * `indices` - The indices of the elements to scatter.
@@ -1857,14 +2041,22 @@ where
     ///
     /// # Notes
     ///
-    /// The index tensor should have the same shape as the original tensor except for the specified
-    /// dimension. The value and index tensors should have the same shape.
+    /// The index tensor must not be larger than the original tensor on any dimension except the
+    /// specified one (`indices.shape[d] <= tensor.shape[d]` for `d != dim`), like PyTorch's
+    /// `scatter`; only the positions it covers are updated. The value and index tensors must
+    /// have the same shape.
+    ///
+    /// For booleans, `Add` and `Max` are logical or, and `Mul` and `Min` are logical and.
     ///
     /// When `indices` contains duplicate entries, behavior varies by operation:
     /// - For `Add`, accumulation is supported, though results may be non-deterministic on GPU
     ///   backends.
     /// - For `Assign`, duplicate indices result in undefined behavior for both the forward result
     ///   and the backward gradients.
+    /// - For `Mul`, duplicate indices are multiplied in an unspecified order and backward
+    ///   gradients are undefined.
+    /// - For `Min` and `Max`, duplicate indices are reduced to the minimum/maximum over all
+    ///   contributions, but the backward gradients are undefined.
     ///
     /// For deterministic results and correct gradient calculation across all operations,
     /// `indices` should contain unique entries.
@@ -1872,7 +2064,7 @@ where
     /// Other references to the input tensor will not be modified by this operation.
     ///
     /// # Warning
-    /// Not all backends have runtime bound checks for the indices, so make sure the they are valid.
+    /// Not all backends have runtime bound checks for the indices, so make sure they are valid.
     /// Otherwise, out of bounds indices could lead to unexpected results instead of panicking.
     ///
     /// # Panics
@@ -1885,7 +2077,7 @@ where
         update: IndexingUpdateOp,
     ) -> Self {
         let dim = unwrap_dim_index(dim.try_dim_index(D), "Scatter");
-        check!(TensorCheck::scatter::<D>(
+        check!(TensorCheck::scatter(
             dim,
             &self.shape(),
             &indices.shape(),
@@ -1914,9 +2106,11 @@ where
     ///
     /// # Note
     ///
+    /// For booleans, `Add` and `Max` are logical or, and `Mul` and `Min` are logical and.
+    ///
     /// When `indices` contains duplicate entries, behavior varies by operation:
-    /// - For `Add`, accumulation is supported, though results may be non-deterministic on GPU
-    ///   backends.
+    /// - For `Add`, every update contributes to the result. On GPUs the order of addition
+    ///   may vary, which can affect floating-point rounding.
     /// - For other operations (`Assign`, `Mul`, `Min`, `Max`), duplicate indices result in
     ///   undefined behavior for both the forward result and the backward gradients.
     ///
@@ -1933,7 +2127,7 @@ where
         values: Tensor<DV, K>,
         update: IndexingUpdateOp,
     ) -> Self {
-        check!(TensorCheck::scatter_nd::<D, M, DV>(
+        check!(TensorCheck::scatter_nd(
             &self.shape(),
             &indices.shape(),
             &values.shape()
@@ -1961,7 +2155,7 @@ where
         self,
         indices: Tensor<M, Int>,
     ) -> Tensor<DV, K> {
-        check!(TensorCheck::gather_nd::<D, M, DV>(&indices.shape()));
+        check!(TensorCheck::gather_nd(D, &indices.shape(), DV));
         Tensor::new(K::gather_nd(self.primitive, indices.primitive))
     }
 
@@ -2050,14 +2244,23 @@ where
         self.clone().try_into_data()
     }
 
-    /// Returns the data of the current tensor.
+    /// Submits an asynchronous read of this tensor and returns a future resolving to its data.
+    ///
+    /// # Guarantees
+    ///
+    /// - The backend read is started on this call before the returned future is polled.
     pub fn into_data_async(
         self,
     ) -> impl Future<Output = Result<TensorData, ExecutionError>> + Send {
         into_data_async_impl(self.primitive, K::KIND)
     }
 
-    /// Returns the data of the current tensor.
+    /// Submits an asynchronous read of this tensor without consuming it and returns a future
+    /// resolving to its data.
+    ///
+    /// # Guarantees
+    ///
+    /// - The backend read is started on this call before the returned future is polled.
     pub fn to_data_async(&self) -> impl Future<Output = Result<TensorData, ExecutionError>> + Send {
         into_data_async_impl(self.primitive.clone(), K::KIND)
     }
@@ -2249,14 +2452,36 @@ where
     }
 
     /// Create a tensor from the given data on the given device.
+    ///
+    /// For `Float` and `Int` tensors, the dtype follows the
+    /// [creation options](TensorCreationOptions). Without an explicit `dtype`, it defaults to the
+    /// [device settings](crate::DeviceSettings), so `Int` tensors created from `i64` data use the
+    /// device's default int dtype unless a dtype is passed explicitly. `Bool` tensors always use
+    /// the device's default bool storage.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use burn_tensor::{DType, Int, Tensor, TensorData};
+    ///
+    /// let device = Default::default();
+    /// let data = TensorData::new(vec![1i64, 2], [2]);
+    ///
+    /// // The device's default int dtype is used (I32 on Flex), not the data dtype.
+    /// let tensor = Tensor::<1, Int>::from_data(data.clone(), &device);
+    ///
+    /// // Pass the dtype explicitly to create an I64 tensor from the same data.
+    /// let tensor = Tensor::<1, Int>::from_data(data, (&device, DType::I64));
+    /// ```
     pub fn from_data<T>(data: T, options: impl Into<TensorCreationOptions>) -> Self
     where
         T: Into<TensorData>,
     {
         let data = data.into();
-        check!(TensorCheck::creation_ops::<D>(
+        check!(TensorCheck::creation_ops(
+            Some(D),
             "From Data",
-            data.shape.as_slice()
+            data.shape()
         ));
 
         // Use the given dtype when provided, otherwise default device dtype
@@ -2299,7 +2524,7 @@ where
             Self::new(K::repeat_dim(self.primitive, dim, times))
         } else {
             let shape = self.shape().repeat(dim, times).unwrap();
-            Self::empty(shape, &self.device())
+            Self::new(K::empty(shape, &self.device(), self.creation_dtype()))
         }
     }
 
@@ -2337,7 +2562,7 @@ where
                 shape = shape.repeat(dim, times).unwrap();
             }
 
-            return Self::empty(shape, &self.device());
+            return Self::new(K::empty(shape, &self.device(), self.creation_dtype()));
         }
 
         let mut tensor = self;
@@ -2356,7 +2581,8 @@ where
     ///
     /// # Panics
     ///
-    /// If the two tensors don't have the same shape.
+    /// Panics if the devices differ, the shapes cannot broadcast, or the dtypes differ
+    /// after dequantizing any quantized operands to the device's default float dtype.
     ///
     /// # Example
     ///
@@ -2383,7 +2609,8 @@ where
     ///
     /// # Panics
     ///
-    /// If the two tensors don't have the same shape.
+    /// Panics if the devices differ, the shapes cannot broadcast, or the dtypes differ
+    /// after dequantizing any quantized operands to the device's default float dtype.
     ///
     /// # Example
     ///
@@ -2491,6 +2718,7 @@ where
         // Safety: TensorCheck::cat ensures tensors is non-empty
         let first_tensor = tensors.first().unwrap();
         let device = first_tensor.device();
+        let dtype = first_tensor.creation_dtype();
         let mut shape = first_tensor.shape();
 
         let non_empty_primitives: Vec<_> = tensors
@@ -2502,7 +2730,7 @@ where
         // If all tensors were empty, return an empty tensor with size 0 on concat dim
         if non_empty_primitives.is_empty() {
             shape[dim] = 0;
-            return Self::empty(shape, &device);
+            return Self::new(K::empty(shape, &device, dtype));
         }
 
         Self::new(K::cat(non_empty_primitives, dim))
@@ -2536,7 +2764,7 @@ where
     /// ```
     pub fn stack<const D2: usize>(tensors: Vec<Tensor<D, K>>, dim: impl AsIndex) -> Tensor<D2, K> {
         let dim = unwrap_dim_index(dim.try_dim_index(D + 1), "Stack");
-        check!(TensorCheck::stack::<D, K, D2>(tensors.as_slice(), dim));
+        check!(TensorCheck::stack(&tensors, dim, D2));
         let tensors = tensors.into_iter().map(|t| t.unsqueeze_dim(dim)).collect();
         Tensor::<D2, K>::cat(tensors, dim)
     }
@@ -2607,8 +2835,8 @@ where
     /// ```
     pub fn narrow(self, dim: impl AsIndex, start: usize, length: usize) -> Self {
         let dim = unwrap_dim_index(dim.try_dim_index(D), "Narrow");
-        check!(TensorCheck::narrow(&self, dim, start, length));
         let dims = self.dims();
+        check!(TensorCheck::narrow(&dims, dim, start, length));
 
         let ranges: [Range<usize>; D] = dims
             .iter()
@@ -2674,25 +2902,10 @@ where
                 .collect();
         }
 
-        let mut tensors = Vec::with_capacity(chunks);
-        let mut sum_chunk_size = 0;
-        if size.is_multiple_of(chunks) {
-            let chunk_size = size / chunks;
-            for _ in 0..chunks {
-                tensors.push(Self::narrow(self.clone(), dim, sum_chunk_size, chunk_size));
-                sum_chunk_size += chunk_size;
-            }
-        } else {
-            let chunk_size = (size / chunks) + 1; // assumes not divisible
-            for _ in 0..chunks - 1 {
-                tensors.push(Self::narrow(self.clone(), dim, sum_chunk_size, chunk_size));
-                sum_chunk_size += chunk_size;
-            }
-            let remainder = size % chunk_size;
-            tensors.push(Self::narrow(self.clone(), dim, sum_chunk_size, remainder));
-        }
-
-        tensors
+        // Every chunk holds `ceil(size / chunks)` elements except the last one, which holds the
+        // rest. When `chunks - 1` full chunks already cover the dimension (e.g. 6 elements into 4
+        // chunks of 2), fewer chunks are returned rather than an empty or out-of-range one.
+        self.split(size.div_ceil(chunks), dim)
     }
 
     /// Splits the tensor into chunks of a specified size along a given dimension.
@@ -2725,7 +2938,7 @@ where
     /// ```
     pub fn split(self, split_size: usize, dim: impl AsIndex) -> Vec<Self> {
         let dim = unwrap_dim_index(dim.try_dim_index(D), "Split");
-        check!(TensorCheck::split::<D>(&self.shape(), split_size, dim));
+        check!(TensorCheck::split(&self.shape(), split_size, dim));
         let size = self.shape()[dim];
         let mut tensors = Vec::new();
 
@@ -2770,7 +2983,7 @@ where
     /// ```
     pub fn split_with_sizes(self, split_sizes: Vec<usize>, dim: impl AsIndex) -> Vec<Self> {
         let dim = unwrap_dim_index(dim.try_dim_index(D), "Split With Sizes");
-        check!(TensorCheck::split_with_sizes::<D>(
+        check!(TensorCheck::split_with_sizes(
             &self.shape(),
             &split_sizes,
             dim
@@ -2959,8 +3172,7 @@ where
     ///
     /// The scalar value of the tensor.
     pub fn try_into_scalar<E: Element>(self) -> Result<E, TensorReadError> {
-        let data = self.try_into_data()?;
-        Self::_unpack_scalar::<E>(data)
+        self.try_into_data()?.try_into_scalar()
     }
 
     /// Convert the tensor into a scalar asynchronously.
@@ -2974,9 +3186,10 @@ where
     ///
     /// Returns an error if the backend fails to read the tensor data.
     pub async fn into_scalar_async<E: Element>(self) -> Result<E, ExecutionError> {
-        check!(TensorCheck::into_scalar::<D>(&self.shape()));
+        check!(TensorCheck::into_scalar(&self.shape()));
         let data = self.into_data_async().await?;
-        Ok(Self::_unpack_scalar::<E>(data)
+        Ok(data
+            .try_into_scalar()
             .unwrap_or_else(|err| panic!("Failed to convert tensor data to a scalar: {err}")))
     }
 
@@ -2987,29 +3200,7 @@ where
     /// Returns an error if the tensor doesn't contain exactly one element, the backend fails to
     /// read its data, or the data can't be converted to `E`.
     pub async fn try_into_scalar_async<E: Element>(self) -> Result<E, TensorReadError> {
-        let data = self.into_data_async().await?;
-        Self::_unpack_scalar::<E>(data)
-    }
-
-    fn _unpack_scalar<E: Element>(data: TensorData) -> Result<E, TensorReadError> {
-        let actual = data.shape.num_elements();
-        if actual != 1 {
-            return Err(TensorReadError::InvalidShape {
-                expected: 1,
-                actual,
-            });
-        }
-
-        let mut values = data.try_into_vec_as::<E>()?;
-        let actual = values.len();
-        if actual != 1 {
-            return Err(TensorReadError::InvalidShape {
-                expected: 1,
-                actual,
-            });
-        }
-
-        Ok(values.pop().expect("scalar element count was validated"))
+        self.into_data_async().await?.try_into_scalar()
     }
 
     /// Broadcast the tensor to the given shape.
@@ -3047,7 +3238,8 @@ where
     /// ```
     pub fn expand<const D2: usize, S: BroadcastArgs<D, D2>>(self, shape: S) -> Tensor<D2, K> {
         let shape = shape.into_shape(&self.shape());
-        check!(TensorCheck::expand::<D, D2>(
+        check!(TensorCheck::expand(
+            Some(D2),
             "Expand",
             &self.shape(),
             &shape,
@@ -3061,16 +3253,12 @@ where
     /// Returns a view of the tensor with all complete windows of size `size` in dimension `dim`;
     /// where windows are advanced by `step` at each index.
     ///
-    /// The number of windows is `max(0, (shape[dim] - size).ceil_div(step))`.
+    /// The number of windows is `0` when `shape[dim] < size`, and otherwise
+    /// `(shape[dim] - size) / step + 1`.
     ///
     /// The new view will have the unfolded dimension replaced by two dimensions;
     /// one in the position of the original dimension, with size equal to the number of windows,
     /// and one appended to the right-most position, with size equal to `size`.
-    ///
-    /// # Warning
-    ///
-    /// For the `ndarray` backend; this is not a view but a copy
-    /// with duplicated data.
     ///
     /// # Arguments
     ///
@@ -3088,14 +3276,22 @@ where
         step: usize,
     ) -> Tensor<D2, K> {
         let dim = unwrap_dim_index(dim.try_dim_index(D), "Unfold");
-        check!(TensorCheck::unfold::<D, D2>(
-            "Unfold",
-            &self.shape(),
-            dim,
-            size,
-            step,
-        ));
+        check!(TensorCheck::unfold(D, D2));
         Tensor::<D2, K>::new(K::unfold(self.primitive, dim, size, step))
+    }
+}
+
+impl<K> Tensor<1, K>
+where
+    K: Basic,
+{
+    /// Returns the size of the tensor's only dimension, including zero for an empty tensor.
+    #[expect(
+        clippy::len_without_is_empty,
+        reason = "This accessor is shorthand for reading the sole dimension of a rank-1 tensor"
+    )]
+    pub fn len(&self) -> usize {
+        self.dims()[0]
     }
 }
 
@@ -3188,7 +3384,7 @@ fn fmt_elem<E: Element>(elem: E) -> String {
 // TODO: refactor display
 impl DataIterFmt {
     fn next(&self) -> String {
-        match self.data.dtype {
+        match self.data.dtype() {
             DType::F64 => fmt_float(self.next_elem::<f64>(), self.precision),
             DType::F32 | DType::Flex32 => fmt_float(self.next_elem::<f32>(), self.precision),
             DType::F16 => fmt_float(self.next_elem::<burn_std::f16>(), self.precision),
@@ -3206,7 +3402,8 @@ impl DataIterFmt {
                 burn_std::BoolStore::U8 => fmt_elem(self.next_elem::<u8>().to_bool()),
                 burn_std::BoolStore::U32 => fmt_elem(self.next_elem::<u32>().to_bool()),
             },
-            DType::QFloat(_) => todo!(), // unreachable but we should fix that
+            // Never panic: quantized tensors are displayed as metadata only.
+            DType::QFloat(_) => String::from("<quantized>"),
         }
     }
 
@@ -3283,7 +3480,7 @@ impl<I: AsIndex> MovedimArgs for Vec<I> {
             .into_iter()
             .map(|dim| unwrap_dim_index(dim.try_dim_index(D), "Movedim"))
             .collect::<Vec<usize>>();
-        check!(TensorCheck::movedim_args_vec::<D>(&set));
+        check!(TensorCheck::movedim_args_vec(D, &set));
 
         set
     }
@@ -3303,21 +3500,58 @@ macro_rules! impl_movedim_args {
 
 impl_movedim_args!(usize, isize, i64, u64, i32, u32, i16, u16, i8, u8);
 
-/// Trait used for reshape arguments.
+/// Arguments to [`Tensor::reshape`].
+///
+/// Arrays contain literal sizes, including zeros, and may use `-1` to infer one dimension.
+/// A [`Shape`] is an already-resolved result containing only concrete dimension sizes.
+/// [`ZeroDimPlaceholders`] opts an array into copying input dimensions at zero entries.
 pub trait ReshapeArgs<const D2: usize>: Debug {
-    /// Converts to a shape.
+    /// Resolves and validates the output dimensions against `source`.
     fn into_shape<const D: usize>(self, source: Shape) -> Shape;
 }
 
 impl<const D2: usize, I: AsIndex> ReshapeArgs<D2> for [I; D2] {
     fn into_shape<const D: usize>(self, source: Shape) -> Shape {
-        unwrap_shape_reshape(source.reshape(self))
+        let args = self.map(|dim| dim.as_index());
+        check!(TensorCheck::reshape_args(&source, &args));
+
+        let mut dims = args.map(|dim| if dim == -1 { 1 } else { dim as usize });
+        if let Some(index) = args.iter().position(|&dim| dim == -1) {
+            let known_size = reshape_size(&dims);
+            check!(TensorCheck::reshape_infer(&source, &args, known_size));
+            dims[index] = reshape_size(&source) / known_size;
+        }
+
+        ReshapeArgs::<D2>::into_shape::<D>(Shape::new(dims), source)
+    }
+}
+
+/// A reshape array whose zero entries copy the corresponding input dimensions.
+///
+/// Positive values remain literal sizes, and `-1` infers one dimension. This opts into ONNX's
+/// `allowzero=0` semantics; ordinary arrays passed to [`Tensor::reshape`] treat zeros literally.
+/// Copied dimensions may themselves be zero. Inference is ambiguous if any resolved dimension
+/// other than `-1` is zero.
+#[derive(Debug, Clone, Copy)]
+pub struct ZeroDimPlaceholders<I, const D: usize>(pub [I; D]);
+
+impl<const D2: usize, I: AsIndex> ReshapeArgs<D2> for ZeroDimPlaceholders<I, D2> {
+    fn into_shape<const D: usize>(self, source: Shape) -> Shape {
+        let mut args = self.0.map(|dim| dim.as_index());
+        check!(TensorCheck::reshape_placeholders(&source, &args));
+        for (index, dim) in args.iter_mut().enumerate() {
+            if *dim == 0 {
+                *dim = source[index].as_index();
+            }
+        }
+        ReshapeArgs::<D2>::into_shape::<D>(args, source)
     }
 }
 
 impl<const D2: usize> ReshapeArgs<D2> for Shape {
     fn into_shape<const D: usize>(self, source: Shape) -> Shape {
-        unwrap_shape_reshape(source.reshape(self))
+        check!(TensorCheck::reshape(Some(D2), &source, &self));
+        self
     }
 }
 
@@ -3398,17 +3632,16 @@ where
     }
 }
 
-/// Non-generic outline of `into_data_async`. The public method just calls this
-/// helper, so its monomorphization (per `D`/`K`) is trivial — the heavy async
-/// state-machine code lives here, compiled once inside `burn-tensor`.
-async fn into_data_async_impl(
+/// Non-generic outline of `into_data_async`. Submits the readback synchronously on call and
+/// returns the backend's read future without an extra `async` state machine.
+fn into_data_async_impl(
     primitive: BridgeTensor,
     kind: Kind,
-) -> Result<TensorData, ExecutionError> {
+) -> impl Future<Output = Result<TensorData, ExecutionError>> + Send {
     match kind {
-        Kind::Float => <Float as BasicOps>::into_data_async(primitive).await,
-        Kind::Int => <Int as BasicOps>::into_data_async(primitive).await,
-        Kind::Bool => <Bool as BasicOps>::into_data_async(primitive).await,
+        Kind::Float => <Float as BasicOps>::into_data_async(primitive),
+        Kind::Int => <Int as BasicOps>::into_data_async(primitive),
+        Kind::Bool => <Bool as BasicOps>::into_data_async(primitive),
     }
 }
 
@@ -3599,29 +3832,35 @@ fn display_fmt_impl(
 ) -> core::fmt::Result {
     writeln!(f, "Tensor {{")?;
     {
-        let mut po = { PRINT_OPTS.read().clone() };
-        if let Some(precision) = f.precision() {
-            po.precision = Some(precision);
+        // Quantized tensors show metadata only (like candle): values are codes with scales,
+        // so use `dequantize()` for values or `to_data()` for the stored codes.
+        if primitive.is_qfloat() {
+            writeln!(f, "  data:  <quantized, use .dequantize() to view values>,")?;
+        } else {
+            let mut po = { PRINT_OPTS.read().clone() };
+            if let Some(precision) = f.precision() {
+                po.precision = Some(precision);
+            }
+            let shape = primitive.shape();
+            let dims: Vec<usize> = shape.iter().copied().collect();
+            let mut acc = String::new();
+            let mut multi_index = vec![0; dims.len()];
+            let num_elements: usize = dims.iter().product();
+            let summarize = num_elements > po.threshold;
+            display_fmt_recursive(
+                primitive,
+                kind,
+                &mut acc,
+                0,
+                &mut multi_index,
+                &po,
+                summarize,
+                &dims,
+            );
+            writeln!(f, "  data:")?;
+            write!(f, "{acc}")?;
+            writeln!(f, ",")?;
         }
-        let shape = primitive.shape();
-        let dims: Vec<usize> = shape.iter().copied().collect();
-        let mut acc = String::new();
-        let mut multi_index = vec![0; dims.len()];
-        let num_elements: usize = dims.iter().product();
-        let summarize = num_elements > po.threshold;
-        display_fmt_recursive(
-            primitive,
-            kind,
-            &mut acc,
-            0,
-            &mut multi_index,
-            &po,
-            summarize,
-            &dims,
-        );
-        writeln!(f, "  data:")?;
-        write!(f, "{acc}")?;
-        writeln!(f, ",")?;
     }
     writeln!(f, "  shape:  {},", primitive.shape())?;
     let device = match kind {
@@ -3633,6 +3872,9 @@ fn display_fmt_impl(
     writeln!(f, "  kind:  {:?},", kind_name)?;
     let dtype = primitive.dtype();
     writeln!(f, "  dtype:  {:?},", dtype.name())?;
+    if let DType::QFloat(scheme) = dtype {
+        writeln!(f, "  scheme:  {scheme:?},")?;
+    }
     write!(f, "}}")
 }
 
@@ -3647,33 +3889,40 @@ fn try_into_data_sync_impl(
     )
 }
 
+#[cfg(feature = "capture")]
+impl<const D: usize, K: Basic> burn_capture::CaptureTensor for Tensor<D, K> {
+    fn capture_id(&self) -> burn_capture::TensorId {
+        #[allow(unreachable_patterns)]
+        match &self.primitive.as_dispatch().kind {
+            burn_dispatch::DispatchTensorKind::Capture(backend_tensor) => match backend_tensor {
+                burn_dispatch::BackendTensor::Float(tensor) => tensor.id(),
+                burn_dispatch::BackendTensor::Int(tensor) => tensor.id(),
+                burn_dispatch::BackendTensor::Bool(tensor) => tensor.id(),
+                burn_dispatch::BackendTensor::Quantized(tensor) => tensor.id(),
+            },
+            _ => panic!("Tensor is not allocated on CaptureBackend"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use burn_std::SliceOps;
 
     use crate::Slice;
+    use crate::quantization::QuantScheme;
 
     use crate::s;
 
     #[test]
-    fn scalar_read_returns_shape_error() {
-        let error = Tensor::<1>::_unpack_scalar::<f32>(TensorData::from([1.0, 2.0])).unwrap_err();
+    fn rank_one_tensor_length() {
+        let device = Device::default();
+        let tensor = Tensor::<1, Bool>::from_data([true, false, false], &device);
+        let empty = Tensor::<1, Bool>::empty([0], &device);
 
-        assert!(matches!(
-            error,
-            TensorReadError::InvalidShape {
-                expected: 1,
-                actual: 2
-            }
-        ));
-    }
-
-    #[test]
-    fn scalar_read_converts_to_requested_element() {
-        let scalar = Tensor::<1>::_unpack_scalar::<f32>(TensorData::from([3i32])).unwrap();
-
-        assert_eq!(scalar, 3.0);
+        assert_eq!(tensor.len(), 3);
+        assert_eq!(empty.len(), 0);
     }
 
     #[test]
@@ -3801,5 +4050,24 @@ mod tests {
         let slices = shape.into_slices(slice);
         assert_eq!(slices[0].to_range(3), 1..2);
         assert_eq!(slices[1].to_range(4), 0..4);
+    }
+
+    #[test]
+    fn data_iter_fmt_formats_quantized_as_placeholder() {
+        let data = TensorData::quantized(
+            vec![-127i8, 0, 64, 127],
+            [4],
+            QuantScheme::default(),
+            &[0.1],
+            None,
+        );
+        assert_eq!(
+            DataIterFmt {
+                data,
+                precision: None
+            }
+            .next(),
+            "<quantized>"
+        );
     }
 }

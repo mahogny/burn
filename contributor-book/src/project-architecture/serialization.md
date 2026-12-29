@@ -59,8 +59,8 @@ property of `Tensor` rather than of the writer's input. `Tensor::new` carries by
 resident; `Tensor::deferred` carries a byte length plus a provider that yields the data on demand.
 The writer reads only the metadata while planning, to compute every descriptor and offset before any
 I/O, then calls each provider once in write order, dropping each tensor's bytes before requesting
-the next. `burn-store` converts a `TensorSnapshot` into a deferred tensor, so each `to_data()` (and
-so each device readback) waits until the writer reaches that tensor. Paired with
+the next. `burn-store` collects a module's parameters as deferred tensors, so each device readback
+waits until the writer reaches that tensor. Paired with
 `Writer::write_to_file`, which streams to disk, saving a large module costs one tensor of host
 memory at a time rather than the whole set. The in-memory sinks (`into_bytes`, `write_into`) still
 build the container as a whole.
@@ -72,11 +72,12 @@ length differs from what was reserved. Quantized tensors are exempt from the fir
 packed values and inline scales are not a product of shape and dtype; that exception is why
 `Tensor::deferred` takes an explicit length rather than deriving one.
 
-`Writer::write_to_file_atomic` builds the container in a scratch file beside the destination and
-renames it into place only once it is complete. Because a deferred tensor's bytes are produced
-mid-write, provider failure is an ordinary outcome, and it must not truncate whatever was already at
-that path. `Writer::write_to_file` writes in place and is the cheaper choice for records, whose
-tensors are resident and cannot fail to materialize.
+`Writer::write_to_file` builds the container in a scratch file beside the destination and renames
+it into place only once it is complete, so a save that fails partway leaves whatever was already at
+that path untouched. That covers disk failure (a full disk, a quota, an I/O error) for every caller,
+and provider failure for deferred tensors, whose bytes are produced mid-write.
+`Writer::write_to_file_in_place` truncates and rewrites the destination instead: it skips the fsync
+and the transient second copy, but a failed save leaves a truncated file.
 
 ## The three record types
 
@@ -118,9 +119,11 @@ per parameter: each parameter's state is decomposed into tensors named `"{param_
 few typed scalar entries kept in the burnpack scalar map (including a `__rank` scalar so the state
 can be reconstructed without inferring rank from tensor shapes).
 
-- `optimizer.to_record()` flattens each parameter's `DynState` into tensors and scalars.
-- `optimizer.load_record(record)` reconstructs the states (no device argument: tensors load on the
-  default device and migrate to each parameter's device on the next step).
+- `optimizer.to_record()` flattens live state into tensors and scalars and includes the recorded
+  state of parameters still waiting for an update.
+- `optimizer.load_record(record)` stores each parameter's recorded state for its first update.
+  `step` restores it on the gradient's device. `step_multi` restores it on the device selected
+  for gradient accumulation and the update.
 
 ### `LrSchedulerRecord` (`burn-optim`)
 

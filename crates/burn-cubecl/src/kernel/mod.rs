@@ -1,5 +1,4 @@
-#[cfg(feature = "autotune")]
-mod autotune_bounds;
+mod arange;
 mod binary;
 mod binary_float;
 mod binary_int;
@@ -10,10 +9,12 @@ mod contiguous;
 mod cross;
 mod index;
 mod mask;
+mod memory_order;
 mod unary_float;
 mod unary_int;
 mod unary_numeric;
 
+pub(crate) use arange::*;
 pub(crate) use binary::*;
 pub(crate) use binary_float::*;
 pub(crate) use binary_int::*;
@@ -34,6 +35,7 @@ pub mod conv;
 /// CTC loss kernel
 pub mod ctc;
 /// FFT algorithms
+#[cfg(feature = "fft")]
 pub mod fft;
 /// Grid sampling kernels
 pub mod grid_sample;
@@ -49,6 +51,10 @@ pub mod prng;
 pub mod quantization;
 /// Reduction algorithms
 pub mod reduce;
+/// RMS-norm kernels
+pub mod rms_norm;
+/// SwiGLU kernels
+pub mod swiglu;
 
 pub(crate) use clamp::*;
 pub(crate) use comparison::*;

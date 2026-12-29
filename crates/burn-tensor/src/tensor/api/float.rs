@@ -9,13 +9,12 @@ use crate::check::TensorCheck;
 use crate::check::unwrap_dim_index;
 use crate::kind::FloatMath;
 use crate::ops::{BridgeKind, BridgeTensor};
-use crate::quantization::{QuantScheme, QuantizationParameters, global_scale_dtype};
+use crate::quantization::{QuantScheme, QuantizationParameters, coarser_shape};
 use crate::tensor::stats;
 use crate::tensor::{Distribution, TensorData};
 use crate::{Bool, Float, Int, TensorPrimitive};
 #[cfg(feature = "std")]
 use burn_backend::AutodiffBackend;
-use burn_backend::ElementConversion;
 use burn_backend::Scalar;
 use burn_backend::TensorMetadata;
 #[cfg(feature = "std")]
@@ -25,6 +24,7 @@ use burn_backend::ops::FloatTensorOps;
 use burn_backend::ops::GridSampleOptions;
 use burn_backend::ops::QTensorOps;
 use burn_backend::quantization::QuantizationParametersPrimitive;
+use burn_backend::{Backend, ElementConversion};
 use burn_dispatch::Dispatch;
 use core::f32;
 
@@ -56,7 +56,13 @@ $$\text{erf}\(x\) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} dt$$
     ///
     #[cfg_attr(doc, doc = r#"$y_i = \sqrt{x_i^2 + y_i^2}$"#)]
     #[cfg_attr(not(doc), doc = "`y_i = sqrt(x_i^2 + y_i^2)`")]
+    ///
+    /// # Panics
+    ///
+    /// Panics if the devices differ, the shapes cannot broadcast, or the dtypes differ
+    /// after dequantizing any quantized operands to the device's default float dtype.
     pub fn hypot(self, other: Self) -> Self {
+        check!(TensorCheck::binary_ops_ew("Hypot", &self, &other));
         Self::new(hypot_impl(self.primitive, other.primitive))
     }
 
@@ -76,7 +82,7 @@ $$\text{erf}\(x\) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} dt$$
     /// let tensor_in_radians = tensor.deg2rad();
     /// ```
     pub fn deg2rad(self) -> Self {
-        self.mul_scalar(f32::consts::PI / 180.0)
+        self.mul_scalar(core::f64::consts::PI / 180.0)
     }
 
     /// Converts each of the elements of the input tensor from angles in radians to degrees.
@@ -86,7 +92,7 @@ $$\text{erf}\(x\) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} dt$$
     /// let tensor_in_degrees = tensor.rad2deg();
     /// ```
     pub fn rad2deg(self) -> Self {
-        self.mul_scalar(180.0 / f32::consts::PI)
+        self.mul_scalar(180.0 / core::f64::consts::PI)
     }
 
     /// Applies element wise round operation.
@@ -95,6 +101,51 @@ $$\text{erf}\(x\) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} dt$$
     /// strategy, with halfway cases rounded to the nearest even integer value.
     pub fn round(self) -> Self {
         Self::new(round_impl(self.primitive))
+    }
+
+    /// Applies element wise round operation to the given number of decimal places.
+    ///
+    /// Positive `decimals` round to the right of the decimal point, while negative
+    /// values round to the left (for example, `decimals = -2` rounds to the nearest
+    /// hundred). Halfway cases follow the same [round half to even](https://en.wikipedia.org/wiki/Rounding#Rounding_half_to_even)
+    /// strategy as [`round`](Self::round), and `decimals == 0` is equivalent to
+    /// [`round`](Self::round).
+    ///
+    /// Scaling is inexact and can move halfway cases across the rounding boundary.
+    /// It can also overflow in the tensor's dtype, producing infinity or NaN,
+    /// particularly for low-precision dtypes or large absolute decimal counts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the scale factor `10^|decimals|` exceeds the finite range of `f64`.
+    ///
+    /// # Example
+    /// ```rust
+    /// use burn_tensor::Tensor;
+    ///
+    /// let device = Default::default();
+    /// let tensor = Tensor::<1>::from_floats([1.2345, 2.3456, 3.4567], &device);
+    /// let rounded = tensor.round_to(2);
+    /// ```
+    pub fn round_to(self, decimals: i32) -> Self {
+        if decimals == 0 {
+            return self.round();
+        }
+
+        // Build 10^|decimals| on the host so the operation stays no_std friendly.
+        let mut scale = 1.0f64;
+        for _ in 0..decimals.unsigned_abs() {
+            scale *= 10.0;
+            if !scale.is_finite() {
+                panic!("round_to: {decimals} decimals cannot be represented by an f64 scale");
+            }
+        }
+
+        if decimals > 0 {
+            self.mul_scalar(scale).round().div_scalar(scale)
+        } else {
+            self.div_scalar(scale).round().mul_scalar(scale)
+        }
     }
 
     /// Applies element wise floor operation.
@@ -141,7 +192,16 @@ $$\text{erf}\(x\) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} dt$$
 
     /// Returns a new tensor with the same shape, dtype, and device as the current tensor filled random
     /// values sampled from the given distribution.
+    ///
+    /// # Panics
+    ///
+    /// If the tensor is quantized. This method preserves the input dtype,
+    /// but quantized tensor creation is not supported.
     pub fn random_like(&self, distribution: Distribution) -> Self {
+        check!(TensorCheck::quantized_unsupported(
+            "Random Like",
+            self.dtype()
+        ));
         Self::new(random_like_impl(&self.primitive, distribution))
     }
 
@@ -186,6 +246,10 @@ $$\text{erf}\(x\) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} dt$$
     /// The median is not unique for input tensors with an even number of elements
     /// in the reduced dimension. In this case, the lower of the two medians is returned,
     /// following PyTorch's behavior.
+    ///
+    /// # NaN behavior
+    ///
+    /// The median of a reduced slice containing NaN is NaN, also following PyTorch.
     ///
     /// # Note
     ///
@@ -248,6 +312,11 @@ $$\text{erf}\(x\) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} dt$$
     /// in the reduced dimension. In this case, the lower of the two medians is returned,
     /// following PyTorch's behavior.
     ///
+    /// # NaN behavior
+    ///
+    /// The median of a reduced slice containing NaN is NaN, also following PyTorch. The returned
+    /// index is the lowest coordinate containing NaN.
+    ///
     /// # Note
     ///
     /// The current implementation performs a full sort along the specified dimension,
@@ -294,6 +363,8 @@ $$\text{erf}\(x\) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} dt$$
     ///
     /// This is a no-op when casting to the current dtype within the same kind.
     ///
+    /// Quantized inputs cast to a floating dtype are dequantized directly into that dtype.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -315,29 +386,51 @@ $$\text{erf}\(x\) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} dt$$
 
     /// Detach the current tensor from the autodiff graph.
     ///
-    /// This function does nothing when autodiff is not enabled.
-    /// This can be used in batchers or elsewhere to ensure that previous operations are not
-    /// considered in the autodiff graph.
+    /// The returned tensor keeps its autodiff association but starts a new graph lineage, so
+    /// previous operations aren't considered during backward. A leaf tensor also preserves its
+    /// current `require_grad` setting. This function does nothing when autodiff isn't enabled.
+    #[must_use]
     pub fn detach(self) -> Self {
         Self::new(detach_impl(self.primitive))
     }
 
     /// Mark the tensor to keep gradients during the backward pass.
     ///
-    /// This function does nothing when autodiff is not enabled.
+    /// This function does nothing when the tensor is quantized.
+    /// Enabling gradient retention doesn't enable autodiff; use [`autodiff`](Tensor::autodiff)
+    /// first when needed.
+    ///
+    /// # Panics
+    ///
+    /// For non-quantized tensors, panics if autodiff is disabled or the tensor is a non-leaf.
+    /// Enable autodiff with [`autodiff`](Tensor::autodiff) before requesting gradients.
+    /// Use [`detach`](Tensor::detach) first to start a new graph lineage.
+    #[must_use]
     pub fn require_grad(self) -> Self {
         self.set_require_grad(true)
     }
 
-    /// Returns true if the tensor requires gradients during the backward pass.
+    /// Returns whether this tensor's gradient is retained after backward.
+    ///
+    /// This is distinct from [`Tensor::is_autodiff`], which reports whether operations use an
+    /// autodiff context, and `Tensor::is_tracked()`, which reports graph participation when the
+    /// `autodiff` feature is enabled.
     pub fn is_require_grad(&self) -> bool {
         is_require_grad_impl(&self.primitive)
     }
 
-    /// Mark the tensor as tracked or untracked depending on the require_grad argument.
-    /// When tracked, the gradients will be available after the backward pass.
+    /// Sets whether this tensor's gradient is retained after backward.
     ///
-    /// This function does nothing when autodiff is not enabled.
+    /// This function does nothing when the tensor is quantized.
+    /// Setting this to `false` on a non-leaf tensor starts a new graph lineage, like
+    /// [`detach`](Tensor::detach), while leaving gradient retention disabled.
+    ///
+    /// # Panics
+    ///
+    /// Panics when setting this to `true` without autodiff or on a non-leaf tensor.
+    /// Enable autodiff with [`autodiff`](Tensor::autodiff) first. Setting this to `false`
+    /// on a tensor without autodiff is harmless. Quantized tensors remain unchanged.
+    #[must_use]
     pub fn set_require_grad(self, require_grad: bool) -> Self {
         Self::new(set_require_grad_impl(self.primitive, require_grad))
     }
@@ -376,35 +469,40 @@ $$\text{erf}\(x\) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} dt$$
     ///
     /// The quantized tensor.
     pub fn quantize(self, scheme: &QuantScheme, qparams: QuantizationParameters) -> Tensor<D> {
+        let grid = coarser_shape(&self.shape(), scheme);
         assert_eq!(
-            global_scale_dtype(scheme).is_some(),
-            qparams.global.is_some(),
-            "{scheme:?} does not match a per-tensor scale of {:?}",
-            qparams.global,
+            grid.is_some(),
+            qparams.coarser.is_some(),
+            "{scheme:?} does not match coarser scales of {:?}",
+            qparams.coarser,
         );
-        if let Some(global) = &qparams.global {
+        if let (Some(coarser), Some(grid)) = (&qparams.coarser, grid) {
             assert_eq!(
-                global.dims()[0],
-                1,
-                "the per-tensor scale must have exactly one element, got {:?}",
-                global.dims()
+                coarser.shape().num_elements(),
+                grid.num_elements(),
+                "{scheme:?} takes one coarser scale for each of {grid:?} blocks, got {:?}",
+                coarser.shape()
             );
             assert_eq!(
-                global.dtype(),
+                coarser.dtype(),
                 DType::F32,
-                "the per-tensor scale must be an f32 tensor, got {:?}",
-                global.dtype()
+                "the coarser scales must be an f32 tensor, got {:?}",
+                coarser.dtype()
             );
         }
         Tensor::new(quantize_impl(
             self.primitive,
             scheme,
             qparams.scales.primitive,
-            qparams.global.map(|global| global.primitive),
+            qparams.coarser.map(|coarser| coarser.primitive),
         ))
     }
 
     /// Dynamically convert the tensor to a lower precision data type based on the quantization scheme.
+    ///
+    /// A tensor already quantized moves to `scheme` as it is under the same scheme, exactly where
+    /// `scheme` adds a coarser level over the same power-of-two block scales, and otherwise is
+    /// decoded and quantized again.
     ///
     /// # Arguments
     ///
@@ -428,7 +526,7 @@ $$\text{erf}\(x\) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} dt$$
     ///
     /// The dequantized tensor.
     pub fn dequantize(self) -> Tensor<D> {
-        Tensor::new(dequantize_impl(self.primitive))
+        Tensor::new(self.primitive.dequantize())
     }
 
     /// Checks element wise if the tensor is close to another tensor.
@@ -578,6 +676,106 @@ $$\text{erf}\(x\) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} dt$$
         self.is_nan().any()
     }
 
+    /// Find the maximum value, ignoring NaN.
+    ///
+    /// The result is NaN only if every element is NaN, like NumPy's `nanmax`. Use
+    /// [`max`](Tensor::max) to propagate NaN instead.
+    ///
+    /// # Panics
+    ///
+    /// If the tensor is empty.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use burn_tensor::Tensor;
+    ///
+    /// let device = Default::default();
+    /// let tensor = Tensor::<2>::from_data([[1.0, f64::NAN, 3.0], [5.0, 9.0, f64::NAN]], &device);
+    /// let tensor = tensor.nan_max();
+    /// println!("{tensor}");
+    /// // [9.0]
+    /// ```
+    pub fn nan_max(self) -> Tensor<1> {
+        self.flatten::<1>(0, D - 1).nan_max_dim(0)
+    }
+
+    /// Find the maximum value along the given dimension, ignoring NaN.
+    ///
+    /// The reduced dimension has size 1 in the output. A slice is NaN only if all its elements
+    /// are NaN, like NumPy's `nanmax`. Use [`max_dim`](Tensor::max_dim) to propagate NaN instead.
+    ///
+    /// # Panics
+    ///
+    /// If `dim` is out of range or the reduced dimension is empty. Empty dimensions other than
+    /// `dim` are allowed and give an empty output.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use burn_tensor::Tensor;
+    ///
+    /// let device = Default::default();
+    /// let tensor = Tensor::<2>::from_data([[1.0, f64::NAN, 3.0], [f64::NAN, f64::NAN, f64::NAN]], &device);
+    /// let tensor = tensor.nan_max_dim(1);
+    /// println!("{tensor}");
+    /// // [[3.0], [NaN]]
+    /// ```
+    pub fn nan_max_dim<I: AsIndex>(self, dim: I) -> Self {
+        let dim = unwrap_dim_index(dim.try_dim_index(D), "Nan Max Dim");
+        nan_reduce_dim(self, dim, f64::NEG_INFINITY, Tensor::max_dim)
+    }
+
+    /// Find the minimum value, ignoring NaN.
+    ///
+    /// The result is NaN only if every element is NaN, like NumPy's `nanmin`. Use
+    /// [`min`](Tensor::min) to propagate NaN instead.
+    ///
+    /// # Panics
+    ///
+    /// If the tensor is empty.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use burn_tensor::Tensor;
+    ///
+    /// let device = Default::default();
+    /// let tensor = Tensor::<2>::from_data([[1.0, f64::NAN, 3.0], [5.0, -9.0, f64::NAN]], &device);
+    /// let tensor = tensor.nan_min();
+    /// println!("{tensor}");
+    /// // [-9.0]
+    /// ```
+    pub fn nan_min(self) -> Tensor<1> {
+        self.flatten::<1>(0, D - 1).nan_min_dim(0)
+    }
+
+    /// Find the minimum value along the given dimension, ignoring NaN.
+    ///
+    /// The reduced dimension has size 1 in the output. A slice is NaN only if all its elements
+    /// are NaN, like NumPy's `nanmin`. Use [`min_dim`](Tensor::min_dim) to propagate NaN instead.
+    ///
+    /// # Panics
+    ///
+    /// If `dim` is out of range or the reduced dimension is empty. Empty dimensions other than
+    /// `dim` are allowed and give an empty output.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use burn_tensor::Tensor;
+    ///
+    /// let device = Default::default();
+    /// let tensor = Tensor::<2>::from_data([[1.0, f64::NAN, 3.0], [f64::NAN, f64::NAN, f64::NAN]], &device);
+    /// let tensor = tensor.nan_min_dim(1);
+    /// println!("{tensor}");
+    /// // [[1.0], [NaN]]
+    /// ```
+    pub fn nan_min_dim<I: AsIndex>(self, dim: I) -> Self {
+        let dim = unwrap_dim_index(dim.try_dim_index(D), "Nan Min Dim");
+        nan_reduce_dim(self, dim, f64::INFINITY, Tensor::min_dim)
+    }
+
     /// Returns a new tensor with boolean elements indicating whether each element of the input is infinite (either +INF or -INF).
     ///
     /// # Returns
@@ -640,13 +838,13 @@ $$\text{erf}\(x\) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} dt$$
     /// # Example
     ///
     /// ```ignore
-    /// use burn_tensor::ops::{GridSampleOptions, GridSamplePaddingMode, InterpolateMode};
+    /// use burn_tensor::ops::{GridSampleOptions, GridSamplePaddingMode, GridSampleMode};
     ///
     /// // Default options (bilinear, zeros padding, align_corners=false)
     /// let output = tensor.grid_sample_2d(grid, GridSampleOptions::default());
     ///
     /// // Custom options
-    /// let options = GridSampleOptions::new(InterpolateMode::Bilinear)
+    /// let options = GridSampleOptions::new(GridSampleMode::Bilinear)
     ///     .with_padding_mode(GridSamplePaddingMode::Border)
     ///     .with_align_corners(true);
     /// let output = tensor.grid_sample_2d(grid, options);
@@ -688,6 +886,12 @@ $$\text{erf}\(x\) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} dt$$
     ///
     /// * `other` - The tensor to apply the power operation with.
     ///
+    /// # Panics
+    ///
+    /// Panics if the devices differ, the shapes cannot broadcast, or two non-quantized
+    /// operands have different dtypes. A quantized operand paired with a float tensor
+    /// is dequantized to that tensor's dtype.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -701,6 +905,7 @@ $$\text{erf}\(x\) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} dt$$
     /// // [[1.0, 8.0, 81.0], [5.0, 81.0, 216.0]]
     /// ```
     pub fn powf(self, other: Self) -> Self {
+        check!(TensorCheck::binary_ops_ew_quantized("Powf", &self, &other));
         Tensor::new(powf_impl(self.primitive, other.primitive))
     }
 
@@ -825,7 +1030,9 @@ impl<const D: usize> Tensor<D> {
 
     /// Mark the tensor as distributed.
     ///
-    /// This function does nothing when autodiff or distributed is not enabled.
+    /// # Panics
+    ///
+    /// Requires a first-order autodiff tensor on a backend that supports distributed gradients.
     pub fn set_distributed(self, param_id: DistributedParamId) -> Self {
         Self::new(set_distributed_impl(self.primitive, param_id))
     }
@@ -849,6 +1056,14 @@ where
     #[cfg_attr(not(doc), doc = "`y = e^x`")]
     pub fn exp(self) -> Self {
         Self::new(K::exp(self.primitive))
+    }
+
+    /// Computes the element-wise exponential minus one.
+    ///
+    #[cfg_attr(doc, doc = r#"$y_i = e^{x_i} - 1$"#)]
+    #[cfg_attr(not(doc), doc = "`y_i = exp(x_i) - 1`")]
+    pub fn expm1(self) -> Self {
+        Self::new(K::expm1(self.primitive))
     }
 
     /// Applies element wise natural logarithm of one plus the input tensor.
@@ -1072,6 +1287,11 @@ where
     #[cfg_attr(doc, doc = r#"$z_i = \atan2\(y_i, x_i\)$"#)]
     #[cfg_attr(not(doc), doc = "`z_i = atan2(y_i, x_i)`")]
     ///
+    /// # Panics
+    ///
+    /// Panics if the devices differ, the shapes cannot broadcast, or the dtypes differ
+    /// after dequantizing any quantized operands to the device's default float dtype.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -1084,6 +1304,7 @@ where
     /// println!("{}", lhs.atan2(rhs)); // [-1.1071,  2.0344, -2.0344]
     /// ```
     pub fn atan2(self, other: Self) -> Self {
+        check!(TensorCheck::binary_ops_ew("Atan2", &self, &other));
         Tensor::new(K::atan2(self.primitive, other.primitive))
     }
 }
@@ -1118,16 +1339,18 @@ fn ceil_impl(p: BridgeTensor) -> BridgeTensor {
 }
 
 fn int_impl(p: BridgeTensor, device: Device) -> BridgeTensor {
-    let out_dtype = device.settings().int_dtype;
+    let out_dtype = device.get_or_init_settings().int_dtype;
     BridgeTensor::int(Dispatch::float_into_int(p.into_float(), out_dtype))
 }
 
 fn random_like_impl(p: &BridgeTensor, distribution: Distribution) -> BridgeTensor {
+    let device = p.as_dispatch().device();
     BridgeTensor::float(Dispatch::float_random(
         p.shape(),
         distribution,
-        &p.as_dispatch().device(),
+        &device,
         p.dtype().into(),
+        Dispatch::next_random_key(&device),
     ))
 }
 
@@ -1148,6 +1371,11 @@ fn set_require_grad_impl(p: BridgeTensor, require_grad: bool) -> BridgeTensor {
     let (kind, tensor) = p.into_parts();
     match kind {
         BridgeKind::Float => {
+            assert!(
+                !require_grad
+                    || tensor.autodiff != burn_dispatch::DispatchAutodiffContext::Disabled,
+                "Tensor::require_grad requires autodiff; call Tensor::autodiff first"
+            );
             BridgeTensor::float(Dispatch::float_set_require_grad(tensor, require_grad))
         }
         BridgeKind::QFloat => {
@@ -1165,24 +1393,25 @@ fn quantize_impl(
     p: BridgeTensor,
     scheme: &QuantScheme,
     scales: BridgeTensor,
-    global: Option<BridgeTensor>,
+    coarser: Option<BridgeTensor>,
 ) -> BridgeTensor {
     BridgeTensor::qfloat(Dispatch::quantize(
         p.into_float(),
         scheme,
         QuantizationParametersPrimitive {
             scales: scales.into_float(),
-            global: global.map(|global| global.into_float()),
+            coarser: coarser.map(|coarser| coarser.into_float()),
         },
     ))
 }
 
 fn quantize_dynamic_impl(p: BridgeTensor, scheme: &QuantScheme) -> BridgeTensor {
-    BridgeTensor::qfloat(Dispatch::quantize_dynamic(p.into_float(), scheme))
-}
-
-fn dequantize_impl(p: BridgeTensor) -> BridgeTensor {
-    BridgeTensor::float(p.into_float())
+    match p.kind() {
+        BridgeKind::QFloat => {
+            BridgeTensor::qfloat(Dispatch::q_quantize_dynamic(p.into_parts().1, scheme))
+        }
+        _ => BridgeTensor::qfloat(Dispatch::quantize_dynamic(p.into_float(), scheme)),
+    }
 }
 
 fn is_nan_impl(p: BridgeTensor) -> BridgeTensor {
@@ -1193,6 +1422,27 @@ fn is_nan_impl(p: BridgeTensor) -> BridgeTensor {
 fn is_inf_impl(p: BridgeTensor) -> BridgeTensor {
     let bool_dtype = p.device_settings().bool_dtype;
     BridgeTensor::bool(Dispatch::float_is_inf(p.into_float(), bool_dtype))
+}
+
+/// Reduces `dim` with NaN replaced by `identity`, then puts NaN back in the slices that held
+/// only NaN.
+fn nan_reduce_dim<const D: usize>(
+    tensor: Tensor<D>,
+    dim: usize,
+    identity: f64,
+    reduce: fn(Tensor<D>, usize) -> Tensor<D>,
+) -> Tensor<D> {
+    // Dequantize before the empty-tensor check so empty and nonempty outputs have the same dtype.
+    let tensor = tensor.dequantize();
+    // Nothing to mask: a zero-sized tensor either has an empty output or an empty reduced axis,
+    // which `reduce` already handles (and rejects) the same way as the NaN-propagating version.
+    if tensor.shape().num_elements() == 0 {
+        return reduce(tensor, dim);
+    }
+
+    let nan = tensor.clone().is_nan();
+    let all_nan = nan.clone().all_dim(dim);
+    reduce(tensor.mask_fill(nan, identity), dim).mask_fill(all_nan, f64::NAN)
 }
 
 fn grid_sample_2d_impl(

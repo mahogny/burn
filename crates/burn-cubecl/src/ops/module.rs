@@ -1,28 +1,30 @@
 use crate::{
-    CubeBackend, CubeRuntime,
-    kernel::{self, conv::ConvTranspose2dStrategy},
+    CubeBackend,
+    kernel::{
+        self,
+        conv::{ConvTranspose2dStrategy, ConvTranspose3dStrategy},
+    },
 };
 use burn_backend::tensor::{BoolTensor, FloatTensor, IntTensor};
 use burn_backend::{
     TensorMetadata,
     ops::{
-        AttentionModuleOptions, ConvOptions, ConvTransposeOptions, DeformConv2dBackward,
-        DeformConvOptions, InterpolateOptions, MaxPool2dBackward, MaxPool2dWithIndices, ModuleOps,
+        AttentionCache, AttentionModuleOptions, ConvOptions, ConvTransposeOptions,
+        DeformConv2dBackward, DeformConvOptions, FloatTensorOps, InterpolateOptions,
+        MaxPool2dBackward, MaxPool2dWithIndices, MaxPool3dBackward, MaxPool3dWithIndices,
+        ModuleOps,
     },
 };
-use burn_std::IntDType;
+use burn_std::{DType, FloatDType, IntDType};
 
-impl<R> ModuleOps<Self> for CubeBackend<R>
-where
-    R: CubeRuntime,
-{
+impl ModuleOps<Self> for CubeBackend {
     fn conv1d(
         x: FloatTensor<Self>,
         weight: FloatTensor<Self>,
         bias: Option<FloatTensor<Self>>,
         options: ConvOptions<1>,
     ) -> FloatTensor<Self> {
-        kernel::conv::conv_forward::<R, 1>(x, weight, bias, options, Default::default()).unwrap()
+        kernel::conv::conv_forward::<1>(x, weight, bias, options, Default::default()).unwrap()
     }
 
     fn conv1d_x_backward(
@@ -47,7 +49,7 @@ where
         output_grad: FloatTensor<Self>,
         options: ConvOptions<1>,
     ) -> FloatTensor<Self> {
-        kernel::conv::conv_weight_backward::<R, 1>(
+        kernel::conv::conv_weight_backward::<1>(
             x,
             output_grad,
             weight.shape(),
@@ -57,13 +59,21 @@ where
         .unwrap()
     }
 
+    fn conv1d_bias_backward(
+        _x: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        output_grad: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        conv_bias_backward(bias, output_grad)
+    }
+
     fn conv2d(
         x: FloatTensor<Self>,
         weight: FloatTensor<Self>,
         bias: Option<FloatTensor<Self>>,
         options: ConvOptions<2>,
     ) -> FloatTensor<Self> {
-        kernel::conv::conv_forward::<R, 2>(x, weight, bias, options, Default::default()).unwrap()
+        kernel::conv::conv_forward::<2>(x, weight, bias, options, Default::default()).unwrap()
     }
 
     fn conv2d_x_backward(
@@ -88,7 +98,7 @@ where
         output_grad: FloatTensor<Self>,
         options: ConvOptions<2>,
     ) -> FloatTensor<Self> {
-        kernel::conv::conv_weight_backward::<R, 2>(
+        kernel::conv::conv_weight_backward::<2>(
             x,
             output_grad,
             weight.shape(),
@@ -96,6 +106,18 @@ where
             Default::default(),
         )
         .unwrap()
+    }
+
+    /// Sums gradients `[batch, output_channels, height, width]` over batch and
+    /// spatial axes, returning `[output_channels]` with the same dtype and device.
+    /// `bias` has shape `[output_channels]`. The unused input `x` has layout
+    /// `[batch, input_channels, input_height, input_width]`.
+    fn conv2d_bias_backward(
+        _x: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        output_grad: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        conv_bias_backward(bias, output_grad)
     }
 
     fn deform_conv2d(
@@ -137,7 +159,7 @@ where
         bias: Option<FloatTensor<Self>>,
         options: ConvOptions<3>,
     ) -> FloatTensor<Self> {
-        kernel::conv::conv_forward::<R, 3>(x, weight, bias, options, Default::default()).unwrap()
+        kernel::conv::conv_forward::<3>(x, weight, bias, options, Default::default()).unwrap()
     }
 
     fn conv3d_x_backward(
@@ -162,7 +184,7 @@ where
         output_grad: FloatTensor<Self>,
         options: ConvOptions<3>,
     ) -> FloatTensor<Self> {
-        kernel::conv::conv_weight_backward::<R, 3>(
+        kernel::conv::conv_weight_backward::<3>(
             x,
             output_grad,
             weight.shape(),
@@ -170,6 +192,38 @@ where
             Default::default(),
         )
         .unwrap()
+    }
+
+    fn conv3d_bias_backward(
+        _x: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        output_grad: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        conv_bias_backward(bias, output_grad)
+    }
+
+    fn conv_transpose1d_bias_backward(
+        _x: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        output_grad: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        conv_bias_backward(bias, output_grad)
+    }
+
+    fn conv_transpose2d_bias_backward(
+        _x: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        output_grad: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        conv_bias_backward(bias, output_grad)
+    }
+
+    fn conv_transpose3d_bias_backward(
+        _x: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        output_grad: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        conv_bias_backward(bias, output_grad)
     }
 
     fn conv_transpose2d(
@@ -188,7 +242,8 @@ where
         bias: Option<FloatTensor<Self>>,
         options: ConvTransposeOptions<3>,
     ) -> FloatTensor<Self> {
-        kernel::conv::conv_transpose3d(x, weight, bias, options).expect("Kernel to never fail")
+        kernel::conv::conv_transpose3d(x, weight, bias, options, ConvTranspose3dStrategy::default())
+            .unwrap()
     }
 
     fn avg_pool2d(
@@ -196,6 +251,7 @@ where
         kernel_size: [usize; 2],
         stride: [usize; 2],
         padding: [usize; 2],
+        dilation: [usize; 2],
         count_include_pad: bool,
         ceil_mode: bool,
     ) -> FloatTensor<Self> {
@@ -204,6 +260,7 @@ where
             kernel_size,
             stride,
             padding,
+            dilation,
             count_include_pad,
             ceil_mode,
         )
@@ -215,6 +272,7 @@ where
         kernel_size: [usize; 2],
         stride: [usize; 2],
         padding: [usize; 2],
+        dilation: [usize; 2],
         count_include_pad: bool,
         ceil_mode: bool,
     ) -> FloatTensor<Self> {
@@ -224,6 +282,7 @@ where
             kernel_size,
             stride,
             padding,
+            dilation,
             count_include_pad,
             ceil_mode,
         )
@@ -295,15 +354,121 @@ where
         kernel::pool::adaptive_avg_pool2d_backward(x, grad)
     }
 
-    fn adaptive_avg_pool3d(_x: FloatTensor<Self>, _output_size: [usize; 3]) -> FloatTensor<Self> {
-        todo!("CubeCL backend does not yet support adaptive_avg_pool3d.")
+    fn adaptive_avg_pool3d(x: FloatTensor<Self>, output_size: [usize; 3]) -> FloatTensor<Self> {
+        kernel::pool::adaptive_avg_pool3d(x, output_size)
     }
 
     fn adaptive_avg_pool3d_backward(
-        _x: FloatTensor<Self>,
-        _grad: FloatTensor<Self>,
+        x: FloatTensor<Self>,
+        grad: FloatTensor<Self>,
     ) -> FloatTensor<Self> {
-        todo!("CubeCL backend does not yet support adaptive_avg_pool3d_backward.")
+        kernel::pool::adaptive_avg_pool3d_backward(x, grad)
+    }
+
+    fn avg_pool3d(
+        x: FloatTensor<Self>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        count_include_pad: bool,
+        ceil_mode: bool,
+    ) -> FloatTensor<Self> {
+        kernel::pool::avg_pool3d(
+            x,
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            count_include_pad,
+            ceil_mode,
+        )
+    }
+
+    fn avg_pool3d_backward(
+        x: FloatTensor<Self>,
+        grad: FloatTensor<Self>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        count_include_pad: bool,
+        ceil_mode: bool,
+    ) -> FloatTensor<Self> {
+        kernel::pool::avg_pool3d_backward(
+            x,
+            grad,
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            count_include_pad,
+            ceil_mode,
+        )
+    }
+
+    fn max_pool3d(
+        x: FloatTensor<Self>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        ceil_mode: bool,
+    ) -> FloatTensor<Self> {
+        let (output, _indices) = kernel::pool::max_pool3d_with_indices(
+            x,
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            ceil_mode,
+            burn_backend::DType::I32,
+        );
+        output
+    }
+
+    fn max_pool3d_with_indices(
+        x: FloatTensor<Self>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        ceil_mode: bool,
+        indices_dtype: IntDType,
+    ) -> MaxPool3dWithIndices<Self> {
+        let (output, indices) = kernel::pool::max_pool3d_with_indices(
+            x,
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            ceil_mode,
+            indices_dtype.into(),
+        );
+
+        MaxPool3dWithIndices::new(output, indices)
+    }
+
+    fn max_pool3d_with_indices_backward(
+        x: FloatTensor<Self>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        ceil_mode: bool,
+        output_grad: FloatTensor<Self>,
+        indices: IntTensor<Self>,
+    ) -> MaxPool3dBackward<Self> {
+        MaxPool3dBackward::new(kernel::pool::max_pool3d_with_indices_backward(
+            x,
+            output_grad,
+            indices,
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            ceil_mode,
+        ))
     }
 
     fn interpolate(
@@ -329,25 +494,56 @@ where
         value: FloatTensor<Self>,
         mask: Option<BoolTensor<Self>>,
         attn_bias: Option<FloatTensor<Self>>,
+        cache: Option<AttentionCache<Self>>,
         options: AttentionModuleOptions,
     ) -> FloatTensor<Self> {
-        // Fall back to naive attention for features the flash kernel doesn't support.
-        if attn_bias.is_some() || options.softcap.is_some() || options.scale.is_some() {
-            return burn_backend::ops::attention::attention_fallback::<Self>(
-                query, key, value, mask, attn_bias, options,
-            );
-        }
-
         kernel::attention::attention(
             query,
             key,
             value,
             mask,
             attn_bias,
+            cache,
             options,
             Default::default(),
         )
-        .expect("Kernel to never fail")
+    }
+
+    fn has_attention_backward() -> bool {
+        true
+    }
+
+    fn attention_with_logsumexp(
+        query: FloatTensor<Self>,
+        key: FloatTensor<Self>,
+        value: FloatTensor<Self>,
+        options: AttentionModuleOptions,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        // What the kernels do not serve, a softcap or a causal mask anchored at the top left, is
+        // composed.
+        if !kernel::attention::backward_serves(&query, &key, &value, &options) {
+            return burn_backend::ops::attention::attention_with_logsumexp_default::<Self>(
+                query, key, value, options,
+            );
+        }
+        kernel::attention::attention_with_logsumexp(query, key, value, options)
+    }
+
+    fn attention_backward(
+        query: FloatTensor<Self>,
+        key: FloatTensor<Self>,
+        value: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        logsumexp: FloatTensor<Self>,
+        out_grad: FloatTensor<Self>,
+        options: AttentionModuleOptions,
+    ) -> burn_backend::ops::AttentionBackward<Self> {
+        if !kernel::attention::backward_serves(&query, &key, &value, &options) {
+            return burn_backend::ops::attention::attention_backward_default::<Self>(
+                query, key, value, out, logsumexp, out_grad, options,
+            );
+        }
+        kernel::attention::attention_backward(query, key, value, out, logsumexp, out_grad, options)
     }
 
     fn has_ctc_loss_backward() -> bool {
@@ -361,7 +557,14 @@ where
         target_lengths: IntTensor<Self>,
         blank: usize,
     ) -> FloatTensor<Self> {
-        kernel::ctc::ctc_loss(log_probs, targets, input_lengths, target_lengths, blank)
+        let dtype = log_probs.dtype.into();
+        let log_probs = match dtype {
+            FloatDType::F16 | FloatDType::BF16 => Self::float_cast(log_probs, FloatDType::F32),
+            _ => log_probs,
+        };
+        let loss = kernel::ctc::ctc_loss(log_probs, targets, input_lengths, target_lengths, blank);
+
+        Self::float_cast(loss, dtype)
     }
 
     fn ctc_loss_backward(
@@ -372,6 +575,12 @@ where
         grad_loss: FloatTensor<Self>,
         blank: usize,
     ) -> FloatTensor<Self> {
+        let dtype = log_probs.dtype.into();
+        let log_probs = match dtype {
+            FloatDType::F16 | FloatDType::BF16 => Self::float_cast(log_probs, FloatDType::F32),
+            _ => log_probs,
+        };
+        let grad_loss = Self::float_cast(grad_loss, log_probs.dtype.into());
         let (log_alpha_full, log_beta_full, nll) = kernel::ctc::ctc_alpha_beta(
             log_probs.clone(),
             targets.clone(),
@@ -379,7 +588,7 @@ where
             target_lengths,
             blank,
         );
-        burn_backend::ops::ctc::ctc_grad_from_alpha_beta_default::<Self>(
+        let grad = burn_backend::ops::ctc::ctc_grad_from_alpha_beta_default::<Self>(
             log_probs,
             targets,
             input_lengths,
@@ -388,23 +597,33 @@ where
             log_beta_full,
             nll,
             blank,
-        )
+        );
+
+        Self::float_cast(grad, dtype)
+    }
+}
+
+/// Sums rank-3 to rank-5 gradients `[batch, channels, ...spatial]` into `[channels]`.
+/// Preserves the gradient dtype and device. The bias has shape `[channels]`.
+fn conv_bias_backward(
+    bias: FloatTensor<CubeBackend>,
+    output_grad: FloatTensor<CubeBackend>,
+) -> FloatTensor<CubeBackend> {
+    let shape = output_grad.shape();
+    if shape.contains(&0) {
+        return CubeBackend::float_zeros(
+            bias.shape(),
+            &output_grad.device,
+            output_grad.dtype.into(),
+        );
     }
 
-    fn rfft(
-        signal: FloatTensor<Self>,
-        dim: usize,
-        n: Option<usize>,
-    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
-        kernel::fft::rfft(signal, dim, n)
-    }
-
-    fn irfft(
-        spectrum_re: FloatTensor<Self>,
-        spectrum_im: FloatTensor<Self>,
-        dim: usize,
-        n: Option<usize>,
-    ) -> FloatTensor<Self> {
-        kernel::fft::irfft(spectrum_re, spectrum_im, dim, n)
-    }
+    let dims = &[0, 2, 3, 4][..shape.num_dims() - 1];
+    let grad = if output_grad.dtype == DType::F32 {
+        CubeBackend::float_sum_dims(output_grad, dims)
+    } else {
+        // Narrow only the final sum, so partial sums can cancel before conversion.
+        kernel::reduce::sum_dims_single_pass(output_grad, dims).unwrap()
+    };
+    CubeBackend::float_reshape(grad, bias.shape())
 }

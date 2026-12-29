@@ -1,14 +1,14 @@
+#[cfg(any(cube_backend, feature = "remote"))]
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use burn_backend::{
-    DeviceId,
-    distributed::{
-        CollectiveTensor, DistributedConfig, DistributedOps, DistributedParams, ReduceOperation,
-        TensorRef,
-    },
+    distributed::{DistributedConfig, DistributedOps, DistributedParams, GradientCallback},
     tensor::FloatTensor,
 };
 
+#[cfg(any(cube_backend, feature = "remote"))]
+use crate::DispatchTensor;
 use crate::{Dispatch, DispatchDevice};
 
 macro_rules! dispatch_distributed_devices_arms {
@@ -49,6 +49,10 @@ macro_rules! dispatch_distributed_devices_arms {
                     let $inner_devices = $devices
                         .iter()
                         .map(|d| {
+                            // In a build with only one dispatch variant compiled in, the
+                            // pattern is irrefutable and the else clause is dead — which is
+                            // the point: it only guards the multi-backend builds.
+                            #[allow(irrefutable_let_patterns)]
                             let DispatchDevice::$Backend(dev) = d else {
                                 unreachable!("All devices are expected to be of the same variant.")
                             };
@@ -58,6 +62,7 @@ macro_rules! dispatch_distributed_devices_arms {
                     $body
                 }
             )*
+            #[allow(unreachable_patterns)]
             other => panic!("Distributed operations are not supported for device {other:?}"),
         }
     };
@@ -76,6 +81,10 @@ macro_rules! dispatch_distributed_devices_arms {
                     let $inner_devices = $devices
                         .iter()
                         .map(|d| {
+                            // In a build with only one dispatch variant compiled in, the
+                            // pattern is irrefutable and the else clause is dead — which is
+                            // the point: it only guards the multi-backend builds.
+                            #[allow(irrefutable_let_patterns)]
                             let DispatchDevice::$Backend(dev) = d else {
                                 unreachable!("All devices are expected to be of the same variant.")
                             };
@@ -86,7 +95,45 @@ macro_rules! dispatch_distributed_devices_arms {
                 }
             )*
             $crate::DispatchDevice::Autodiff(_) => panic!("Autodiff should not wrap an autodiff device."),
+            #[allow(unreachable_patterns)]
             other => panic!("Distributed operations are not supported for device {other:?}"),
+        }
+    };
+}
+
+/// Submits a gradient for synchronization on the backend that owns it.
+macro_rules! submit_gradient_sync_arms {
+    ($tensor:expr, $params:expr, $complete:expr; $([$Backend:ident, $cfg:meta]),*) => {
+        match $tensor.kind {
+            #[cfg(feature = "autodiff")]
+            $crate::DispatchTensorKind::Autodiff(_) => panic!("Distributed backward does not support nested autodiff"),
+            $(
+                #[cfg($cfg)]
+                $crate::DispatchTensorKind::$Backend($crate::BackendTensor::Float(tensor)) => {
+                    $crate::backends::$Backend::submit_gradient_sync(tensor, $params, Box::new(move |reduced| {
+                        $complete(DispatchTensor {
+                            kind: $crate::DispatchTensorKind::$Backend($crate::BackendTensor::Float(reduced)), autodiff: $tensor.autodiff
+                        })
+                    }))
+                }
+            )*
+            #[allow(unreachable_patterns)]
+            other => panic!("Distributed gradient sync is not supported for tensor kind {other:?}"),
+        }
+    };
+}
+
+macro_rules! sync_backend_arms {
+    ($tensor:expr; $([$backend:ident, $cfg:meta]),*) => {
+        match &$tensor.kind {
+            #[cfg(feature = "autodiff")]
+            crate::DispatchTensorKind::Autodiff(_) => panic!("Distributed backward does not support nested autodiff"),
+            $(
+                #[cfg($cfg)]
+                crate::DispatchTensorKind::$backend(_) => core::any::TypeId::of::<crate::backends::$backend>(),
+            )*
+            #[allow(unreachable_patterns)]
+            other => panic!("Cannot identify gradient backend for {other:?}"),
         }
     };
 }
@@ -103,9 +150,8 @@ macro_rules! dispatch_distributed_devices {
     };
 }
 
-// In builds without a collective-capable backend (Cuda/Remote), the distributed dispatch arms
-// are all cfg'd out, leaving only a diverging fallback — so the captured arguments and trailing
-// expressions are intentionally unused/unreachable.
+// In builds without a backend the catalog marks distributed, the dispatch arms are all cfg'd out,
+// leaving only a diverging fallback, so the captured arguments go unused.
 #[allow(unused_variables, unreachable_code)]
 impl DistributedOps<Self> for Dispatch {
     fn start_communication_server(devices: &[DispatchDevice], config: DistributedConfig) {
@@ -123,6 +169,16 @@ impl DistributedOps<Self> for Dispatch {
         })
     }
 
+    fn gradient_sync_devices(device: &DispatchDevice) -> Vec<burn_backend::DeviceId> {
+        dispatch_device!(@distributed device, |inner| {
+            let mut members = B::gradient_sync_devices(inner);
+            for member in &mut members {
+                member.type_id = device.encode_type_id(member.type_id);
+            }
+            members
+        })
+    }
+
     fn register_sync_parameters(
         device: &DispatchDevice,
         sharded_param_ids: Vec<DistributedParams>,
@@ -137,35 +193,15 @@ impl DistributedOps<Self> for Dispatch {
         dispatch_device!(@distributed device, |device| B::submit_sync_collective(device))
     }
 
-    fn submit_gradient_sync(_tensor: TensorRef<Self>, _distributed_params: DistributedParams) {
-        unimplemented!()
+    fn gradient_sync_backend(tensor: &FloatTensor<Self>) -> core::any::TypeId {
+        backend_list!(sync_backend_arms, tensor)
     }
 
-    fn all_reduce(
+    fn submit_gradient_sync(
         tensor: FloatTensor<Self>,
-        op: ReduceOperation,
-        device_ids: Vec<DeviceId>,
-    ) -> CollectiveTensor<Self> {
-        // Safety: we call `assume_resolved` only to wrap it in a new `CollectiveTensor`.
-        // Explicit type: the distributed dispatch only emits arms for collective-capable
-        // backends (Cuda, Remote), so a build with none of them leaves only the diverging
-        // fallback and the match would otherwise infer `!`.
-        let tensor: FloatTensor<Self> = unary_float!(@distributed tensor, float, |tensor| {
-            let collective_tensor = B::all_reduce(tensor, op, device_ids);
-            unsafe { collective_tensor.assume_resolved() }
-        } => Float);
-        CollectiveTensor::new(tensor)
-    }
-
-    fn sync_collective(device: &DispatchDevice) {
-        dispatch_device!(@distributed device, |device| B::sync_collective(device))
-    }
-
-    unsafe fn comm_device(_tensor: &TensorRef<Self>) -> DispatchDevice {
-        unimplemented!()
-    }
-
-    unsafe fn float_from_ref(_tensor: &TensorRef<Self>) -> FloatTensor<Self> {
-        unimplemented!()
+        params: DistributedParams,
+        complete: GradientCallback<Self>,
+    ) {
+        distributed_backend_list!(submit_gradient_sync_arms, tensor, params, complete)
     }
 }

@@ -1,17 +1,16 @@
 [fusion]
-logger = { file = "/tmp/fusion.log", level = "full" }
+logger = { file = "/tmp/fusion.log", level = "disabled" }
 
-[cubecl.profiling]
-logger = { log = "info", level = "disabled" }
+[cubecl.environment]
+path = "target"
 
 [cubecl.autotune]
 level = "balanced"
-cache = "target"
-logger = { info = true, level = "full" }
+logger = { log = "info", level = "disabled" }
 
 [cubecl.compilation]
 logger = { level = "disabled" }
-cache = "target"
+cache = true
 check_mode = "auto"
 
 [cubecl.memory]
@@ -19,4 +18,4 @@ logger = { level = "disabled", file = "/tmp/memory.log" }
 persistent_memory = "enabled"
 
 [cubecl.streaming]
-max_streams = 8
+max_stream_count = 8

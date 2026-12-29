@@ -16,66 +16,186 @@ be registered with the Tensor → Bridge → Dispatch → Backend stack. To crea
 backend trait specifying the new primitive operation, implement it for the backends you support,
 and expose a backend-independent `Tensor` function that calls through `Dispatch`.
 
-```rust, ignore
-pub trait Backend: burn::backend::Backend {
-    fn my_new_function(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        // You can define a basic implementation reusing the Burn Backend API.
-        // This can be useful since all backends will now automatically support
-        // your model. But performance can be improved for this new
-        // operation by implementing this block in specific backends.
+## Registering an operation
+
+Enable the `extension` feature of `burn`, the backend features you target, and `autodiff` if you
+support training. This small example uses `extension`, `flex`, and `autodiff`:
+
+```rust,ignore
+use burn::{
+    backend::{
+        Autodiff, Dispatch, Flex, backend_extension,
+        autodiff::checkpoint::strategy::CheckpointStrategy,
+        tensor::FloatTensor,
+    },
+    tensor::{Device, Tensor},
+};
+
+#[backend_extension(Autodiff, Flex)]
+pub trait SquareBackend: burn::backend::Backend {
+    fn square(input: FloatTensor<Self>) -> FloatTensor<Self> {
+        Self::float_mul(input.clone(), input)
     }
 }
+
+impl SquareBackend for Flex {}
+
+// The default body composes differentiable primitives, so it also supplies the backward pass.
+impl<B: SquareBackend, C: CheckpointStrategy> SquareBackend for Autodiff<B, C> {}
+
+pub fn square<const D: usize>(input: Tensor<D>) -> Tensor<D> {
+    Tensor::from_dispatch(Dispatch::square(input.into_dispatch()))
+}
+
+let device = Device::flex().autodiff();
+let input = Tensor::<1>::from_floats([2.0, 3.0], &device).require_grad();
+let gradients = square(input.clone()).sum().backward();
+let gradient = input.grad(&gradients).unwrap();
+assert_eq!(gradient.try_into_vec_as::<f32>().unwrap(), vec![4.0, 6.0]);
 ```
 
-You can then implement your new custom backend trait for any backend that you want to support:
+The macro generates the implementation of your trait for `Dispatch`. It does not implement the
+trait for concrete backends or derive a custom kernel's backward pass. A default trait body can
+compose existing differentiable operations, as above. To optimize the forward or backward pass,
+override that body on the concrete backend or `Autodiff<B, C>` respectively. These are alternative
+implementations; do not add overlapping implementations of the same trait.
+
+Execution backend selectors include `Cube`, `Flex`, and `Remote`, plus the
+`Autodiff` routing option. `Cube` covers the CubeCL runtimes; `Wgpu` and `Cuda` are backend aliases,
+not accepted selectors. A selector may have a condition such as
+`Cube: cfg(feature = "wgpu")`. Conditions refer to features of the crate containing the macro;
+forward those features to the corresponding Burn dependency features.
+
+Listing a selector requires an implementation for that backend when the condition is enabled.
+Calling the extension on an unlisted runtime backend panics. Dispatch does not transfer operands
+between devices, and a `Cube` implementation using a WGSL kernel is still limited to a compatible
+WGPU runtime/compiler even though `Cube` also represents CUDA and other runtimes.
+
+Autodiff contexts from tensor-bearing inputs are merged. Plain inputs act as constants; enabled
+inputs must use the same checkpointing strategy. Inputs still need compatible devices and dtypes
+for the operation. Add shape and dtype validation in your public wrapper or kernel implementation;
+the macro does not infer your operation's mathematical constraints.
+
+## Fusion
+
+When Burn's `fusion` feature is enabled, the `Cube` dispatch backend uses
+`Fusion<CubeBackend>`. Add `Fusion` to `#[backend_extension(...)]` to generate the
+extension implementation for `Fusion<B>`, and choose a behavior for each method:
+
+- `#[fusion(dtype = input, shape = input)]` describes a single tensor output.
+  A bare operand copies its dtype or shape; a helper such as
+  `shape = output_shape(lhs, rhs, bias)` receives borrowed shapes and returns an owned `Shape`.
+- `#[fusion(meta = callable)]` describes tensor tuples or structured outputs using a callback.
+  Tensor arguments arrive as borrowed `TensorSpec` values; structured arguments arrive as
+  borrowed extension metadata. Derive `ExtensionType` with `#[extension_type(fusion)]`
+  on structs and enums used by the generated Fusion implementation.
+- `#[fusion(default)]` uses the method's existing default body instead of registering a custom
+  operation. This is useful for bodies that compose existing backend operations.
+
+Choose exactly one form per method. `Fusion` can be conditional, for example
+`Fusion: cfg(feature = "fusion")`, using a feature of your extension crate forwarded to Burn.
+Omit the `Fusion` selector if you implement the extension for `Fusion<B>` yourself.
+
+For field expressions and `meta`, output metadata is computed when the call is registered;
+the concrete backend runs later. Shapes, dtypes, enum variants, and non-tensor output fields
+must be knowable without reading tensor contents and must match direct backend execution.
+For structured outputs, metadata supplies the **actual non-tensor return values**. Fusion returns
+them immediately and discards the backend's later values without comparison. Return
+content-dependent values as tensors, or provide a handwritten Fusion implementation that waits
+for execution. Output shapes are also not compared against backend results, even in debug builds.
+
+Fusion generation supplies lazy registration, not derivatives or automatic merging of custom
+kernels with neighboring operations. A custom optimizer can recognize their IR. Keep the
+handwritten `Autodiff<B, C>` implementation for a custom backward pass, or compose differentiable
+primitives in a default body as in the Flex example above.
+
+The [CubeCL tutorial](./custom-cubecl-kernel.md) demonstrates a portable kernel, generated Fusion
+registration, and a handwritten backward pass. The [WGPU tutorial](./custom-wgpu-kernel.md)
+demonstrates a WGSL source kernel. The
+[macro reference source](https://github.com/tracel-ai/burn/blob/main/crates/burn-backend-extension/src/lib.rs)
+describes supported signatures, metadata validation, operation IDs, and scalar encodings.
+
+## Plug in an external backend
+
+Enable Burn's `external` feature and add the provider crate to your application's dependencies.
+Pass its backend type and native device to `Device::external`. For example, an application can
+select Flex through its own dependency on `burn-flex`:
+
+```rust,ignore
+use burn::tensor::{Device, Tensor};
+use burn_flex::{Flex, FlexDevice};
+
+let device = Device::external::<Flex>(FlexDevice)?;
+let x = Tensor::<1>::from_floats([1.0, 2.0], &device);
+let squares = x.clone() * x;
+```
+
+Each call to `Device::external` creates a distinct logical device, even for the same native
+device. Call `device.configure(...)` before creating tensors to set the default dtypes for that
+registration. The provider determines which dtypes it supports. Use `tensor.to_device(&device)`
+to move a tensor to it.
+With the `autodiff` feature enabled, use `device.autodiff()` to create a device for gradient
+tracking.
+
+A backend provider implements Burn's `Backend` and `burn_ir::IrBackend` traits. Eager backends
+like Flex can use `#[derive(burn_ir::IrBackend)]` when their tensor primitives carry their shapes.
+The derive stores each whole primitive in a `HandleKind<Self>`. CubeCL's `CubeBackend` implements
+the trait directly because its fusion runtime reconstructs a tensor from a `CubeFusionHandle`
+and the shape supplied by the IR.
+
+The external device interprets built-in operations locally as they are submitted.
+
+## Remote
+
+Listing `Remote` beside `Fusion` runs the extension on Burn's remote backend without handwritten
+remote code. The generated client sends each call as a custom operation's IR, which carries the
+input tensors, the output descriptions computed from the method's Fusion metadata, and every
+ordinary argument as a scalar. The server rebuilds the call from that IR alone, so register the
+generated handlers with the `CustomOpRegistry` of the backend it hosts:
 
 ```rust, ignore
-impl Backend for burn_tch::LibTorch {
-   fn my_new_function(tensor: TchTensor) -> TchTensor {
-      // My Tch implementation
-   }
+#[backend_extension(Cube, Fusion, Remote)]
+pub trait AttentionBackend: burn::backend::Backend {
+    #[fusion(dtype = query, shape = query)]
+    fn attend(
+        query: FloatTensor<Self>,
+        #[fusion(scalar = mask.to_code(), decode = |code| Mask::from_code(code).unwrap())]
+        mask: Mask,
+        scale: f32,
+        #[extension_type] kv: Kv<Self>,
+    ) -> FloatTensor<Self>;
 }
 
-impl Backend for burn_flex::Flex {
-    // No specific implementation, but the backend can still be used.
-}
+// On the server, once per trait, before serving.
+let mut registry = CustomOpRegistry::<Cube>::new();
+AttentionBackendHandlers::register(&mut registry);
+RemoteServer::new(devices).with_custom_ops(registry).serve(transport)?;
 ```
 
-You can support the backward pass using the same pattern.
+The IR describes what the operation computes, never how: its inputs, its operation arguments,
+such as the mask and the scale above, and its output descriptions. Kernel strategies, tiling, and
+anything else specific to one backend stay out of it; the server's backend chooses how to run the
+operation, for example by autotuning. A Flex implementation of `AttentionBackend` serves the same
+IR as the CubeCL one.
 
-```rust, ignore
-impl<B: Backend> Backend for burn_autodiff::Autodiff<B> {
-    // No specific implementation; autodiff will work with the default
-    // implementation. Useful if you still want to train your model, but
-    // observe performance gains mostly during inference.
-}
+Primitive arguments travel on their own. Any other ordinary argument needs
+`#[fusion(scalar = .., decode = ..)]`: the expression encodes it as a primitive, and the callable
+takes that primitive and rebuilds the argument. Encoding a different primitive than the callable
+takes is a compile error. Structs and enums passed to or returned from the operation opt in with
+`#[extension_type(fusion, remote)]`; their ordinary fields take
+`#[extension_type(scalar = .., decode = ..)]` in the same way.
 
-impl<B: Backend> Backend for burn_autodiff::Autodiff<B> {
-   fn my_new_function(tensor: AutodiffTensor) -> AutodiffTensor {
-      // My own backward implementation, generic over my custom Backend trait.
-      //
-      // You can add a new method `my_new_function_backward` to your custom backend
-      // trait if you want to invoke a custom kernel during the backward pass.
-   }
-}
+The client also records the variant of each enum in the output. Each handler checks the backend's
+output against the IR alone, without running the metadata again: the tensor count, each tensor's
+dtype, and each enum's variant must match the IR. Output shapes are not checked. A mismatch marks
+the operation's outputs failed, so the client's next read of one reports it, as a failed kernel
+would. Build the client and the server from the same trait definition.
 
-impl Backend for burn_autodiff::Autodiff<burn_tch::LibTorch> {
-   fn my_new_function(tensor: AutodiffTensor) -> AutodiffTensor {
-      // My own backward implementation, generic over a backend implementation.
-      //
-      // This is another way to call a custom kernel for the backward pass that
-      // doesn't require the addition of a new `backward` function in the custom backend.
-      // This is useful if you don't want all backends to support training, reducing
-      // the need for extra code when you know your model will only be trained on one
-      // specific backend.
-   }
-}
-```
-
-The specifics of each implementation will be covered by the examples provided in this section. The
-`cubecl` compiler frontend is the recommended method of implementing custom kernels, since it
-supports multiple backends, including `wgpu` and `CUDA`, and is the way first-party `burn` kernels
-are written.
+Where `Remote` is enabled, the Fusion IR changes on every Fusion backend, not only the remote one:
+each extension argument's enum variant and ordinary fields, then each enum output's variant, are
+appended to the operation's scalars, so a graph fused for the remote backend reaches the server
+complete. Custom optimizers matching the operation see these scalars after the ordinary
+arguments' scalars.
 
 ## Passing structs and enums of tensors
 
@@ -109,7 +229,7 @@ Such a type can be returned from an operation directly. To pass one as an input,
 with `#[extension_type]`:
 
 ```rust, ignore
-#[backend_extension(Wgpu, Cuda, Autodiff)]
+#[backend_extension(Cube, Autodiff)]
 pub trait Backend: burn::backend::Backend {
     // Struct as an output.
     fn detect(image: FloatTensor<Self>) -> Boxes<Self>;
@@ -120,10 +240,10 @@ pub trait Backend: burn::backend::Backend {
 ```
 
 Inputs marked this way can be freely mixed with plain tensor arguments and with each other, and an
-operation can take several of them. The backend is selected by looking at a representative tensor
+operation can take several of them. The backend is selected by looking at a routing tensor
 across the inputs, so an enum currently on a variant that holds no tensor simply defers to the next
 input; if no input holds a tensor at all, the backend cannot be resolved and the operation panics.
 
 Struct and enum inputs also work with `Autodiff`. Float fields carry the gradient; other fields do
-not. Your `impl ... for Autodiff<B>` writes the backward pass by hand, exactly as it does for plain
+not. Your `impl ... for Autodiff<B, C>` writes the backward pass by hand, exactly as it does for plain
 tensor inputs.

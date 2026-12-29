@@ -1,5 +1,4 @@
 use crate::{
-    CubeRuntime,
     kernel::utils::{address_type, broadcast_shape},
     ops::{max_vector_size, numeric::empty_device_dtype},
     tensor::CubeTensor,
@@ -8,7 +7,10 @@ use burn_backend::TensorMetadata;
 use burn_backend::cubecl::dtype_to_storage_type;
 use cubecl::{
     calculate_cube_count_elemwise,
-    prelude::*,
+    prelude::{
+        polyfills::{powi_int, powi_unsigned},
+        *,
+    },
     std::tensor::layout::linear::{LinearView, LinearViewMut},
 };
 
@@ -27,6 +29,7 @@ pub(crate) struct BitwiseOrOp;
 pub(crate) struct BitwiseXorOp;
 pub(crate) struct BitwiseShrOp;
 pub(crate) struct BitwiseShlOp;
+pub(crate) struct PowiOp;
 
 impl BinaryOpIntFamily for BitwiseAndOp {
     type BinaryOp<C: Int, N: Size> = Self;
@@ -45,6 +48,10 @@ impl BinaryOpIntFamily for BitwiseShrOp {
 }
 
 impl BinaryOpIntFamily for BitwiseShlOp {
+    type BinaryOp<C: Int, N: Size> = Self;
+}
+
+impl BinaryOpIntFamily for PowiOp {
     type BinaryOp<C: Int, N: Size> = Self;
 }
 
@@ -83,6 +90,52 @@ impl<T: Int, N: Size> BinaryOpInt<T, N> for BitwiseShlOp {
     }
 }
 
+#[cube]
+impl<T: Int, N: Size> BinaryOpInt<T, N> for PowiOp {
+    fn execute(lhs: Vector<T, N>, rhs: Vector<T, N>) -> Vector<T, N> {
+        let dtype = elem_type_of::<T>().comptime();
+        if comptime!(dtype.is_signed_int()) {
+            if T::size_bits().comptime() <= 32 {
+                powi_int(lhs, Vector::<i32, N>::cast_from(rhs))
+            } else {
+                powi_wide_signed(lhs, rhs)
+            }
+        } else {
+            // An unsigned exponent is never negative. Reading it as `u32` keeps exponents above
+            // `i32::MAX` as large powers.
+            powi_unsigned(lhs, Vector::<u32, N>::cast_from(rhs))
+        }
+    }
+}
+
+/// Preserves the unsigned power for non-negative lanes and the sign and parity of negative lanes.
+#[cube]
+fn powi_wide_signed<T: Int, N: Size>(base: Vector<T, N>, exp: Vector<T, N>) -> Vector<T, N> {
+    let negative = exp.less_than(&Vector::zero());
+    let mut has_negative = false;
+    let mut has_non_negative = false;
+    #[unroll]
+    for lane in 0..exp.vector_size() {
+        has_negative |= negative.extract(lane);
+        has_non_negative |= !negative.extract(lane);
+    }
+
+    // Vectors with one exponent sign only need one power calculation.
+    if !has_negative {
+        return powi_unsigned(base, Vector::<u32, N>::cast_from(exp));
+    }
+
+    // Negative integer powers depend only on parity, including exponents below i32::MIN.
+    let negative_exp = (exp & Vector::one()) | Vector::new(T::new(-2));
+    let truncated = powi_int(base, Vector::<i32, N>::cast_from(negative_exp));
+    if !has_non_negative {
+        return truncated;
+    }
+
+    let power = powi_unsigned(base, Vector::<u32, N>::cast_from(exp));
+    select_many(negative, truncated, power)
+}
+
 #[cube(launch_unchecked, address_type = "dynamic")]
 pub(crate) fn kernel_scalar_binop_int<C: Int, N: Size, O: BinaryOpIntFamily>(
     input: LinearView<'_, Vector<C, N>>,
@@ -117,10 +170,10 @@ pub(crate) fn kernel_binop_int<C: Int, N: Size, O: BinaryOpIntFamily>(
     );
 }
 
-pub(crate) fn launch_binop_int<R: CubeRuntime, O: BinaryOpIntFamily>(
-    lhs: CubeTensor<R>,
-    rhs: CubeTensor<R>,
-) -> CubeTensor<R> {
+pub(crate) fn launch_binop_int<O: BinaryOpIntFamily>(
+    lhs: CubeTensor,
+    rhs: CubeTensor,
+) -> CubeTensor {
     let vector_size_lhs = max_vector_size(&lhs);
     let vector_size_rhs = max_vector_size(&rhs);
     let vector_size = Ord::min(vector_size_lhs, vector_size_rhs);
@@ -143,7 +196,7 @@ pub(crate) fn launch_binop_int<R: CubeRuntime, O: BinaryOpIntFamily>(
 
     unsafe {
         if lhs.can_mut_broadcast(&rhs) {
-            kernel_binop_int::launch_unchecked::<O, R>(
+            kernel_binop_int::launch_unchecked::<O>(
                 &client,
                 cube_count,
                 cube_dim,
@@ -157,7 +210,7 @@ pub(crate) fn launch_binop_int<R: CubeRuntime, O: BinaryOpIntFamily>(
 
             lhs
         } else if rhs.can_mut_broadcast(&lhs) {
-            kernel_binop_int::launch_unchecked::<O, R>(
+            kernel_binop_int::launch_unchecked::<O>(
                 &client,
                 cube_count,
                 cube_dim,
@@ -174,7 +227,7 @@ pub(crate) fn launch_binop_int<R: CubeRuntime, O: BinaryOpIntFamily>(
             let output =
                 empty_device_dtype(lhs.client.clone(), lhs.device.clone(), shape_out, lhs.dtype);
 
-            kernel_binop_int::launch_unchecked::<O, R>(
+            kernel_binop_int::launch_unchecked::<O>(
                 &client,
                 cube_count,
                 cube_dim,
@@ -191,10 +244,10 @@ pub(crate) fn launch_binop_int<R: CubeRuntime, O: BinaryOpIntFamily>(
     }
 }
 
-pub(crate) fn launch_scalar_binop_int<R: CubeRuntime, O: BinaryOpIntFamily>(
-    tensor: CubeTensor<R>,
+pub(crate) fn launch_scalar_binop_int<O: BinaryOpIntFamily>(
+    tensor: CubeTensor,
     scalar: InputScalar,
-) -> CubeTensor<R> {
+) -> CubeTensor {
     let vector_size = max_vector_size(&tensor);
     let client = tensor.client.clone();
     let num_elems = tensor.meta.shape.num_elements();
@@ -205,7 +258,7 @@ pub(crate) fn launch_scalar_binop_int<R: CubeRuntime, O: BinaryOpIntFamily>(
 
     unsafe {
         if tensor.can_mut() && tensor.is_nonoverlapping() {
-            kernel_scalar_binop_int::launch_unchecked::<O, R>(
+            kernel_scalar_binop_int::launch_unchecked::<O>(
                 &client,
                 cube_count,
                 cube_dim,
@@ -226,7 +279,7 @@ pub(crate) fn launch_scalar_binop_int<R: CubeRuntime, O: BinaryOpIntFamily>(
                 tensor.dtype,
             );
 
-            kernel_scalar_binop_int::launch_unchecked::<O, R>(
+            kernel_scalar_binop_int::launch_unchecked::<O>(
                 &client,
                 cube_count,
                 cube_dim,

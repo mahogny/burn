@@ -1,17 +1,19 @@
-use burn_backend::ops::AttentionModuleOptions;
+use burn_backend::ops::{AttentionModuleOptions, CausalAlignment};
 use burn_backend::tensor::IndexingUpdateOp;
 use core::hash::Hash;
 use serde::{Deserialize, Serialize};
+use strum_macros::IntoStaticStr;
 
 use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
 use alloc::{string::String, vec::Vec};
 
 use burn_backend::{
-    DType, Distribution, Slice,
+    DType, Distribution, RandomKey, Slice,
     ops::{
-        ConvOptions, ConvTransposeOptions, DeformConvOptions, GridSampleOptions,
-        GridSamplePaddingMode, InterpolateMode, InterpolateOptions,
+        ConvOptions, ConvTransposeOptions, CoordinateTransformMode, DeformConvOptions,
+        GridSampleMode, GridSampleOptions, GridSamplePaddingMode, InterpolateMode,
+        InterpolateOptions, PadMode,
     },
     quantization::QuantScheme,
 };
@@ -108,7 +110,7 @@ impl CustomOpIr {
 }
 
 /// Describe all tensor operations possible.
-#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize, IntoStaticStr)]
 #[allow(clippy::large_enum_variant)]
 pub enum OperationIr {
     /// Basic operation on a float tensor.
@@ -135,14 +137,12 @@ pub enum OperationIr {
     Custom(CustomOpIr),
     /// A tensor is dropped.
     Drop(TensorIr),
-    /// Operation specific to a distributed tensor.
-    Distributed(DistributedOperationIr),
     /// Activation function operation (relu, gelu, sigmoid, softmax, …).
     Activation(ActivationOperationIr),
 }
 
 /// Operation intermediate representation specific to a float tensor.
-#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize, IntoStaticStr)]
 pub enum FloatOperationIr {
     /// Operation corresponding to [exp](burn_backend::ops::FloatTensorOps::float_exp).
     Exp(UnaryOpIr),
@@ -150,6 +150,8 @@ pub enum FloatOperationIr {
     Log(UnaryOpIr),
     /// Operation corresponding to [log1p](burn_backend::ops::FloatTensorOps::float_log1p).
     Log1p(UnaryOpIr),
+    /// Operation corresponding to [expm1](burn_backend::ops::FloatTensorOps::float_expm1).
+    Expm1(UnaryOpIr),
     /// Operation corresponding to [erf](burn_backend::ops::FloatTensorOps::float_erf).
     Erf(UnaryOpIr),
     /// Operation corresponding to [powf_scalar](burn_backend::ops::FloatTensorOps::float_powf_scalar).
@@ -214,10 +216,14 @@ pub enum FloatOperationIr {
     Powf(BinaryOpIr),
     /// Operation corresponding to [hypot](burn_backend::ops::FloatTensorOps::float_hypot).
     Hypot(BinaryOpIr),
+    /// Operation corresponding to [fmod](burn_backend::ops::FloatTensorOps::float_fmod).
+    Fmod(BinaryOpIr),
+    /// Operation corresponding to [fmod scalar](burn_backend::ops::FloatTensorOps::float_fmod_scalar).
+    FmodScalar(ScalarOpIr),
 }
 
 /// Operation intermediate representation specific to module.
-#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize, IntoStaticStr)]
 pub enum ModuleOperationIr {
     /// Batch normalization with explicitly supplied statistics, corresponding
     /// to [batch_norm](burn_backend::ops::ModuleOps::batch_norm).
@@ -272,12 +278,17 @@ pub enum ModuleOperationIr {
     AvgPool1d(AvgPool1dOpIr),
     /// Operation corresponding to [avg pool 2d](burn_backend::ops::ModuleOps::avg_pool2d).
     AvgPool2d(AvgPool2dOpIr),
+    /// Operation corresponding to [avg pool 3d](burn_backend::ops::ModuleOps::avg_pool3d).
+    AvgPool3d(AvgPool3dOpIr),
     /// Operation corresponding to
     /// [avg pool 1d backward](burn_backend::ops::ModuleOps::avg_pool1d_backward).
     AvgPool1dBackward(AvgPool1dBackwardOpIr),
     /// Operation corresponding to
     /// [avg pool 2d backward](burn_backend::ops::ModuleOps::avg_pool2d_backward).
     AvgPool2dBackward(AvgPool2dBackwardOpIr),
+    /// Operation corresponding to
+    /// [avg pool 3d backward](burn_backend::ops::ModuleOps::avg_pool3d_backward).
+    AvgPool3dBackward(AvgPool3dBackwardOpIr),
     /// Operation corresponding to
     /// [adaptive avg pool 1d](burn_backend::ops::ModuleOps::adaptive_avg_pool1d).
     AdaptiveAvgPool1d(AdaptiveAvgPool1dOpIr),
@@ -314,16 +325,27 @@ pub enum ModuleOperationIr {
     /// Operation corresponding to
     /// [max pool 2d with indices backward](burn_backend::ops::ModuleOps::max_pool2d_with_indices_backward).
     MaxPool2dWithIndicesBackward(MaxPool2dWithIndicesBackwardOpIr),
+    /// Operation corresponding to
+    /// [max pool 3d](burn_backend::ops::ModuleOps::max_pool3d).
+    MaxPool3d(MaxPool3dOpIr),
+    /// Operation corresponding to
+    /// [max pool 3d with indices](burn_backend::ops::ModuleOps::max_pool3d_with_indices).
+    MaxPool3dWithIndices(MaxPool3dWithIndicesOpIr),
+    /// Operation corresponding to
+    /// [max pool 3d with indices backward](burn_backend::ops::ModuleOps::max_pool3d_with_indices_backward).
+    MaxPool3dWithIndicesBackward(MaxPool3dWithIndicesBackwardOpIr),
     /// Operation corresponding to [interpolate](burn_backend::ops::ModuleOps::interpolate).
     Interpolate(InterpolateOpIr),
     /// Operation corresponding to [interpolate backward](burn_backend::ops::ModuleOps::interpolate_backward).
     InterpolateBackward(InterpolateBackwardOpIr),
-    /// Operation corresponding to [rfft](burn_backend::ops::ModuleOps::rfft)
-    Rfft(RfftOpIr),
-    /// Operation corresponding to [irfft](burn_backend::ops::ModuleOps::irfft)
-    IRfft(IRfftOpIr),
     /// Operation corresponding to [attention](burn_backend::ops::ModuleOps::attention).
-    Attention(AttentionOpIr),
+    Attention(Box<AttentionOpIr>),
+    /// Operation corresponding to
+    /// [attention_with_logsumexp](burn_backend::ops::ModuleOps::attention_with_logsumexp).
+    AttentionWithLogsumexp(AttentionWithLogsumexpOpIr),
+    /// Operation corresponding to
+    /// [attention_backward](burn_backend::ops::ModuleOps::attention_backward).
+    AttentionBackward(Box<AttentionBackwardOpIr>),
     /// Operation corresponding to [ctc_loss](burn_backend::ops::ModuleOps::ctc_loss).
     CtcLoss(CtcLossOpIr),
     /// Operation corresponding to
@@ -354,7 +376,7 @@ pub enum ModuleOperationIr {
 }
 
 /// Basic operations that can be done on any tensor type.
-#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize, IntoStaticStr)]
 pub enum BaseOperationIr {
     /// Operation corresponding to:
     ///
@@ -416,7 +438,7 @@ pub enum BaseOperationIr {
     ///
     /// Float => [select assign](burn_backend::ops::FloatTensorOps::float_select_assign).
     /// Int => [select assign](burn_backend::ops::IntTensorOps::int_select_assign).
-    /// Bool => [select assign](burn_backend::ops::BoolTensorOps::bool_select_or).
+    /// Bool => [select assign](burn_backend::ops::BoolTensorOps::bool_select_assign).
     SelectAssign(SelectAssignOpIr),
     /// Operation corresponding to:
     ///
@@ -438,9 +460,9 @@ pub enum BaseOperationIr {
     Gather(GatherOpIr),
     /// Operation corresponding to:
     ///
-    /// Float => [scatter](burn_backend::ops::FloatTensorOps::float_scatter_add).
-    /// Int => [scatter](burn_backend::ops::IntTensorOps::int_scatter_add).
-    /// Bool => [scatter](burn_backend::ops::BoolTensorOps::bool_scatter_or).
+    /// Float => [scatter](burn_backend::ops::FloatTensorOps::float_scatter).
+    /// Int => [scatter](burn_backend::ops::IntTensorOps::int_scatter).
+    /// Bool => [scatter](burn_backend::ops::BoolTensorOps::bool_scatter).
     Scatter(ScatterOpIr),
     /// Multi-dimensional scatter operation.
     ScatterNd(ScatterNdOpIr),
@@ -516,7 +538,7 @@ pub enum BaseOperationIr {
 }
 
 /// Numeric operations on int and float tensors.
-#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize, IntoStaticStr)]
 pub enum NumericOperationIr {
     /// Operation corresponding to:
     ///
@@ -598,6 +620,8 @@ pub enum NumericOperationIr {
     /// Float => [sum dim](burn_backend::ops::FloatTensorOps::float_sum_dim).
     /// Int => [sum dim](burn_backend::ops::IntTensorOps::int_sum_dim).
     SumDim(ReduceDimOpIr),
+    /// Operation corresponding to summing several dimensions at once.
+    SumDims(ReduceDimsOpIr),
     /// Operation corresponding to:
     ///
     /// Float => [prod](burn_backend::ops::FloatTensorOps::float_prod).
@@ -780,10 +804,15 @@ pub enum NumericOperationIr {
     ///
     /// Shares [`SortOpIr`] with [`Sort`](Self::Sort); only the output dtype differs.
     ArgSort(SortOpIr),
+    /// Operation corresponding to:
+    ///
+    /// Float => [pad](burn_backend::ops::FloatTensorOps::float_pad).
+    /// Int => [pad](burn_backend::ops::IntTensorOps::int_pad).
+    Pad(PadOpIr),
 }
 
 /// Operation intermediate representation specific to an int tensor.
-#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize, IntoStaticStr)]
 pub enum IntOperationIr {
     /// Operation corresponding to [into float](burn_backend::ops::IntTensorOps::int_into_float).
     IntoFloat(CastOpIr),
@@ -833,10 +862,12 @@ pub enum IntOperationIr {
     BitwiseRightShiftScalar(ScalarOpIr),
     /// Operation corresponding to [matmul](burn_backend::ops::IntTensorOps::int_matmul).
     Matmul(MatmulOpIr),
+    /// Generate a one-dimensional integer range with a positive step.
+    Arange(ArangeOpIr),
 }
 
 /// Operation intermediate representation specific to a bool tensor.
-#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize, IntoStaticStr)]
 pub enum BoolOperationIr {
     /// Operation corresponding to [into float](burn_backend::ops::BoolTensorOps::bool_into_float).
     IntoFloat(CastOpIr),
@@ -850,22 +881,6 @@ pub enum BoolOperationIr {
     Or(BinaryOpIr),
     /// Operation corresponding to [xor](burn_backend::ops::BoolTensorOps::bool_xor).
     Xor(BinaryOpIr),
-}
-
-/// Operations that can be done on distributed tensors.
-#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
-pub enum DistributedOperationIr {
-    /// Operation corresponding to:
-    /// [all_reduce](burn_backend::distributed::DistributedOps::all_reduce).
-    AllReduce(AllReduceOpIr),
-    /// Resolve the pending collective operations on the executing device. Corresponds to
-    /// [sync_collective](burn_backend::distributed::DistributedOps::sync_collective).
-    ///
-    /// Fire-and-forget and payload-free: it syncs whichever device the interpreter is bound to.
-    /// Modeled as an operation (not a side-channel call) so it travels the normal op stream
-    /// alongside [`AllReduce`](DistributedOperationIr::AllReduce) and is ordered against it.
-    SyncCollective,
 }
 
 /// Swap dim operation intermediate representation.
@@ -928,17 +943,88 @@ pub struct FlipOpIr {
     pub axes: Vec<usize>,
 }
 
+/// Padding operation intermediate representation.
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+pub struct PadOpIr {
+    /// Input tensor intermediate representation.
+    pub input: TensorIr,
+    /// Output tensor intermediate representation.
+    pub out: TensorIr,
+    /// One `(before, after)` padding pair per dimension.
+    pub padding: Vec<(usize, usize)>,
+    /// Padding mode.
+    pub mode: PadModeIr,
+}
+
+/// Serializable padding mode intermediate representation.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Serialize, Deserialize)]
+pub enum PadModeIr {
+    /// Fill padded regions with a constant value.
+    Constant(ScalarIr),
+    /// Reflect values at the boundary, excluding the edge value.
+    Reflect,
+    /// Replicate boundary values.
+    Edge,
+}
+
+impl From<PadMode> for PadModeIr {
+    fn from(value: PadMode) -> Self {
+        match value {
+            PadMode::Constant(value) => Self::Constant(ScalarIr::Float(value as f64)),
+            PadMode::Reflect => Self::Reflect,
+            PadMode::Edge => Self::Edge,
+        }
+    }
+}
+
+impl From<PadModeIr> for PadMode {
+    fn from(value: PadModeIr) -> Self {
+        match value {
+            PadModeIr::Constant(value) => Self::Constant(value.elem()),
+            PadModeIr::Reflect => Self::Reflect,
+            PadModeIr::Edge => Self::Edge,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[allow(missing_docs)]
 pub struct RandomOpIr {
     pub out: TensorIr,
     pub distribution: Distribution,
+    /// Operation key encoded as an unsigned scalar for graph binding.
+    pub key: ScalarIr,
+}
+
+impl RandomOpIr {
+    /// Returns the operation key after resolving graph scalar bindings.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key is not encoded as an unsigned integer.
+    pub fn key(&self) -> RandomKey {
+        let ScalarIr::UInt(seed) = self.key else {
+            panic!("Random keys must be encoded as unsigned integers");
+        };
+        RandomKey::new(seed)
+    }
 }
 
 /// Creation operation intermediate representation.
 /// As opposed to [InitOperationIr], creation operations are lazy initialized.
 #[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
 pub struct CreationOpIr {
+    /// Output tensor intermediate representation.
+    pub out: TensorIr,
+}
+
+/// A one-dimensional integer range whose length and dtype are given by the output tensor.
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+pub struct ArangeOpIr {
+    /// First emitted value, encoded as a signed scalar.
+    pub start: ScalarIr,
+    /// Positive distance between successive values, encoded as an unsigned scalar.
+    pub step: ScalarIr,
     /// Output tensor intermediate representation.
     pub out: TensorIr,
 }
@@ -1017,6 +1103,35 @@ pub struct ReduceDimOpIr {
     pub out: TensorIr,
     pub axis: usize,
     pub accumulator_len: usize,
+}
+
+/// A reduction over several dimensions at once, each kept with length one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Hash)]
+#[allow(missing_docs)]
+pub struct ReduceDimsOpIr {
+    pub input: TensorIr,
+    pub out: TensorIr,
+    pub axes: Vec<usize>,
+}
+
+#[allow(missing_docs)]
+impl ReduceDimsOpIr {
+    pub fn create<F>(input: TensorIr, axes: Vec<usize>, mut new_id: F) -> Self
+    where
+        F: FnMut() -> crate::TensorId,
+    {
+        let mut shape = input.shape.clone();
+        for axis in &axes {
+            shape[*axis] = 1;
+        }
+        let dtype = input.dtype;
+
+        Self {
+            out: TensorIr::uninit(new_id(), shape, dtype),
+            input,
+            axes,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
@@ -1153,44 +1268,6 @@ pub struct CatOpIr {
     pub tensors: Vec<TensorIr>,
     pub dim: usize,
     pub out: TensorIr,
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
-#[allow(missing_docs)]
-pub struct AllReduceOpIr {
-    pub tensor: TensorIr,
-    pub out: TensorIr,
-    /// How to reduce the values across the participating devices.
-    pub op: burn_backend::distributed::ReduceOperation,
-    /// The devices participating in the collective operation.
-    pub device_ids: Vec<DeviceIdIr>,
-}
-
-/// Serializable representation of a [device id](burn_backend::DeviceId).
-///
-/// The intermediate representation is part of the wire protocol (e.g. the remote backend), so it
-/// cannot store `burn_backend::DeviceId` directly since that type is not serializable.
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceIdIr {
-    /// Identifies the type of the device.
-    pub type_id: u16,
-    /// Identifies the device number.
-    pub index_id: u16,
-}
-
-impl From<burn_backend::DeviceId> for DeviceIdIr {
-    fn from(value: burn_backend::DeviceId) -> Self {
-        Self {
-            type_id: value.type_id,
-            index_id: value.index_id,
-        }
-    }
-}
-
-impl From<DeviceIdIr> for burn_backend::DeviceId {
-    fn from(value: DeviceIdIr) -> Self {
-        burn_backend::DeviceId::new(value.type_id, value.index_id)
-    }
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
@@ -1458,7 +1535,7 @@ pub struct ConvTranspose3dOpIr {
 #[allow(missing_docs)]
 pub struct Conv1dOptionsIr {
     pub stride: [usize; 1],
-    pub padding: [usize; 1],
+    pub padding: [(usize, usize); 1],
     pub dilation: [usize; 1],
     pub groups: usize,
 }
@@ -1467,7 +1544,7 @@ pub struct Conv1dOptionsIr {
 #[allow(missing_docs)]
 pub struct Conv2dOptionsIr {
     pub stride: [usize; 2],
-    pub padding: [usize; 2],
+    pub padding: [(usize, usize); 2],
     pub dilation: [usize; 2],
     pub groups: usize,
 }
@@ -1526,9 +1603,9 @@ pub struct ConvTranspose3dOptionsIr {
 pub struct QuantizationParametersIr {
     /// The scaling factor, one per block or a single one for a per-tensor level.
     pub scales: TensorIr,
-    /// The per-tensor scale that [`scales`](Self::scales) are expressed relative to, for a
+    /// The coarser level's scales that [`scales`](Self::scales) are expressed relative to, for a
     /// two-level scheme.
-    pub global: Option<TensorIr>,
+    pub coarser: Option<TensorIr>,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
@@ -1573,7 +1650,7 @@ impl From<ConvOptions<3>> for Conv3dOptionsIr {
     fn from(value: ConvOptions<3>) -> Self {
         Self {
             stride: value.stride,
-            padding: value.padding,
+            padding: value.symmetric_padding(),
             dilation: value.dilation,
             groups: value.groups,
         }
@@ -1654,7 +1731,7 @@ impl From<Conv3dOptionsIr> for ConvOptions<3> {
     fn from(val: Conv3dOptionsIr) -> Self {
         ConvOptions {
             stride: val.stride,
-            padding: val.padding,
+            padding: val.padding.map(|padding| (padding, padding)),
             dilation: val.dilation,
             groups: val.groups,
         }
@@ -1716,6 +1793,7 @@ pub struct AvgPool1dOpIr {
     pub kernel_size: usize,
     pub stride: usize,
     pub padding: usize,
+    pub dilation: usize,
     pub count_include_pad: bool,
     pub ceil_mode: bool,
     pub out: TensorIr,
@@ -1728,6 +1806,20 @@ pub struct AvgPool2dOpIr {
     pub kernel_size: [usize; 2],
     pub stride: [usize; 2],
     pub padding: [usize; 2],
+    pub dilation: [usize; 2],
+    pub count_include_pad: bool,
+    pub ceil_mode: bool,
+    pub out: TensorIr,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+#[allow(missing_docs)]
+pub struct AvgPool3dOpIr {
+    pub x: TensorIr,
+    pub kernel_size: [usize; 3],
+    pub stride: [usize; 3],
+    pub padding: [usize; 3],
+    pub dilation: [usize; 3],
     pub count_include_pad: bool,
     pub ceil_mode: bool,
     pub out: TensorIr,
@@ -1741,6 +1833,7 @@ pub struct AvgPool1dBackwardOpIr {
     pub kernel_size: usize,
     pub stride: usize,
     pub padding: usize,
+    pub dilation: usize,
     pub count_include_pad: bool,
     pub ceil_mode: bool,
     pub out: TensorIr,
@@ -1754,6 +1847,21 @@ pub struct AvgPool2dBackwardOpIr {
     pub kernel_size: [usize; 2],
     pub stride: [usize; 2],
     pub padding: [usize; 2],
+    pub dilation: [usize; 2],
+    pub count_include_pad: bool,
+    pub ceil_mode: bool,
+    pub out: TensorIr,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+#[allow(missing_docs)]
+pub struct AvgPool3dBackwardOpIr {
+    pub x: TensorIr,
+    pub grad: TensorIr,
+    pub kernel_size: [usize; 3],
+    pub stride: [usize; 3],
+    pub padding: [usize; 3],
+    pub dilation: [usize; 3],
     pub count_include_pad: bool,
     pub ceil_mode: bool,
     pub out: TensorIr,
@@ -1887,19 +1995,115 @@ pub struct MaxPool2dWithIndicesBackwardOpIr {
 
 #[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
 #[allow(missing_docs)]
-pub enum InterpolateModeIr {
-    Nearest,
-    NearestExact,
-    Bilinear,
-    Bicubic,
-    Lanczos3,
+pub struct MaxPool3dOpIr {
+    pub x: TensorIr,
+    pub kernel_size: [usize; 3],
+    pub stride: [usize; 3],
+    pub padding: [usize; 3],
+    pub dilation: [usize; 3],
+    pub ceil_mode: bool,
+    pub out: TensorIr,
+}
+
+#[allow(missing_docs)]
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+pub struct MaxPool3dWithIndicesOpIr {
+    pub x: TensorIr,
+    pub kernel_size: [usize; 3],
+    pub stride: [usize; 3],
+    pub padding: [usize; 3],
+    pub dilation: [usize; 3],
+    pub ceil_mode: bool,
+    pub out: TensorIr,
+    pub out_indices: TensorIr,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
 #[allow(missing_docs)]
+pub struct MaxPool3dWithIndicesBackwardOpIr {
+    pub x: TensorIr,
+    pub grad: TensorIr,
+    pub indices: TensorIr,
+    pub kernel_size: [usize; 3],
+    pub stride: [usize; 3],
+    pub padding: [usize; 3],
+    pub dilation: [usize; 3],
+    pub ceil_mode: bool,
+    pub out: TensorIr,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(missing_docs)]
+pub enum InterpolateModeIr {
+    Nearest,
+    NearestExact,
+    Bilinear {
+        coordinate_transform: CoordinateTransformModeIr,
+    },
+    Bicubic {
+        coordinate_transform: CoordinateTransformModeIr,
+        a: f32,
+    },
+    Lanczos3 {
+        coordinate_transform: CoordinateTransformModeIr,
+    },
+}
+
+impl Hash for InterpolateModeIr {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        core::mem::discriminant(self).hash(state);
+        match self {
+            Self::Nearest | Self::NearestExact => {}
+            Self::Bilinear {
+                coordinate_transform,
+            }
+            | Self::Lanczos3 {
+                coordinate_transform,
+            } => coordinate_transform.hash(state),
+            Self::Bicubic {
+                coordinate_transform,
+                a,
+            } => {
+                coordinate_transform.hash(state);
+                canonicalize_f32_bits(*a).hash(state);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(missing_docs)]
+pub enum CoordinateTransformModeIr {
+    HalfPixel,
+    AlignCorners,
+}
+
+fn canonicalize_f32_bits(val: f32) -> u32 {
+    if val == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        val.to_bits()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(missing_docs)]
 pub struct InterpolateOptionsIr {
     pub mode: InterpolateModeIr,
-    pub align_corners: bool,
+    pub output_size: Option<[usize; 2]>,
+    pub scale_factor: Option<[f32; 2]>,
+}
+
+impl Hash for InterpolateOptionsIr {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.mode.hash(state);
+        self.output_size.hash(state);
+        if let Some(scale) = self.scale_factor {
+            for s in scale {
+                canonicalize_f32_bits(s).hash(state);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
@@ -1913,87 +2117,15 @@ pub struct InterpolateOpIr {
 
 #[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
 #[allow(missing_docs)]
-pub struct RfftOpIr {
-    pub signal: TensorIr,
-    pub dim: usize,
-    pub n: Option<usize>,
-    pub out_re: TensorIr,
-    pub out_im: TensorIr,
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
-#[allow(missing_docs)]
-pub struct IRfftOpIr {
-    pub input_re: TensorIr,
-    pub input_im: TensorIr,
-    pub dim: usize,
-    pub n: Option<usize>,
-    pub out_signal: TensorIr,
-}
-
-#[allow(missing_docs)]
-impl RfftOpIr {
-    pub fn create<F>(signal: TensorIr, dim: usize, n: Option<usize>, mut new_id: F) -> Self
-    where
-        F: FnMut() -> crate::TensorId,
-    {
-        // `n` is required to be a power of two at the public API boundary, so
-        // the output has `n / 2 + 1` bins (matching scipy/torch for pow2 n).
-        let mut shape = signal.shape.clone();
-        let fft_len = n.unwrap_or(shape[dim]);
-        shape[dim] = fft_len / 2 + 1;
-        let dtype = signal.dtype;
-
-        Self {
-            signal,
-            dim,
-            n,
-            out_re: TensorIr::uninit(new_id(), shape.clone(), dtype),
-            out_im: TensorIr::uninit(new_id(), shape, dtype),
-        }
-    }
-}
-
-#[allow(missing_docs)]
-impl IRfftOpIr {
-    pub fn create<F>(
-        input_re: TensorIr,
-        input_im: TensorIr,
-        dim: usize,
-        n: Option<usize>,
-        mut new_id: F,
-    ) -> Self
-    where
-        F: FnMut() -> crate::TensorId,
-    {
-        debug_assert!(
-            input_re.shape[dim] >= 1,
-            "IRfftOpIr: input spectrum dimension must be >= 1"
-        );
-        debug_assert!(
-            !matches!(n, Some(0)),
-            "IRfftOpIr: n must be >= 1 when specified"
-        );
-        let mut shape = input_re.shape.clone();
-        shape[dim] = n.unwrap_or((shape[dim] - 1) * 2);
-        let dtype = input_re.dtype;
-
-        Self {
-            input_re,
-            input_im,
-            dim,
-            n,
-            out_signal: TensorIr::uninit(new_id(), shape, dtype),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
-#[allow(missing_docs)]
 pub struct AttentionOptionsIr {
     pub scale: Option<ScalarIr>,
     pub softcap: Option<ScalarIr>,
     pub is_causal: bool,
+    /// Missing in IR recorded before the field existed; that IR was bottom-right aligned.
+    #[serde(default)]
+    pub causal_alignment: CausalAlignment,
+    #[serde(default)]
+    pub sliding_window: Option<u32>,
 }
 
 impl From<AttentionOptionsIr> for AttentionModuleOptions {
@@ -2002,6 +2134,8 @@ impl From<AttentionOptionsIr> for AttentionModuleOptions {
             scale: ir.scale.map(|s| s.elem()),
             softcap: ir.softcap.map(|s| s.elem()),
             is_causal: ir.is_causal,
+            causal_alignment: ir.causal_alignment,
+            sliding_window: ir.sliding_window,
         }
     }
 }
@@ -2012,6 +2146,8 @@ impl From<AttentionModuleOptions> for AttentionOptionsIr {
             scale: ir.scale.map(ScalarIr::Float),
             softcap: ir.softcap.map(ScalarIr::Float),
             is_causal: ir.is_causal,
+            causal_alignment: ir.causal_alignment,
+            sliding_window: ir.sliding_window,
         }
     }
 }
@@ -2024,8 +2160,41 @@ pub struct AttentionOpIr {
     pub value: TensorIr,
     pub mask: Option<TensorIr>,
     pub attn_bias: Option<TensorIr>,
+    /// The lengths of an attention over a key/value cache, the positions each sequence attends.
+    pub lengths: Option<TensorIr>,
+    /// The page table of an attention over a paged key/value cache.
+    pub pages: Option<TensorIr>,
+    /// How many positions an attention over a key/value cache attends, as its caller buckets it:
+    /// present exactly where `lengths` is.
+    pub depth: Option<usize>,
     pub options: AttentionOptionsIr,
     pub out: TensorIr,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+#[allow(missing_docs)]
+pub struct AttentionWithLogsumexpOpIr {
+    pub query: TensorIr,
+    pub key: TensorIr,
+    pub value: TensorIr,
+    pub options: AttentionOptionsIr,
+    pub out: TensorIr,
+    pub logsumexp: TensorIr,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+#[allow(missing_docs)]
+pub struct AttentionBackwardOpIr {
+    pub query: TensorIr,
+    pub key: TensorIr,
+    pub value: TensorIr,
+    pub out: TensorIr,
+    pub logsumexp: TensorIr,
+    pub out_grad: TensorIr,
+    pub options: AttentionOptionsIr,
+    pub query_grad: TensorIr,
+    pub key_grad: TensorIr,
+    pub value_grad: TensorIr,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
@@ -2056,16 +2225,52 @@ impl From<InterpolateModeIr> for InterpolateMode {
         match val {
             InterpolateModeIr::Nearest => Self::Nearest,
             InterpolateModeIr::NearestExact => Self::NearestExact,
-            InterpolateModeIr::Bilinear => Self::Bilinear,
-            InterpolateModeIr::Bicubic => Self::Bicubic,
-            InterpolateModeIr::Lanczos3 => Self::Lanczos3,
+            InterpolateModeIr::Bilinear {
+                coordinate_transform,
+            } => Self::Bilinear {
+                coordinate_transform: coordinate_transform.into(),
+            },
+            InterpolateModeIr::Bicubic {
+                coordinate_transform,
+                a,
+            } => Self::Bicubic {
+                coordinate_transform: coordinate_transform.into(),
+                a,
+            },
+            InterpolateModeIr::Lanczos3 {
+                coordinate_transform,
+            } => Self::Lanczos3 {
+                coordinate_transform: coordinate_transform.into(),
+            },
+        }
+    }
+}
+
+impl From<CoordinateTransformModeIr> for CoordinateTransformMode {
+    fn from(val: CoordinateTransformModeIr) -> Self {
+        match val {
+            CoordinateTransformModeIr::HalfPixel => Self::HalfPixel,
+            CoordinateTransformModeIr::AlignCorners => Self::AlignCorners,
+        }
+    }
+}
+
+impl From<CoordinateTransformMode> for CoordinateTransformModeIr {
+    fn from(val: CoordinateTransformMode) -> Self {
+        match val {
+            CoordinateTransformMode::HalfPixel => Self::HalfPixel,
+            CoordinateTransformMode::AlignCorners => Self::AlignCorners,
         }
     }
 }
 
 impl From<InterpolateOptionsIr> for InterpolateOptions {
     fn from(val: InterpolateOptionsIr) -> Self {
-        Self::new(val.mode.into()).with_align_corners(val.align_corners)
+        Self {
+            mode: val.mode.into(),
+            output_size: val.output_size,
+            scale_factor: val.scale_factor,
+        }
     }
 }
 
@@ -2074,9 +2279,23 @@ impl From<InterpolateMode> for InterpolateModeIr {
         match val {
             InterpolateMode::Nearest => Self::Nearest,
             InterpolateMode::NearestExact => Self::NearestExact,
-            InterpolateMode::Bilinear => Self::Bilinear,
-            InterpolateMode::Bicubic => Self::Bicubic,
-            InterpolateMode::Lanczos3 => Self::Lanczos3,
+            InterpolateMode::Bilinear {
+                coordinate_transform,
+            } => Self::Bilinear {
+                coordinate_transform: coordinate_transform.into(),
+            },
+            InterpolateMode::Bicubic {
+                coordinate_transform,
+                a,
+            } => Self::Bicubic {
+                coordinate_transform: coordinate_transform.into(),
+                a,
+            },
+            InterpolateMode::Lanczos3 {
+                coordinate_transform,
+            } => Self::Lanczos3 {
+                coordinate_transform: coordinate_transform.into(),
+            },
         }
     }
 }
@@ -2085,7 +2304,8 @@ impl From<InterpolateOptions> for InterpolateOptionsIr {
     fn from(val: InterpolateOptions) -> Self {
         Self {
             mode: val.mode.into(),
-            align_corners: val.align_corners,
+            output_size: val.output_size,
+            scale_factor: val.scale_factor,
         }
     }
 }
@@ -2110,8 +2330,33 @@ pub enum GridSamplePaddingModeIr {
 
 #[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
 #[allow(missing_docs)]
+pub enum GridSampleModeIr {
+    Nearest,
+    Bilinear,
+}
+
+impl From<GridSampleMode> for GridSampleModeIr {
+    fn from(value: GridSampleMode) -> Self {
+        match value {
+            GridSampleMode::Nearest => Self::Nearest,
+            GridSampleMode::Bilinear => Self::Bilinear,
+        }
+    }
+}
+
+impl From<GridSampleModeIr> for GridSampleMode {
+    fn from(value: GridSampleModeIr) -> Self {
+        match value {
+            GridSampleModeIr::Nearest => Self::Nearest,
+            GridSampleModeIr::Bilinear => Self::Bilinear,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+#[allow(missing_docs)]
 pub struct GridSampleOptionsIr {
-    pub mode: InterpolateModeIr,
+    pub mode: GridSampleModeIr,
     pub padding_mode: GridSamplePaddingModeIr,
     pub align_corners: bool,
 }
@@ -2181,7 +2426,6 @@ impl OperationIr {
             OperationIr::Init(repr) => repr.inputs(),
             OperationIr::Custom(repr) => repr.inputs(),
             OperationIr::Drop(repr) => Box::new([repr].into_iter()),
-            OperationIr::Distributed(repr) => repr.inputs(),
             OperationIr::Activation(repr) => repr.inputs(),
         }
     }
@@ -2201,9 +2445,28 @@ impl OperationIr {
             OperationIr::Init(repr) => repr.outputs(),
             OperationIr::Custom(repr) => repr.outputs(),
             OperationIr::Drop(_repr) => Box::new([].into_iter()),
-            OperationIr::Distributed(repr) => repr.outputs(),
             OperationIr::Activation(repr) => repr.outputs(),
         }
+    }
+
+    /// The operation's variant and the variant inside it, such as `BaseFloat::Select`, or
+    /// `Custom::<id>` for a custom operation.
+    pub fn name(&self) -> String {
+        let category: &'static str = self.into();
+        let op: &str = match self {
+            OperationIr::BaseFloat(x) | OperationIr::BaseInt(x) | OperationIr::BaseBool(x) => {
+                x.into()
+            }
+            OperationIr::NumericFloat(_, x) | OperationIr::NumericInt(_, x) => x.into(),
+            OperationIr::Bool(x) => x.into(),
+            OperationIr::Int(x) => x.into(),
+            OperationIr::Float(_, x) => x.into(),
+            OperationIr::Module(x) => x.into(),
+            OperationIr::Activation(x) => x.into(),
+            OperationIr::Custom(x) => &x.id,
+            OperationIr::Init(_) | OperationIr::Drop(_) => return category.to_owned(),
+        };
+        alloc::format!("{category}::{op}")
     }
 
     /// Get all [tensor](TensorIr) involved with the current operation.
@@ -2241,7 +2504,6 @@ impl OperationIr {
 
                 output
             }
-            OperationIr::Distributed(repr) => repr.mark_read_only(nodes),
             OperationIr::Activation(repr) => repr.mark_read_only(nodes),
         }
     }
@@ -2266,7 +2528,6 @@ impl OperationIr {
             OperationIr::Init(repr) => repr.visit_mut(v),
             OperationIr::Custom(repr) => repr.visit_mut(v),
             OperationIr::Drop(repr) => v.visit_tensor_mut(repr),
-            OperationIr::Distributed(repr) => repr.visit_mut(v),
             OperationIr::Activation(repr) => repr.visit_mut(v),
         }
     }
@@ -2640,6 +2901,7 @@ impl NumericOperationIr {
             NumericOperationIr::Mean(repr) => Box::new([&repr.input].into_iter()),
             NumericOperationIr::Sum(repr) => Box::new([&repr.input].into_iter()),
             NumericOperationIr::SumDim(repr) => Box::new([&repr.input].into_iter()),
+            NumericOperationIr::SumDims(repr) => Box::new([&repr.input].into_iter()),
             NumericOperationIr::Prod(repr) => Box::new([&repr.input].into_iter()),
             NumericOperationIr::ProdDim(repr) => Box::new([&repr.input].into_iter()),
             NumericOperationIr::Max(repr) => Box::new([&repr.input].into_iter()),
@@ -2665,6 +2927,7 @@ impl NumericOperationIr {
             NumericOperationIr::Sort(repr) => Box::new([&repr.input].into_iter()),
             NumericOperationIr::SortWithIndices(repr) => Box::new([&repr.input].into_iter()),
             NumericOperationIr::ArgSort(repr) => Box::new([&repr.input].into_iter()),
+            NumericOperationIr::Pad(repr) => Box::new([&repr.input].into_iter()),
         }
     }
 
@@ -2699,6 +2962,7 @@ impl NumericOperationIr {
             NumericOperationIr::Mean(repr) => Box::new([&repr.out].into_iter()),
             NumericOperationIr::Sum(repr) => Box::new([&repr.out].into_iter()),
             NumericOperationIr::SumDim(repr) => Box::new([&repr.out].into_iter()),
+            NumericOperationIr::SumDims(repr) => Box::new([&repr.out].into_iter()),
             NumericOperationIr::Prod(repr) => Box::new([&repr.out].into_iter()),
             NumericOperationIr::ProdDim(repr) => Box::new([&repr.out].into_iter()),
             NumericOperationIr::Max(repr) => Box::new([&repr.out].into_iter()),
@@ -2732,6 +2996,7 @@ impl NumericOperationIr {
                 Box::new([&repr.out, &repr.out_indices].into_iter())
             }
             NumericOperationIr::ArgSort(repr) => Box::new([&repr.out].into_iter()),
+            NumericOperationIr::Pad(repr) => Box::new([&repr.out].into_iter()),
         }
     }
     fn mark_read_only(&mut self, nodes: &[TensorId]) -> Vec<TensorIr> {
@@ -2832,6 +3097,9 @@ impl NumericOperationIr {
             NumericOperationIr::SumDim(repr) => {
                 repr.input.mark_read_only(nodes, &mut output);
             }
+            NumericOperationIr::SumDims(repr) => {
+                repr.input.mark_read_only(nodes, &mut output);
+            }
             NumericOperationIr::Prod(repr) => {
                 repr.input.mark_read_only(nodes, &mut output);
             }
@@ -2904,6 +3172,9 @@ impl NumericOperationIr {
                 repr.input.mark_read_only(nodes, &mut output);
             }
             NumericOperationIr::ArgSort(repr) => {
+                repr.input.mark_read_only(nodes, &mut output);
+            }
+            NumericOperationIr::Pad(repr) => {
                 repr.input.mark_read_only(nodes, &mut output);
             }
         };
@@ -3049,6 +3320,10 @@ impl NumericOperationIr {
                 v.visit_tensor_mut(&mut repr.input);
                 v.visit_tensor_mut(&mut repr.out);
             }
+            NumericOperationIr::SumDims(repr) => {
+                v.visit_tensor_mut(&mut repr.input);
+                v.visit_tensor_mut(&mut repr.out);
+            }
             NumericOperationIr::Prod(repr) => {
                 v.visit_tensor_mut(&mut repr.input);
                 v.visit_tensor_mut(&mut repr.out);
@@ -3098,6 +3373,7 @@ impl NumericOperationIr {
             }
             NumericOperationIr::IntRandom(repr) => {
                 v.visit_tensor_mut(&mut repr.out);
+                v.visit_scalar_mut(&mut repr.key);
             }
             NumericOperationIr::Powi(repr) => {
                 v.visit_tensor_mut(&mut repr.lhs);
@@ -3156,6 +3432,13 @@ impl NumericOperationIr {
                 v.visit_tensor_mut(&mut repr.input);
                 v.visit_tensor_mut(&mut repr.out);
             }
+            NumericOperationIr::Pad(repr) => {
+                v.visit_tensor_mut(&mut repr.input);
+                v.visit_tensor_mut(&mut repr.out);
+                if let PadModeIr::Constant(value) = &mut repr.mode {
+                    v.visit_scalar_mut(value);
+                }
+            }
         }
     }
 }
@@ -3169,6 +3452,7 @@ impl FloatOperationIr {
             FloatOperationIr::Exp(repr) => Box::new([&repr.input].into_iter()),
             FloatOperationIr::Log(repr) => Box::new([&repr.input].into_iter()),
             FloatOperationIr::Log1p(repr) => Box::new([&repr.input].into_iter()),
+            FloatOperationIr::Expm1(repr) => Box::new([&repr.input].into_iter()),
             FloatOperationIr::Erf(repr) => Box::new([&repr.input].into_iter()),
             FloatOperationIr::Recip(repr) => Box::new([&repr.input].into_iter()),
             FloatOperationIr::PowfScalar(repr) => Box::new([&repr.lhs].into_iter()),
@@ -3184,7 +3468,7 @@ impl FloatOperationIr {
             FloatOperationIr::Quantize(repr) => Box::new(
                 [&repr.tensor, &repr.qparams.scales]
                     .into_iter()
-                    .chain(repr.qparams.global.iter()),
+                    .chain(repr.qparams.coarser.iter()),
             ),
             FloatOperationIr::Dequantize(repr) => Box::new([&repr.input].into_iter()),
             FloatOperationIr::IsNan(repr) => Box::new([&repr.input].into_iter()),
@@ -3204,6 +3488,8 @@ impl FloatOperationIr {
             FloatOperationIr::ArcTan2(repr) => Box::new([&repr.lhs, &repr.rhs].into_iter()),
             FloatOperationIr::Powf(repr) => Box::new([&repr.lhs, &repr.rhs].into_iter()),
             FloatOperationIr::Hypot(repr) => Box::new([&repr.lhs, &repr.rhs].into_iter()),
+            FloatOperationIr::Fmod(repr) => Box::new([&repr.lhs, &repr.rhs].into_iter()),
+            FloatOperationIr::FmodScalar(repr) => Box::new([&repr.lhs].into_iter()),
         }
     }
     fn outputs(&self) -> Box<dyn Iterator<Item = &TensorIr> + '_> {
@@ -3214,6 +3500,7 @@ impl FloatOperationIr {
             FloatOperationIr::Exp(repr) => Box::new([&repr.out].into_iter()),
             FloatOperationIr::Log(repr) => Box::new([&repr.out].into_iter()),
             FloatOperationIr::Log1p(repr) => Box::new([&repr.out].into_iter()),
+            FloatOperationIr::Expm1(repr) => Box::new([&repr.out].into_iter()),
             FloatOperationIr::Erf(repr) => Box::new([&repr.out].into_iter()),
             FloatOperationIr::Recip(repr) => Box::new([&repr.out].into_iter()),
             FloatOperationIr::PowfScalar(repr) => Box::new([&repr.out].into_iter()),
@@ -3243,6 +3530,8 @@ impl FloatOperationIr {
             FloatOperationIr::ArcTan2(repr) => Box::new([&repr.out].into_iter()),
             FloatOperationIr::Powf(repr) => Box::new([&repr.out].into_iter()),
             FloatOperationIr::Hypot(repr) => Box::new([&repr.out].into_iter()),
+            FloatOperationIr::Fmod(repr) => Box::new([&repr.out].into_iter()),
+            FloatOperationIr::FmodScalar(repr) => Box::new([&repr.out].into_iter()),
         }
     }
 
@@ -3266,6 +3555,9 @@ impl FloatOperationIr {
                 repr.input.mark_read_only(nodes, &mut output);
             }
             FloatOperationIr::Log1p(repr) => {
+                repr.input.mark_read_only(nodes, &mut output);
+            }
+            FloatOperationIr::Expm1(repr) => {
                 repr.input.mark_read_only(nodes, &mut output);
             }
             FloatOperationIr::Erf(repr) => {
@@ -3304,8 +3596,8 @@ impl FloatOperationIr {
             FloatOperationIr::Quantize(repr) => {
                 repr.tensor.mark_read_only(nodes, &mut output);
                 repr.qparams.scales.mark_read_only(nodes, &mut output);
-                if let Some(global) = &mut repr.qparams.global {
-                    global.mark_read_only(nodes, &mut output);
+                if let Some(coarser) = &mut repr.qparams.coarser {
+                    coarser.mark_read_only(nodes, &mut output);
                 }
             }
             FloatOperationIr::Dequantize(repr) => {
@@ -3345,6 +3637,13 @@ impl FloatOperationIr {
                 repr.lhs.mark_read_only(nodes, &mut output);
                 repr.rhs.mark_read_only(nodes, &mut output);
             }
+            FloatOperationIr::Fmod(repr) => {
+                repr.lhs.mark_read_only(nodes, &mut output);
+                repr.rhs.mark_read_only(nodes, &mut output);
+            }
+            FloatOperationIr::FmodScalar(repr) => {
+                repr.lhs.mark_read_only(nodes, &mut output);
+            }
         };
 
         output
@@ -3364,6 +3663,7 @@ impl FloatOperationIr {
             }
             FloatOperationIr::Random(repr) => {
                 v.visit_tensor_mut(&mut repr.out);
+                v.visit_scalar_mut(&mut repr.key);
             }
             FloatOperationIr::Exp(repr) => {
                 v.visit_tensor_mut(&mut repr.input);
@@ -3374,6 +3674,10 @@ impl FloatOperationIr {
                 v.visit_tensor_mut(&mut repr.out);
             }
             FloatOperationIr::Log1p(repr) => {
+                v.visit_tensor_mut(&mut repr.input);
+                v.visit_tensor_mut(&mut repr.out);
+            }
+            FloatOperationIr::Expm1(repr) => {
                 v.visit_tensor_mut(&mut repr.input);
                 v.visit_tensor_mut(&mut repr.out);
             }
@@ -3429,8 +3733,8 @@ impl FloatOperationIr {
             FloatOperationIr::Quantize(repr) => {
                 v.visit_tensor_mut(&mut repr.tensor);
                 v.visit_tensor_mut(&mut repr.qparams.scales);
-                if let Some(global) = &mut repr.qparams.global {
-                    v.visit_tensor_mut(global);
+                if let Some(coarser) = &mut repr.qparams.coarser {
+                    v.visit_tensor_mut(coarser);
                 }
                 v.visit_tensor_mut(&mut repr.out);
             }
@@ -3502,6 +3806,16 @@ impl FloatOperationIr {
                 v.visit_tensor_mut(&mut repr.rhs);
                 v.visit_tensor_mut(&mut repr.out);
             }
+            FloatOperationIr::Fmod(repr) => {
+                v.visit_tensor_mut(&mut repr.lhs);
+                v.visit_tensor_mut(&mut repr.rhs);
+                v.visit_tensor_mut(&mut repr.out);
+            }
+            FloatOperationIr::FmodScalar(repr) => {
+                v.visit_tensor_mut(&mut repr.lhs);
+                v.visit_tensor_mut(&mut repr.out);
+                v.visit_scalar_mut(&mut repr.rhs);
+            }
         }
     }
 }
@@ -3509,6 +3823,7 @@ impl FloatOperationIr {
 impl IntOperationIr {
     fn inputs(&self) -> Box<dyn Iterator<Item = &TensorIr> + '_> {
         match self {
+            IntOperationIr::Arange(_) => Box::new(core::iter::empty()),
             IntOperationIr::Matmul(repr) => Box::new([&repr.lhs, &repr.rhs].into_iter()),
             IntOperationIr::IntoFloat(repr) => Box::new([&repr.input].into_iter()),
             IntOperationIr::BitwiseAnd(repr) => Box::new([&repr.lhs, &repr.rhs].into_iter()),
@@ -3527,6 +3842,7 @@ impl IntOperationIr {
 
     fn outputs(&self) -> Box<dyn Iterator<Item = &TensorIr> + '_> {
         match self {
+            IntOperationIr::Arange(repr) => Box::new([&repr.out].into_iter()),
             IntOperationIr::Matmul(repr) => Box::new([&repr.out].into_iter()),
             IntOperationIr::IntoFloat(repr) => Box::new([&repr.out].into_iter()),
             IntOperationIr::BitwiseAnd(repr) => Box::new([&repr.out].into_iter()),
@@ -3547,6 +3863,7 @@ impl IntOperationIr {
         let mut output = Vec::new();
 
         match self {
+            IntOperationIr::Arange(_) => {}
             IntOperationIr::Matmul(repr) => {
                 repr.lhs.mark_read_only(nodes, &mut output);
                 repr.rhs.mark_read_only(nodes, &mut output);
@@ -3599,6 +3916,11 @@ impl IntOperationIr {
 
     fn visit_mut(&mut self, v: &mut impl IrVisitorMut) {
         match self {
+            IntOperationIr::Arange(repr) => {
+                v.visit_tensor_mut(&mut repr.out);
+                v.visit_scalar_mut(&mut repr.start);
+                v.visit_scalar_mut(&mut repr.step);
+            }
             IntOperationIr::Matmul(repr) => {
                 v.visit_tensor_mut(&mut repr.lhs);
                 v.visit_tensor_mut(&mut repr.rhs);
@@ -3883,10 +4205,14 @@ impl ModuleOperationIr {
             }
             ModuleOperationIr::AvgPool1d(repr) => Box::new([&repr.x].into_iter()),
             ModuleOperationIr::AvgPool2d(repr) => Box::new([&repr.x].into_iter()),
+            ModuleOperationIr::AvgPool3d(repr) => Box::new([&repr.x].into_iter()),
             ModuleOperationIr::AvgPool1dBackward(repr) => {
                 Box::new([&repr.x, &repr.grad].into_iter())
             }
             ModuleOperationIr::AvgPool2dBackward(repr) => {
+                Box::new([&repr.x, &repr.grad].into_iter())
+            }
+            ModuleOperationIr::AvgPool3dBackward(repr) => {
                 Box::new([&repr.x, &repr.grad].into_iter())
             }
             ModuleOperationIr::AdaptiveAvgPool1d(repr) => Box::new([&repr.x].into_iter()),
@@ -3911,27 +4237,37 @@ impl ModuleOperationIr {
             ModuleOperationIr::MaxPool2dWithIndicesBackward(repr) => {
                 Box::new([&repr.x, &repr.indices, &repr.grad].into_iter())
             }
+            ModuleOperationIr::MaxPool3d(repr) => Box::new([&repr.x].into_iter()),
+            ModuleOperationIr::MaxPool3dWithIndices(repr) => Box::new([&repr.x].into_iter()),
+            ModuleOperationIr::MaxPool3dWithIndicesBackward(repr) => {
+                Box::new([&repr.x, &repr.indices, &repr.grad].into_iter())
+            }
             ModuleOperationIr::Interpolate(repr) => Box::new([&repr.x].into_iter()),
             ModuleOperationIr::InterpolateBackward(repr) => {
                 Box::new([&repr.x, &repr.grad].into_iter())
             }
-            ModuleOperationIr::Rfft(repr) => Box::new([&repr.signal].into_iter()),
-            ModuleOperationIr::IRfft(repr) => {
-                Box::new([&repr.input_re, &repr.input_im].into_iter())
+            ModuleOperationIr::Attention(repr) => Box::new(
+                [&repr.query, &repr.key, &repr.value]
+                    .into_iter()
+                    .chain(&repr.mask)
+                    .chain(&repr.attn_bias)
+                    .chain(&repr.lengths)
+                    .chain(&repr.pages),
+            ),
+            ModuleOperationIr::AttentionWithLogsumexp(repr) => {
+                Box::new([&repr.query, &repr.key, &repr.value].into_iter())
             }
-            ModuleOperationIr::Attention(repr) => {
-                if let Some(mask) = &repr.mask {
-                    if let Some(attn_bias) = &repr.attn_bias {
-                        Box::new([&repr.query, &repr.key, &repr.value, mask, attn_bias].into_iter())
-                    } else {
-                        Box::new([&repr.query, &repr.key, &repr.value, mask].into_iter())
-                    }
-                } else if let Some(attn_bias) = &repr.attn_bias {
-                    Box::new([&repr.query, &repr.key, &repr.value, attn_bias].into_iter())
-                } else {
-                    Box::new([&repr.query, &repr.key, &repr.value].into_iter())
-                }
-            }
+            ModuleOperationIr::AttentionBackward(repr) => Box::new(
+                [
+                    &repr.query,
+                    &repr.key,
+                    &repr.value,
+                    &repr.out,
+                    &repr.logsumexp,
+                    &repr.out_grad,
+                ]
+                .into_iter(),
+            ),
             ModuleOperationIr::CtcLoss(repr) => Box::new(
                 [
                     &repr.log_probs,
@@ -4038,8 +4374,10 @@ impl ModuleOperationIr {
             ModuleOperationIr::ConvTranspose3d(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::AvgPool1d(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::AvgPool2d(repr) => Box::new([&repr.out].into_iter()),
+            ModuleOperationIr::AvgPool3d(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::AvgPool1dBackward(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::AvgPool2dBackward(repr) => Box::new([&repr.out].into_iter()),
+            ModuleOperationIr::AvgPool3dBackward(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::AdaptiveAvgPool1d(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::AdaptiveAvgPool2d(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::AdaptiveAvgPool1dBackward(repr) => Box::new([&repr.out].into_iter()),
@@ -4060,11 +4398,22 @@ impl ModuleOperationIr {
             ModuleOperationIr::MaxPool2dWithIndicesBackward(repr) => {
                 Box::new([&repr.out].into_iter())
             }
+            ModuleOperationIr::MaxPool3d(repr) => Box::new([&repr.out].into_iter()),
+            ModuleOperationIr::MaxPool3dWithIndices(repr) => {
+                Box::new([&repr.out, &repr.out_indices].into_iter())
+            }
+            ModuleOperationIr::MaxPool3dWithIndicesBackward(repr) => {
+                Box::new([&repr.out].into_iter())
+            }
             ModuleOperationIr::Interpolate(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::InterpolateBackward(repr) => Box::new([&repr.out].into_iter()),
-            ModuleOperationIr::Rfft(repr) => Box::new([&repr.out_re, &repr.out_im].into_iter()),
-            ModuleOperationIr::IRfft(repr) => Box::new([&repr.out_signal].into_iter()),
             ModuleOperationIr::Attention(repr) => Box::new([&repr.out].into_iter()),
+            ModuleOperationIr::AttentionWithLogsumexp(repr) => {
+                Box::new([&repr.out, &repr.logsumexp].into_iter())
+            }
+            ModuleOperationIr::AttentionBackward(repr) => {
+                Box::new([&repr.query_grad, &repr.key_grad, &repr.value_grad].into_iter())
+            }
             ModuleOperationIr::CtcLoss(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::CtcLossBackward(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::LayerNorm(repr) => Box::new([&repr.out].into_iter()),
@@ -4309,19 +4658,29 @@ impl ModuleOperationIr {
                 repr.x.mark_read_only(nodes, &mut output);
                 repr.grad.mark_read_only(nodes, &mut output);
             }
+            ModuleOperationIr::AvgPool3d(repr) => {
+                repr.x.mark_read_only(nodes, &mut output);
+            }
+            ModuleOperationIr::AvgPool3dBackward(repr) => {
+                repr.x.mark_read_only(nodes, &mut output);
+                repr.grad.mark_read_only(nodes, &mut output);
+            }
+            ModuleOperationIr::MaxPool3d(repr) => {
+                repr.x.mark_read_only(nodes, &mut output);
+            }
+            ModuleOperationIr::MaxPool3dWithIndices(repr) => {
+                repr.x.mark_read_only(nodes, &mut output);
+            }
+            ModuleOperationIr::MaxPool3dWithIndicesBackward(repr) => {
+                repr.x.mark_read_only(nodes, &mut output);
+                repr.grad.mark_read_only(nodes, &mut output);
+            }
             ModuleOperationIr::Interpolate(repr) => {
                 repr.x.mark_read_only(nodes, &mut output);
             }
             ModuleOperationIr::InterpolateBackward(repr) => {
                 repr.x.mark_read_only(nodes, &mut output);
                 repr.grad.mark_read_only(nodes, &mut output);
-            }
-            ModuleOperationIr::Rfft(repr) => {
-                repr.signal.mark_read_only(nodes, &mut output);
-            }
-            ModuleOperationIr::IRfft(repr) => {
-                repr.input_re.mark_read_only(nodes, &mut output);
-                repr.input_im.mark_read_only(nodes, &mut output);
             }
             ModuleOperationIr::Attention(repr) => {
                 repr.query.mark_read_only(nodes, &mut output);
@@ -4333,6 +4692,25 @@ impl ModuleOperationIr {
                 if let Some(attn_bias) = &mut repr.attn_bias {
                     attn_bias.mark_read_only(nodes, &mut output);
                 }
+                if let Some(lengths) = &mut repr.lengths {
+                    lengths.mark_read_only(nodes, &mut output);
+                }
+                if let Some(pages) = &mut repr.pages {
+                    pages.mark_read_only(nodes, &mut output);
+                }
+            }
+            ModuleOperationIr::AttentionWithLogsumexp(repr) => {
+                repr.query.mark_read_only(nodes, &mut output);
+                repr.key.mark_read_only(nodes, &mut output);
+                repr.value.mark_read_only(nodes, &mut output);
+            }
+            ModuleOperationIr::AttentionBackward(repr) => {
+                repr.query.mark_read_only(nodes, &mut output);
+                repr.key.mark_read_only(nodes, &mut output);
+                repr.value.mark_read_only(nodes, &mut output);
+                repr.out.mark_read_only(nodes, &mut output);
+                repr.logsumexp.mark_read_only(nodes, &mut output);
+                repr.out_grad.mark_read_only(nodes, &mut output);
             }
             ModuleOperationIr::CtcLoss(repr) => {
                 repr.log_probs.mark_read_only(nodes, &mut output);
@@ -4646,6 +5024,30 @@ impl ModuleOperationIr {
                 v.visit_tensor_mut(&mut repr.grad);
                 v.visit_tensor_mut(&mut repr.out);
             }
+            ModuleOperationIr::AvgPool3d(repr) => {
+                v.visit_tensor_mut(&mut repr.x);
+                v.visit_tensor_mut(&mut repr.out);
+            }
+            ModuleOperationIr::AvgPool3dBackward(repr) => {
+                v.visit_tensor_mut(&mut repr.x);
+                v.visit_tensor_mut(&mut repr.grad);
+                v.visit_tensor_mut(&mut repr.out);
+            }
+            ModuleOperationIr::MaxPool3d(repr) => {
+                v.visit_tensor_mut(&mut repr.x);
+                v.visit_tensor_mut(&mut repr.out);
+            }
+            ModuleOperationIr::MaxPool3dWithIndices(repr) => {
+                v.visit_tensor_mut(&mut repr.x);
+                v.visit_tensor_mut(&mut repr.out);
+                v.visit_tensor_mut(&mut repr.out_indices);
+            }
+            ModuleOperationIr::MaxPool3dWithIndicesBackward(repr) => {
+                v.visit_tensor_mut(&mut repr.x);
+                v.visit_tensor_mut(&mut repr.indices);
+                v.visit_tensor_mut(&mut repr.grad);
+                v.visit_tensor_mut(&mut repr.out);
+            }
             ModuleOperationIr::Interpolate(repr) => {
                 v.visit_tensor_mut(&mut repr.x);
                 v.visit_tensor_mut(&mut repr.out);
@@ -4654,16 +5056,6 @@ impl ModuleOperationIr {
                 v.visit_tensor_mut(&mut repr.x);
                 v.visit_tensor_mut(&mut repr.grad);
                 v.visit_tensor_mut(&mut repr.out);
-            }
-            ModuleOperationIr::Rfft(repr) => {
-                v.visit_tensor_mut(&mut repr.signal);
-                v.visit_tensor_mut(&mut repr.out_re);
-                v.visit_tensor_mut(&mut repr.out_im);
-            }
-            ModuleOperationIr::IRfft(repr) => {
-                v.visit_tensor_mut(&mut repr.input_re);
-                v.visit_tensor_mut(&mut repr.input_im);
-                v.visit_tensor_mut(&mut repr.out_signal);
             }
             ModuleOperationIr::Attention(repr) => {
                 v.visit_tensor_mut(&mut repr.query);
@@ -4675,7 +5067,43 @@ impl ModuleOperationIr {
                 if let Some(attn_bias) = &mut repr.attn_bias {
                     v.visit_tensor_mut(attn_bias);
                 }
+                if let Some(lengths) = &mut repr.lengths {
+                    v.visit_tensor_mut(lengths);
+                }
+                if let Some(pages) = &mut repr.pages {
+                    v.visit_tensor_mut(pages);
+                }
                 v.visit_tensor_mut(&mut repr.out);
+                if let Some(scale) = &mut repr.options.scale {
+                    v.visit_scalar_mut(scale);
+                }
+                if let Some(softcap) = &mut repr.options.softcap {
+                    v.visit_scalar_mut(softcap);
+                }
+            }
+            ModuleOperationIr::AttentionWithLogsumexp(repr) => {
+                v.visit_tensor_mut(&mut repr.query);
+                v.visit_tensor_mut(&mut repr.key);
+                v.visit_tensor_mut(&mut repr.value);
+                v.visit_tensor_mut(&mut repr.out);
+                v.visit_tensor_mut(&mut repr.logsumexp);
+                if let Some(scale) = &mut repr.options.scale {
+                    v.visit_scalar_mut(scale);
+                }
+                if let Some(softcap) = &mut repr.options.softcap {
+                    v.visit_scalar_mut(softcap);
+                }
+            }
+            ModuleOperationIr::AttentionBackward(repr) => {
+                v.visit_tensor_mut(&mut repr.query);
+                v.visit_tensor_mut(&mut repr.key);
+                v.visit_tensor_mut(&mut repr.value);
+                v.visit_tensor_mut(&mut repr.out);
+                v.visit_tensor_mut(&mut repr.logsumexp);
+                v.visit_tensor_mut(&mut repr.out_grad);
+                v.visit_tensor_mut(&mut repr.query_grad);
+                v.visit_tensor_mut(&mut repr.key_grad);
+                v.visit_tensor_mut(&mut repr.value_grad);
                 if let Some(scale) = &mut repr.options.scale {
                     v.visit_scalar_mut(scale);
                 }
@@ -4747,45 +5175,6 @@ impl ModuleOperationIr {
                 v.visit_tensor_mut(&mut repr.output_grad);
                 v.visit_tensor_mut(&mut repr.out);
             }
-        }
-    }
-}
-
-impl DistributedOperationIr {
-    fn inputs(&self) -> Box<dyn Iterator<Item = &TensorIr> + '_> {
-        match self {
-            DistributedOperationIr::AllReduce(repr) => Box::new([&repr.tensor].into_iter()),
-            DistributedOperationIr::SyncCollective => Box::new([].into_iter()),
-        }
-    }
-
-    fn outputs(&self) -> Box<dyn Iterator<Item = &TensorIr> + '_> {
-        match self {
-            DistributedOperationIr::AllReduce(repr) => Box::new([&repr.out].into_iter()),
-            DistributedOperationIr::SyncCollective => Box::new([].into_iter()),
-        }
-    }
-
-    fn mark_read_only(&mut self, nodes: &[TensorId]) -> Vec<TensorIr> {
-        let mut output = Vec::new();
-
-        match self {
-            DistributedOperationIr::AllReduce(repr) => {
-                repr.tensor.mark_read_only(nodes, &mut output);
-            }
-            DistributedOperationIr::SyncCollective => {}
-        }
-
-        output
-    }
-
-    fn visit_mut(&mut self, v: &mut impl IrVisitorMut) {
-        match self {
-            DistributedOperationIr::AllReduce(repr) => {
-                v.visit_tensor_mut(&mut repr.tensor);
-                v.visit_tensor_mut(&mut repr.out);
-            }
-            DistributedOperationIr::SyncCollective => {}
         }
     }
 }
@@ -5015,7 +5404,7 @@ pub struct HardSigmoidOpIr {
 /// Activations are kept in their own enum (rather than smeared across `FloatOperationIr`)
 /// so backends can match a single arm to dispatch the fused implementation, instead of
 /// receiving the function decomposed into 5–20 primitive ops.
-#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize, IntoStaticStr)]
 pub enum ActivationOperationIr {
     /// [relu](burn_backend::ops::ActivationOps::relu).
     Relu(UnaryOpIr),
@@ -5174,12 +5563,44 @@ activation_ir_tensor_access! {
 }
 
 #[cfg(test)]
-mod visit_mut_tests {
+mod tests {
     use super::*;
     use burn_backend::{DType, Shape};
 
+    #[test]
+    #[should_panic(expected = "expected symmetric convolution padding")]
+    fn conv3d_options_ir_rejects_asymmetric_padding() {
+        let options =
+            ConvOptions::new_with_padding([1, 1, 1], [(0, 1), (2, 2), (3, 3)], [1, 1, 1], 1);
+
+        let _: Conv3dOptionsIr = options.into();
+    }
+
     fn tensor(id: u64) -> TensorIr {
         TensorIr::uninit(TensorId::new(id), Shape::from([2, 2]), DType::F32)
+    }
+
+    #[test]
+    fn a_name_holds_the_inner_variant() {
+        let op = OperationIr::BaseFloat(BaseOperationIr::Permute(PermuteOpIr {
+            input: tensor(1),
+            out: tensor(2),
+            axes: Vec::from([1, 0]),
+        }));
+
+        assert_eq!(op.name(), "BaseFloat::Permute");
+    }
+
+    #[test]
+    fn a_custom_operation_is_named_by_its_id() {
+        let op = OperationIr::Custom(CustomOpIr {
+            id: "fused_rope".to_owned(),
+            inputs: Vec::from([tensor(1)]),
+            outputs: Vec::from([tensor(2)]),
+            scalars: Vec::new(),
+        });
+
+        assert_eq!(op.name(), "Custom::fused_rope");
     }
 
     /// Bumps every visited tensor id by 100 and collects (and rewrites) every visited scalar.
@@ -5250,5 +5671,70 @@ mod visit_mut_tests {
             .collect();
         assert_eq!(ids, vec![110, 111]);
         assert_eq!(visitor.scalars.len(), 0);
+    }
+
+    #[test]
+    fn pad_ir_tracks_shape_tensors_and_constant_value() {
+        let input = TensorIr::uninit(TensorId::new(1), Shape::from([2, 3]), DType::F32);
+        let desc = PadOpIr::create(
+            input,
+            vec![(1, 2), (3, 4)],
+            PadModeIr::Constant(ScalarIr::Float(5.0)),
+            || TensorId::new(2),
+        );
+        assert_eq!(desc.out.shape, Shape::from([5, 10]));
+
+        let mut op = OperationIr::NumericFloat(DType::F32, NumericOperationIr::Pad(desc));
+        let mut visitor = CollectVisitor {
+            rewrite_scalar: Some(ScalarIr::Float(7.0)),
+            ..Default::default()
+        };
+        op.visit_mut(&mut visitor);
+
+        let ids = op
+            .inputs()
+            .chain(op.outputs())
+            .map(|tensor| tensor.id.value())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec![101, 102]);
+        assert_eq!(visitor.scalars, vec![ScalarIr::Float(5.0)]);
+
+        let OperationIr::NumericFloat(_, NumericOperationIr::Pad(desc)) = op else {
+            panic!("expected pad operation");
+        };
+        assert_eq!(desc.mode, PadModeIr::Constant(ScalarIr::Float(7.0)));
+    }
+
+    #[test]
+    fn interpolate_options_ir_hash_canonicalizes_signed_zero() {
+        use core::hash::{Hash, Hasher};
+        use std::collections::hash_map::DefaultHasher;
+
+        fn calculate_hash<T: Hash>(t: &T) -> u64 {
+            let mut s = DefaultHasher::new();
+            t.hash(&mut s);
+            s.finish()
+        }
+
+        let opt1 = InterpolateOptionsIr {
+            mode: InterpolateModeIr::Bicubic {
+                coordinate_transform: CoordinateTransformModeIr::HalfPixel,
+                a: 0.0,
+            },
+            output_size: Some([4, 4]),
+            scale_factor: None,
+        };
+
+        let opt2 = InterpolateOptionsIr {
+            mode: InterpolateModeIr::Bicubic {
+                coordinate_transform: CoordinateTransformModeIr::HalfPixel,
+                a: -0.0,
+            },
+            output_size: Some([4, 4]),
+            scale_factor: None,
+        };
+
+        assert_eq!(opt1, opt2);
+        assert_eq!(calculate_hash(&opt1), calculate_hash(&opt2));
     }
 }

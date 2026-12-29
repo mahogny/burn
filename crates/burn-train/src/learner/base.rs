@@ -1,10 +1,10 @@
 use crate::checkpoint::{
-    AsyncCheckpointer, Checkpointer, CheckpointingAction, CheckpointingStrategy,
+    AsyncCheckpointer, Checkpointer, CheckpointerError, CheckpointingAction, CheckpointingStrategy,
 };
 use crate::metric::store::EventStoreClient;
 use crate::{
-    CloneEarlyStoppingStrategy, LearnerModel, TrainOutput, TrainStep, TrainingModelInput,
-    TrainingModelOutput,
+    CloneEarlyStoppingStrategy, LearnerModel, TrainOutput, TrainStep, TrainingError,
+    TrainingModelInput, TrainingModelOutput,
 };
 use burn_core::store::ModuleRecord;
 use burn_core::tensor::Device;
@@ -66,6 +66,10 @@ impl<M: LearnerModel> Learner<M> {
         self.lr_module.clone()
     }
 
+    pub(crate) fn lr_num_groups(&self) -> usize {
+        self.lr_scheduler.num_groups()
+    }
+
     /// Executes a step of the learning rate scheduler.
     pub fn lr_step(&mut self) {
         self.lr_module = self.lr_scheduler.step();
@@ -110,15 +114,19 @@ impl<M: LearnerModel> Learner<M> {
             .optimize_multi(&mut self.optim, self.lr_module.clone(), grads);
     }
 
-    /// Load the module state from a [record](ModuleRecord).
+    /// Load the module state from a [record](ModuleRecord), preserving optimizer state.
+    ///
+    /// To resume training, load the matching optimizer checkpoint. Otherwise, an existing
+    /// master weight can overwrite the loaded weight on the next update. To start fresh,
+    /// call `learner.load_optim(OptimizerRecord::default())` to clear master weights and statistics.
     pub fn load_model(&mut self, record: ModuleRecord) {
         self.model = self.model.clone().load_record(record);
     }
 
-    /// Load the state of the learner's optimizer from a [record](OptimizerRecord).
+    /// Load compatible per-parameter optimizer state from a record.
     ///
-    /// No device is needed: the optimizer state is migrated to each parameter's device on the next
-    /// step (see [`ModuleOptimizer::load_record`](burn_optim::ModuleOptimizer::load_record)).
+    /// Each parameter's state is restored on its update device when it first receives a gradient.
+    /// Supervised checkpoint resume checks the record using [`ModuleOptimizer::try_load_record`].
     pub fn load_optim(&mut self, record: OptimizerRecord) {
         self.optim = self.optim.clone().load_record(record);
     }
@@ -189,41 +197,61 @@ impl<M: LearnerModel> LearningCheckpointer<M> {
 
     /// Load a training checkpoint.
     ///
-    /// No device is taken: checkpoints are device-free burnpack records (file-backed bytes). On
-    /// load, the model keeps the device of the learner's existing parameters, and the optimizer
-    /// state is migrated to each parameter's device on the next step. The training device is fixed
-    /// earlier, when the learner's model is created/forked.
+    /// Checkpoints are device-independent burnpack records. On load, the model uses the devices of
+    /// the learner's existing parameters. Each parameter's optimizer state is restored on the
+    /// device selected for its first update.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a checkpoint cannot be read or its model or optimizer record is incompatible.
     pub fn load_checkpoint(&self, mut learner: Learner<M>, epoch: usize) -> Learner<M> {
-        let record = self
-            .model
-            .restore(epoch)
-            .expect("Can load model checkpoint.");
-        learner.load_model(record);
-
-        let record = self
-            .optim
-            .restore(epoch)
-            .expect("Can load optimizer checkpoint.");
-        learner.load_optim(record);
-
-        let record = self
-            .lr_scheduler
-            .restore(epoch)
-            .expect("Can load learning rate scheduler checkpoint.");
-        learner.load_scheduler(record);
-
+        self.restore(&mut learner, epoch)
+            .expect("Cannot resume learner from checkpoint");
         learner
+    }
+
+    pub(crate) fn restore(
+        &self,
+        learner: &mut Learner<M>,
+        epoch: usize,
+    ) -> Result<(), CheckpointerError> {
+        let optim = learner
+            .optim
+            .clone()
+            .try_load_record(self.optim.restore(epoch)?)
+            .map_err(CheckpointerError::Record)?;
+        let scheduler = self.lr_scheduler.restore(epoch)?;
+
+        learner.model = learner
+            .model
+            .clone()
+            .try_load_record(self.model.restore(epoch)?)
+            .map_err(CheckpointerError::Record)?;
+        learner.optim = optim;
+        learner.load_scheduler(scheduler);
+        Ok(())
     }
 }
 
 /// Cloneable reference to an early stopping strategy
 pub(crate) type EarlyStoppingStrategyRef = Box<dyn CloneEarlyStoppingStrategy>;
 
+/// A stop made through [`Interrupter::stop`], without an error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Interruption {
+    /// The reason given to [`Interrupter::stop`], if any.
+    pub reason: Option<String>,
+}
+
 #[derive(Clone, Default)]
 /// A handle that allows aborting the training/evaluation process early.
+///
+/// The process stops either on request, through [`stop`](Self::stop), or because of an error,
+/// recorded with [`fail`](Self::fail). An error takes precedence.
 pub struct Interrupter {
     state: Arc<AtomicBool>,
     message: Arc<Mutex<Option<String>>>,
+    error: Arc<Mutex<Option<Arc<TrainingError>>>>,
 }
 
 impl Interrupter {
@@ -243,14 +271,49 @@ impl Interrupter {
         });
     }
 
-    /// Reset the interrupter.
-    pub fn reset(&self) {
-        self.state.store(false, Ordering::Relaxed);
+    /// Stop the process and keep `error` as the cause.
+    ///
+    /// The first call to this function logs the error and keeps it as the cause of the
+    /// interruption. Subsequent calls only log the errors as they are most likely consequences
+    /// of the first one.
+    pub fn fail(&self, error: impl Into<TrainingError>) {
+        let error = error.into();
+        log::error!("Stopped by an error: {error}");
+        let mut slot = self.error.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(Arc::new(error));
+        }
+        self.state.store(true, Ordering::Relaxed);
     }
 
-    /// True if .stop() has been called.
+    /// [`fail`](Self::fail) with `result`'s error if there is one.
+    pub fn fail_on_error<E: Into<TrainingError>>(&self, result: Result<(), E>) {
+        if let Err(error) = result {
+            self.fail(error);
+        }
+    }
+
+    /// Reset the interrupter, forgetting any stop and error.
+    pub fn reset(&self) {
+        self.state.store(false, Ordering::Relaxed);
+        self.error.lock().unwrap().take();
+    }
+
+    /// True if the process should stop: [`stop`](Self::stop) or [`fail`](Self::fail) was called.
     pub fn should_stop(&self) -> bool {
         self.state.load(Ordering::Relaxed)
+    }
+
+    /// The stop, if the process was stopped without an error.
+    pub fn interruption(&self) -> Option<Interruption> {
+        (self.should_stop() && self.error().is_none()).then(|| Interruption {
+            reason: self.get_message(),
+        })
+    }
+
+    /// The error the process stopped on, if [`fail`](Self::fail) was called.
+    pub fn error(&self) -> Option<Arc<TrainingError>> {
+        self.error.lock().unwrap().clone()
     }
 
     /// Get the message associated with the interrupt.

@@ -1,7 +1,12 @@
+use alloc::boxed::Box;
 use alloc::vec::Vec;
-use burn_backend::{Scalar, TensorData, ops::TransactionPrimitive};
+use burn_backend::{
+    Scalar, TensorData,
+    ops::{ReadFuture, TransactionPrimitive},
+};
 use burn_dispatch::Dispatch;
-use burn_std::{DType, ExecutionError, IndexingUpdateOp, Shape, Slice};
+use burn_std::{DType, IndexingUpdateOp, Shape, Slice};
+use core::pin::Pin;
 
 use crate::{
     Device,
@@ -488,9 +493,7 @@ pub(crate) trait BasicOps: TensorKind {
     /// For extracting the data of a tensor, users should prefer the [`Tensor::into_data`](crate::Tensor::into_data)
     /// function, which is more high-level and designed for public use.
     #[allow(clippy::wrong_self_convention)]
-    fn into_data_async(
-        tensor: BridgeTensor,
-    ) -> impl Future<Output = Result<TensorData, ExecutionError>> + Send;
+    fn into_data_async(tensor: BridgeTensor) -> Pin<Box<dyn ReadFuture<TensorData>>>;
 
     /// Creates a tensor from the given data enforcing the provided data type.
     ///
@@ -731,11 +734,8 @@ pub(crate) trait BasicOps: TensorKind {
     /// Returns a view of the tensor with all complete windows of size `size` in dimension `dim`;
     /// where windows are advanced by `step` at each index.
     ///
-    /// The number of windows is `max(0, (shape[dim] - size).ceil_div(step))`.
-    ///
-    /// # Warning
-    ///
-    /// For the `ndarray` backend; this is not a view but a full copy.
+    /// The number of windows is `0` when `shape[dim] < size`, and otherwise
+    /// `(shape[dim] - size) / step + 1`.
     ///
     /// # Arguments
     ///
@@ -748,4 +748,18 @@ pub(crate) trait BasicOps: TensorKind {
     ///
     /// A tensor view with shape ``[pre=..., windows, post=..., size]``.
     fn unfold(tensor: BridgeTensor, dim: usize, size: usize, step: usize) -> BridgeTensor;
+
+    /// Every member receives every member's tensor, concatenated along `dim` in member order.
+    fn all_gather(tensors: Vec<BridgeTensor>, dim: usize) -> Vec<BridgeTensor>;
+
+    /// Member `i` receives chunk `i` along `split_dim` of every member's tensor, concatenated
+    /// along `concat_dim` in member order.
+    fn all_to_all(
+        tensors: Vec<BridgeTensor>,
+        split_dim: usize,
+        concat_dim: usize,
+    ) -> Vec<BridgeTensor>;
+
+    /// Each of `devices` receives `tensor`.
+    fn broadcast(tensor: BridgeTensor, devices: &[Device]) -> Vec<BridgeTensor>;
 }

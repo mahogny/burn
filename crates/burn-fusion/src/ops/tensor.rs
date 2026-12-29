@@ -1,42 +1,70 @@
-use super::NoOp;
 use crate::{
-    Fusion, FusionBackend, binary_float_cmp_ops, binary_float_ops,
+    Fusion, FusionBackend, FusionTensor, binary_float_cmp_ops, binary_float_ops,
     client::GlobalFusionClient,
     get_client, reduce_ops, scalar_float_cmp_ops, scalar_float_ops,
     stream::{StreamId, execution::Operation},
     unary_float_ops,
 };
+use burn_backend::RandomKey;
+use burn_backend::ops::ReadFuture;
 use burn_backend::{
     BoolDType, Distribution, ExecutionError, FloatDType, IntDType, Scalar, Shape, Slice,
     TensorData,
-    ops::{FloatTensorOps, GridSampleOptions},
+    ops::{FloatTensorOps, GridSampleOptions, PadMode},
     tensor::{BoolTensor, Device, FloatTensor, IndexingUpdateOp, IntTensor},
 };
 use burn_ir::*;
 use std::marker::PhantomData;
 
 impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
-    #[cfg_attr(feature = "tracing", tracing::instrument(
-        level="trace",
-        skip(data),
-        fields(?data.shape, ?data.dtype)
-    ))]
-    fn float_from_data(data: TensorData, device: &Device<Self>) -> FloatTensor<Self> {
-        let client = get_client::<B>(device);
-        let dtype = data.dtype;
-        let tensor = B::float_from_data(data, device);
-        let shape = burn_backend::TensorMetadata::shape(&tensor);
+    fn float_pad(
+        tensor: FloatTensor<Self>,
+        padding: &[(usize, usize)],
+        mode: PadMode,
+    ) -> FloatTensor<Self> {
+        #[derive(new, Debug)]
+        struct PadOps<B: FusionBackend> {
+            desc: PadOpIr,
+            _b: PhantomData<B>,
+        }
 
-        let handle = B::float_tensor_handle(tensor);
-        let desc = InitOperationIr::create(shape, dtype, || client.register_tensor_handle(handle));
+        impl<B: FusionBackend> Operation<B::FusionRuntime> for PadOps<B> {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
+                let tensor = handles.get_float_tensor::<B>(&self.desc.input);
+                let output = B::float_pad(tensor, &self.desc.padding, self.desc.mode.into());
+                handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
+            }
+        }
+
+        let client = tensor.client.clone();
+        let desc = PadOpIr::create(tensor.into_ir(), padding.into(), mode.into(), || {
+            client.create_empty_handle()
+        });
 
         client
             .register(
                 StreamId::current(),
-                OperationIr::Init(desc),
-                NoOp::<B>::new(),
+                OperationIr::NumericFloat(desc.out.dtype, NumericOperationIr::Pad(desc.clone())),
+                PadOps::<B>::new(desc),
             )
             .output()
+    }
+
+    fn float_from_data(data: TensorData, device: &Device<Self>) -> FloatTensor<Self> {
+        let client = get_client::<B>(device);
+        let dtype = data.dtype();
+        let tensor = B::float_from_data(data, device);
+        let shape = burn_backend::TensorMetadata::shape(&tensor);
+
+        let handle = B::float_tensor_handle(tensor);
+        let id = client.register_tensor_handle(handle);
+
+        FusionTensor::new(id, shape, dtype, client, StreamId::current())
     }
 
     fn float_random(
@@ -44,6 +72,7 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         distribution: Distribution,
         device: &Device<Self>,
         dtype: FloatDType,
+        key: RandomKey,
     ) -> FloatTensor<Self> {
         #[derive(new, Debug)]
         struct RandomOps<B: FusionBackend> {
@@ -52,20 +81,28 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for RandomOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let output: B::FloatTensorPrimitive = B::float_random(
                     self.desc.out.shape.clone(),
                     self.desc.distribution,
                     &self.device,
                     self.desc.out.dtype.into(),
+                    self.desc.key(),
                 );
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
         let dtype = dtype.into();
         let client = get_client::<B>(device);
-        let desc = RandomOpIr::create(shape, dtype, distribution, || client.create_empty_handle());
+        let desc = RandomOpIr::create(shape, dtype, distribution, key, || {
+            client.create_empty_handle()
+        });
 
         client
             .register(
@@ -84,10 +121,15 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for ZerosOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let shape = self.out.shape.clone();
                 let output = B::float_zeros(shape, &self.device, self.out.dtype.into());
                 handles.register_float_tensor::<B>(&self.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -111,10 +153,15 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for OnesOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let shape = self.out.shape.clone();
                 let output = B::float_ones(shape, &self.device, self.out.dtype.into());
                 handles.register_float_tensor::<B>(&self.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -144,12 +191,17 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for FullOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let shape = self.out.shape.clone();
                 let dtype = self.out.dtype.into();
                 let output: B::FloatTensorPrimitive =
                     B::float_full(shape, self.elem.into(), &self.device, dtype);
                 handles.register_float_tensor::<B>(&self.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -167,28 +219,10 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
             .output()
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(
-        level="trace",
-        skip(tensor),
-        fields(
-            from = ?tensor.client.device(),
-            shape = ?tensor.shape,
-            dtype = ?tensor.dtype
-        )
-    ))]
-    async fn float_into_data(tensor: FloatTensor<Self>) -> Result<TensorData, ExecutionError> {
-        tensor.into_data::<B>().await
+    fn float_into_data(tensor: FloatTensor<Self>) -> impl ReadFuture<TensorData> {
+        tensor.into_data::<B>()
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(
-        level="trace",
-        skip(tensor),
-        fields(
-            from = ?tensor.client.device(),
-            shape = ?tensor.shape,
-            dtype = ?tensor.dtype,
-        )
-    ))]
     fn float_to_device(tensor: FloatTensor<Self>, device_dst: &Device<Self>) -> FloatTensor<Self> {
         let device_src: &B::Device = tensor.client.device();
 
@@ -211,11 +245,16 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for IntoIntOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_float_tensor::<B>(&self.desc.input);
                 let output = B::float_into_int(input, self.desc.out.dtype.into());
 
                 handles.register_int_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -243,13 +282,18 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for EmptyOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let output = B::float_empty(
                     self.desc.shape.clone(),
                     &self.device,
                     self.desc.dtype.into(),
                 );
                 handles.register_float_tensor::<B>(&self.desc.id, output);
+
+                Ok(())
             }
         }
 
@@ -313,11 +357,16 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for ClampOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_float_tensor::<B>(&self.desc.tensor);
                 let output = B::float_clamp(input, self.desc.min.into(), self.desc.max.into());
 
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -500,6 +549,43 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
             .output()
     }
 
+    fn float_fmod(lhs: FloatTensor<Self>, rhs: FloatTensor<Self>) -> FloatTensor<Self> {
+        binary_float_ops!(FmodOps, B::float_fmod);
+
+        let streams = StreamId::current();
+
+        let client = lhs.client.clone();
+        let desc = BinaryOpIr::create(lhs.into_ir(), rhs.into_ir(), || {
+            client.create_empty_handle()
+        });
+
+        client
+            .register(
+                streams,
+                OperationIr::Float(desc.out.dtype, FloatOperationIr::Fmod(desc.clone())),
+                FmodOps::<B>::new(desc),
+            )
+            .output()
+    }
+
+    fn float_fmod_scalar(lhs: FloatTensor<Self>, rhs: Scalar) -> FloatTensor<Self> {
+        scalar_float_ops!(FmodOps, B::float_fmod_scalar);
+
+        let streams = StreamId::current();
+
+        let client = lhs.client.clone();
+        let rhs = rhs.into();
+        let desc = ScalarOpIr::create(lhs.into_ir(), rhs, || client.create_empty_handle());
+
+        client
+            .register(
+                streams,
+                OperationIr::Float(desc.out.dtype, FloatOperationIr::FmodScalar(desc.clone())),
+                FmodOps::<B>::new(desc),
+            )
+            .output()
+    }
+
     fn float_matmul(lhs: FloatTensor<Self>, rhs: FloatTensor<Self>) -> FloatTensor<Self> {
         binary_float_ops!(MatmulOps, B::float_matmul);
 
@@ -531,11 +617,16 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for CrossOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let lhs = handles.get_float_tensor::<B>(&self.desc.lhs);
                 let rhs = handles.get_float_tensor::<B>(&self.desc.rhs);
                 let output = B::float_cross(lhs, rhs, self.desc.dim);
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -563,16 +654,22 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for SwapDimsOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_float_tensor::<B>(&self.desc.input);
                 let output = B::float_swap_dims(input, self.desc.dim1, self.desc.dim2);
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
         let streams = StreamId::current();
 
         let client = tensor.client.clone();
+        let read_only = tensor.is_read_only();
         let desc = SwapDimsOpIr::create(tensor.into_ir(), dim1, dim2, || {
             client.create_empty_handle()
         });
@@ -584,6 +681,7 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
                 SwapDimsOps::<B>::new(desc),
             )
             .output()
+            .with_read_only_flag(read_only)
     }
 
     fn float_reshape(tensor: FloatTensor<Self>, shape: Shape) -> FloatTensor<Self> {
@@ -598,16 +696,22 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for ReshapeDimsOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_float_tensor::<B>(&self.desc.input);
                 let output = B::float_reshape(input, self.desc.out.shape.clone());
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
         let streams = StreamId::current();
 
         let client = tensor.client.clone();
+        let read_only = tensor.is_read_only();
         let desc = ShapeOpIr::reshape(tensor.into_ir(), shape, || client.create_empty_handle());
 
         client
@@ -617,6 +721,7 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
                 ReshapeDimsOps::<B>::new(desc),
             )
             .output()
+            .with_read_only_flag(read_only)
     }
 
     fn float_gather(
@@ -631,12 +736,17 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for GatherOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_float_tensor::<B>(&self.desc.tensor);
                 let indices = handles.get_int_tensor::<B>(&self.desc.indices);
 
                 let output = B::float_gather(self.desc.dim, tensor, indices);
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -656,51 +766,6 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
             .output()
     }
 
-    fn float_scatter_add(
-        dim: usize,
-        tensor: FloatTensor<Self>,
-        indices: IntTensor<Self>,
-        value: FloatTensor<Self>,
-    ) -> FloatTensor<Self> {
-        #[derive(new, Debug)]
-        struct ScatterOps<B: FusionBackend> {
-            desc: ScatterOpIr,
-            _b: PhantomData<B>,
-        }
-
-        impl<B: FusionBackend> Operation<B::FusionRuntime> for ScatterOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
-                let tensor = handles.get_float_tensor::<B>(&self.desc.tensor);
-                let indices = handles.get_int_tensor::<B>(&self.desc.indices);
-                let value = handles.get_float_tensor::<B>(&self.desc.value);
-
-                let output = B::float_scatter_add(self.desc.dim, tensor, indices, value);
-
-                handles.register_float_tensor::<B>(&self.desc.out.id, output);
-            }
-        }
-
-        let streams = StreamId::current();
-
-        let client = tensor.client.clone();
-        let desc = ScatterOpIr::create(
-            tensor.into_ir(),
-            dim,
-            indices.into_ir(),
-            value.into_ir(),
-            IndexingUpdateOp::Add,
-            || client.create_empty_handle(),
-        );
-
-        client
-            .register(
-                streams,
-                OperationIr::BaseFloat(BaseOperationIr::Scatter(desc.clone())),
-                ScatterOps::<B>::new(desc),
-            )
-            .output()
-    }
-
     fn float_scatter(
         dim: usize,
         tensor: FloatTensor<Self>,
@@ -715,7 +780,10 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for ScatterOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_float_tensor::<B>(&self.desc.tensor);
                 let indices = handles.get_int_tensor::<B>(&self.desc.indices);
                 let value = handles.get_float_tensor::<B>(&self.desc.value);
@@ -724,6 +792,8 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
                     B::float_scatter(self.desc.dim, tensor, indices, value, self.desc.update);
 
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -761,7 +831,10 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for ScatterNdOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let data = handles.get_float_tensor::<B>(&self.desc.data);
                 let indices = handles.get_int_tensor::<B>(&self.desc.indices);
                 let values = handles.get_float_tensor::<B>(&self.desc.values);
@@ -769,6 +842,8 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
                 let output = B::float_scatter_nd(data, indices, values, self.desc.reduction);
 
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -800,12 +875,17 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for GatherNdOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let data = handles.get_float_tensor::<B>(&self.desc.data);
                 let indices = handles.get_int_tensor::<B>(&self.desc.indices);
 
                 let output = B::float_gather_nd(data, indices);
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -837,13 +917,18 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for SelectOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_float_tensor::<B>(&self.desc.tensor);
                 let indices = handles.get_int_tensor::<B>(&self.desc.indices);
 
                 let output = B::float_select(tensor, self.desc.dim, indices);
 
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -863,51 +948,6 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
             .output()
     }
 
-    fn float_select_add(
-        tensor: FloatTensor<Self>,
-        dim: usize,
-        indices: IntTensor<Self>,
-        value: FloatTensor<Self>,
-    ) -> FloatTensor<Self> {
-        #[derive(new, Debug)]
-        struct SelectAssignOps<B: FusionBackend> {
-            desc: SelectAssignOpIr,
-            _b: PhantomData<B>,
-        }
-
-        impl<B: FusionBackend> Operation<B::FusionRuntime> for SelectAssignOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
-                let tensor = handles.get_float_tensor::<B>(&self.desc.tensor);
-                let indices = handles.get_int_tensor::<B>(&self.desc.indices);
-                let value = handles.get_float_tensor::<B>(&self.desc.value);
-
-                let output = B::float_select_add(tensor, self.desc.dim, indices, value);
-
-                handles.register_float_tensor::<B>(&self.desc.out.id, output);
-            }
-        }
-
-        let streams = StreamId::current();
-
-        let client = tensor.client.clone();
-        let desc = SelectAssignOpIr::create(
-            tensor.into_ir(),
-            dim,
-            indices.into_ir(),
-            value.into_ir(),
-            IndexingUpdateOp::Add,
-            || client.create_empty_handle(),
-        );
-
-        client
-            .register(
-                streams,
-                OperationIr::BaseFloat(BaseOperationIr::SelectAssign(desc.clone())),
-                SelectAssignOps::<B>::new(desc),
-            )
-            .output()
-    }
-
     fn float_select_assign(
         tensor: FloatTensor<Self>,
         dim: usize,
@@ -922,7 +962,10 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for SelectAssignOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_float_tensor::<B>(&self.desc.tensor);
                 let indices = handles.get_int_tensor::<B>(&self.desc.indices);
                 let value = handles.get_float_tensor::<B>(&self.desc.value);
@@ -931,6 +974,8 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
                     B::float_select_assign(tensor, self.desc.dim, indices, value, self.desc.update);
 
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -963,18 +1008,24 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for SliceOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_float_tensor::<B>(&self.desc.tensor);
 
                 let output = B::float_slice(tensor, self.desc.ranges.as_slice());
 
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
         let streams = StreamId::current();
 
         let client = tensor.client.clone();
+        let read_only = tensor.is_read_only();
         let desc = SliceOpIr::create(tensor.into_ir(), slices.into(), || {
             client.create_empty_handle()
         });
@@ -986,6 +1037,7 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
                 SliceOps::<B>::new(desc),
             )
             .output()
+            .with_read_only_flag(read_only)
     }
 
     fn float_slice_assign(
@@ -1000,13 +1052,18 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for SliceAssignOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_float_tensor::<B>(&self.desc.tensor);
                 let value = handles.get_float_tensor::<B>(&self.desc.value);
 
                 let output = B::float_slice_assign(tensor, self.desc.ranges.as_slice(), value);
 
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -1039,7 +1096,10 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for MaskWhereOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_float_tensor::<B>(&self.desc.tensor);
                 let value = handles.get_float_tensor::<B>(&self.desc.value);
                 let mask = handles.get_bool_tensor::<B>(&self.desc.mask);
@@ -1047,6 +1107,8 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
                 let output = B::float_mask_where(tensor, mask, value);
 
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -1078,13 +1140,18 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for MaskFillOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_float_tensor::<B>(&self.desc.tensor);
                 let mask = handles.get_bool_tensor::<B>(&self.desc.mask);
 
                 let output = B::float_mask_fill(tensor, mask, self.desc.value.into());
 
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -1403,6 +1470,39 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
             .output()
     }
 
+    fn float_sum_dims(tensor: FloatTensor<Self>, dims: &[usize]) -> FloatTensor<Self> {
+        match dims {
+            [] => return tensor,
+            [dim] => return Self::float_sum_dim(tensor, *dim),
+            _ => {}
+        }
+
+        reduce_ops!(
+            @impl SumDimsOps, ReduceDimsOpIr, get_float_tensor, register_float_tensor,
+            |input, desc| B::float_sum_dims(input, &desc.axes)
+        );
+
+        let streams = StreamId::current();
+
+        let client = tensor.client.clone();
+        // One operation for the whole reduction, so the backend underneath can
+        // fold the dimensions; issued one dimension at a time it could not.
+        let desc = ReduceDimsOpIr::create(tensor.into_ir(), dims.to_vec(), || {
+            client.create_empty_handle()
+        });
+
+        client
+            .register(
+                streams,
+                OperationIr::NumericFloat(
+                    desc.out.dtype,
+                    NumericOperationIr::SumDims(desc.clone()),
+                ),
+                SumDimsOps::<B>::new(desc),
+            )
+            .output()
+    }
+
     fn float_any(tensor: FloatTensor<Self>, out_dtype: BoolDType) -> BoolTensor<Self> {
         reduce_ops!(FloatAnyOps, float => bool, whole, |tensor, dtype| B::float_any(tensor, dtype));
 
@@ -1575,10 +1675,15 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for CumsumOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_float_tensor::<B>(&self.desc.input);
                 let output = B::float_cumsum(input, self.desc.axis);
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -1604,10 +1709,15 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for CumprodOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_float_tensor::<B>(&self.desc.input);
                 let output = B::float_cumprod(input, self.desc.axis);
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -1636,10 +1746,15 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for CumminOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_float_tensor::<B>(&self.desc.input);
                 let output = B::float_cummin(input, self.desc.axis);
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -1665,10 +1780,15 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for CummaxOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_float_tensor::<B>(&self.desc.input);
                 let output = B::float_cummax(input, self.desc.axis);
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -1737,6 +1857,49 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
             .output()
     }
 
+    fn float_expm1(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
+        unary_float_ops!(Expm1Ops, B::float_expm1);
+
+        let streams = StreamId::current();
+
+        let client = tensor.client.clone();
+        let desc = UnaryOpIr::create(tensor.into_ir(), || client.create_empty_handle());
+
+        client
+            .register(
+                streams,
+                OperationIr::Float(desc.out.dtype, FloatOperationIr::Expm1(desc.clone())),
+                Expm1Ops::<B>::new(desc),
+            )
+            .output()
+    }
+
+    fn float_powi_scalar_impl(lhs: FloatTensor<Self>, rhs: Scalar) -> FloatTensor<Self> {
+        let exponent = rhs.elem::<f64>();
+        // Only record the integer kernel's supported range; other values keep the powf path.
+        if f64::from(exponent as i32) != exponent {
+            return Self::float_powf_scalar_impl(lhs, rhs);
+        }
+
+        scalar_float_ops!(PowiOps, B::float_powi_scalar_impl);
+
+        let client = lhs.client.clone();
+        let desc = ScalarOpIr::create(lhs.into_ir(), ScalarIr::Int(exponent as i64), || {
+            client.create_empty_handle()
+        });
+
+        client
+            .register(
+                StreamId::current(),
+                OperationIr::NumericFloat(
+                    desc.out.dtype,
+                    NumericOperationIr::PowiScalar(desc.clone()),
+                ),
+                PowiOps::<B>::new(desc),
+            )
+            .output()
+    }
+
     fn float_powf_scalar_impl(lhs: FloatTensor<Self>, rhs: Scalar) -> FloatTensor<Self> {
         scalar_float_ops!(PowfOps, B::float_powf_scalar_impl);
 
@@ -1785,6 +1948,23 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
                 streams,
                 OperationIr::NumericFloat(desc.out.dtype, NumericOperationIr::Abs(desc.clone())),
                 AbsOps::<B>::new(desc),
+            )
+            .output()
+    }
+
+    fn float_sign(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
+        unary_float_ops!(SignOps, B::float_sign);
+
+        let streams = StreamId::current();
+
+        let client = tensor.client.clone();
+        let desc = UnaryOpIr::create(tensor.into_ir(), || client.create_empty_handle());
+
+        client
+            .register(
+                streams,
+                OperationIr::NumericFloat(desc.out.dtype, NumericOperationIr::Sign(desc.clone())),
+                SignOps::<B>::new(desc),
             )
             .output()
     }
@@ -2054,7 +2234,10 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for CatOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensors = self
                     .desc
                     .tensors
@@ -2065,6 +2248,8 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
                 let output = B::float_cat(tensors, self.desc.dim);
 
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -2164,7 +2349,10 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for TopKWithIndicesOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_float_tensor::<B>(&self.desc.tensor);
                 let (output, indices) = B::float_topk_with_indices(
                     tensor,
@@ -2175,6 +2363,8 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
 
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
                 handles.register_int_tensor::<B>(&self.desc.out_indices.id, indices);
+
+                Ok(())
             }
         }
 
@@ -2207,12 +2397,17 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for RepeatDimOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_float_tensor::<B>(&self.desc.tensor);
 
                 let output = B::float_repeat_dim(tensor, self.desc.dim, self.desc.times);
 
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -2302,7 +2497,10 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for MaxDimWithIndicesOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_float_tensor::<B>(&self.desc.tensor);
                 let (output, indices) = B::float_max_dim_with_indices(
                     tensor,
@@ -2312,6 +2510,8 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
 
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
                 handles.register_int_tensor::<B>(&self.desc.out_indices.id, indices);
+
+                Ok(())
             }
         }
 
@@ -2384,7 +2584,10 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for MinDimWithIndicesOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_float_tensor::<B>(&self.desc.tensor);
                 let (output, indices) = B::float_min_dim_with_indices(
                     tensor,
@@ -2394,6 +2597,8 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
 
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
                 handles.register_int_tensor::<B>(&self.desc.out_indices.id, indices);
+
+                Ok(())
             }
         }
         let streams = StreamId::current();
@@ -2484,16 +2689,22 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for PermuteDimsOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_float_tensor::<B>(&self.desc.input);
                 let output = B::float_permute(input, self.desc.axes.as_slice());
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
         let streams = StreamId::current();
 
         let client = tensor.client.clone();
+        let read_only = tensor.is_read_only();
         let desc = PermuteOpIr::create(tensor.into_ir(), axes.into(), || {
             client.create_empty_handle()
         });
@@ -2505,6 +2716,7 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
                 PermuteDimsOps::<B>::new(desc),
             )
             .output()
+            .with_read_only_flag(read_only)
     }
 
     fn float_expand(tensor: FloatTensor<Self>, shape: Shape) -> FloatTensor<Self> {
@@ -2515,17 +2727,23 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for ExpandOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_float_tensor::<B>(&self.desc.input);
                 let output = B::float_expand(input, self.desc.out.shape.clone());
 
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
         let streams = StreamId::current();
 
         let client = tensor.client.clone();
+        let read_only = tensor.is_read_only();
         let desc = ShapeOpIr::expand(tensor.into_ir(), shape, || client.create_empty_handle());
 
         client
@@ -2535,6 +2753,7 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
                 ExpandOps::<B>::new(desc),
             )
             .output()
+            .with_read_only_flag(read_only)
     }
 
     fn float_flip(tensor: FloatTensor<Self>, axes: &[usize]) -> FloatTensor<Self> {
@@ -2545,10 +2764,15 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for FlipOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_float_tensor::<B>(&self.desc.input);
                 let output = B::float_flip(input, &self.desc.axes);
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -2645,10 +2869,15 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for CastOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_float_tensor::<B>(&self.desc.input);
                 let output: B::FloatTensorPrimitive = B::float_cast(input, self.dtype);
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -2681,17 +2910,23 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for UnfoldOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_float_tensor::<B>(&self.desc.input);
                 let output = B::float_unfold(input, self.desc.dim, self.desc.size, self.desc.step);
 
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
         let streams = StreamId::current();
 
         let client = tensor.client.clone();
+        let read_only = tensor.is_read_only();
         let desc = UnfoldOpIr::create(tensor.into_ir(), dim, size, step, || {
             client.create_empty_handle()
         });
@@ -2703,6 +2938,7 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
                 UnfoldOps::<B>::new(desc),
             )
             .output()
+            .with_read_only_flag(read_only)
     }
 
     fn float_is_nan(tensor: FloatTensor<Self>, out_dtype: BoolDType) -> BoolTensor<Self> {
@@ -2712,10 +2948,15 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
             _b: PhantomData<B>,
         }
         impl<B: FusionBackend> Operation<B::FusionRuntime> for IsNanOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_float_tensor::<B>(&self.desc.input);
                 let output = B::float_is_nan(input, self.desc.out.dtype.into());
                 handles.register_bool_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -2742,10 +2983,15 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
             _b: PhantomData<B>,
         }
         impl<B: FusionBackend> Operation<B::FusionRuntime> for IsInfOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_float_tensor::<B>(&self.desc.input);
                 let output = B::float_is_inf(input, self.desc.out.dtype.into());
                 handles.register_bool_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -2777,12 +3023,17 @@ impl<B: FusionBackend> FloatTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for GridSample2dOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_float_tensor::<B>(&self.desc.tensor);
                 let grid = handles.get_float_tensor::<B>(&self.desc.grid);
                 let output =
                     B::float_grid_sample_2d(tensor, grid, self.desc.options.clone().into());
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 

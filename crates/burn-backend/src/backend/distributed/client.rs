@@ -1,10 +1,11 @@
 use std::{sync::mpsc::Sender, thread::spawn};
 
-use crate::Backend;
 use crate::tensor::Device;
+use crate::{Backend, DeviceId, DeviceOps};
+use std::sync::Arc;
 
 use crate::distributed::{
-    DistributedConfig, DistributedParams, TensorRef, server::DistributedSyncServer,
+    DistributedConfig, DistributedParams, GradientCallback, server::DistributedSyncServer,
 };
 
 pub(crate) enum ActionMessage<B: Backend> {
@@ -13,22 +14,29 @@ pub(crate) enum ActionMessage<B: Backend> {
 }
 
 pub(crate) enum DistributedSyncMessage<B: Backend> {
-    RegisterSyncParameters(Vec<DistributedParams>),
-    TensorSync((TensorRef<B>, DistributedParams)),
-    #[allow(clippy::type_complexity)]
-    CollectiveSync((Device<B>, oneshot::Sender<Box<dyn FnOnce() + Send>>)),
+    RegisterSyncParameters((Device<B>, Vec<DistributedParams>)),
+    TensorSync(
+        (
+            crate::tensor::FloatTensor<B>,
+            DistributedParams,
+            GradientCallback<B>,
+        ),
+    ),
+    CollectiveSync((Device<B>, oneshot::Sender<()>)),
 }
 
 #[derive(Clone)]
 pub struct DistributedSyncClient<B: Backend> {
     sender: Sender<ActionMessage<B>>,
+    devices: Arc<[DeviceId]>,
 }
 
 impl<B: Backend> DistributedSyncClient<B> {
-    pub(crate) fn new(num_devices: usize, config: DistributedConfig) -> Self {
+    pub(crate) fn new(devices: &[Device<B>], config: DistributedConfig) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
 
-        let mut server = DistributedSyncServer::new(num_devices, config);
+        let devices: Arc<[DeviceId]> = devices.iter().map(DeviceOps::id).collect();
+        let mut server = DistributedSyncServer::new(devices.clone(), config);
         spawn(move || {
             while let ActionMessage::Message(msg) =
                 rx.recv().expect("Gradient sync server disconnected.")
@@ -36,21 +44,37 @@ impl<B: Backend> DistributedSyncClient<B> {
                 server.process_message(msg)
             }
         });
-        Self { sender: tx }
+        Self {
+            sender: tx,
+            devices,
+        }
     }
 
-    pub fn register_sync_parameters(&self, sharded_params: Vec<DistributedParams>) {
+    pub(crate) fn devices(&self) -> &[DeviceId] {
+        &self.devices
+    }
+
+    pub fn register_sync_parameters(
+        &self,
+        device: Device<B>,
+        sharded_params: Vec<DistributedParams>,
+    ) {
         self.sender
             .send(ActionMessage::Message(
-                DistributedSyncMessage::RegisterSyncParameters(sharded_params),
+                DistributedSyncMessage::RegisterSyncParameters((device, sharded_params)),
             ))
             .unwrap();
     }
 
-    pub fn submit_gradient_sync(&self, tensor: TensorRef<B>, params: DistributedParams) {
+    pub fn submit_gradient_sync(
+        &self,
+        tensor: crate::tensor::FloatTensor<B>,
+        params: DistributedParams,
+        complete: GradientCallback<B>,
+    ) {
         self.sender
             .send(ActionMessage::Message(DistributedSyncMessage::TensorSync(
-                (tensor, params),
+                (tensor, params, complete),
             )))
             .unwrap();
     }
@@ -64,12 +88,11 @@ impl<B: Backend> DistributedSyncClient<B> {
             ))
             .unwrap();
 
-        let sync = rx.recv().expect("Can receive callback");
-
-        sync();
+        rx.recv().expect("Can receive callback");
     }
 
     pub(crate) fn close(&self) {
-        self.sender.send(ActionMessage::Close()).unwrap();
+        // A server that died has nothing left to close.
+        let _ = self.sender.send(ActionMessage::Close());
     }
 }

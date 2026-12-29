@@ -3,21 +3,50 @@ pub use burn_std::{
 };
 
 #[cfg(feature = "cubecl")]
-pub use burn_backend::cubecl::{ThroughputKey, ThroughputMode, ThroughputValue};
+pub use burn_backend::cubecl::{
+    AdapterLuid, CubeCapabilities, DeviceIdentity, PciAddress, PciVendor, PhysicalDevice,
+};
 use burn_backend::{Backend, DeviceOps};
+pub use burn_backend::{
+    DeviceDescription, DeviceTelemetry, HardwareKind, HostTransfer, MatmulTile, MemoryAccess,
+    MemoryPoolUsage, MemoryReport, Peak, PeakError, PeakKey, ProfileDuration, ProfileOptions,
+    ProfileTicks, SlicedPoolReport, TimingMethod,
+};
 #[allow(unused)]
 use burn_dispatch::DispatchDeviceId;
 #[cfg(feature = "autodiff")]
 use burn_dispatch::GradientCheckpointingStrategy;
+#[cfg(any(
+    feature = "cpu",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "wgpu",
+    feature = "metal"
+))]
+use burn_dispatch::devices::RuntimeId;
+#[cfg(any(feature = "wgpu-msl", feature = "vulkan", feature = "webgpu"))]
+use burn_dispatch::devices::WgpuBackend;
 use burn_dispatch::{Dispatch, DispatchDevice};
 use burn_std::{BoolDType, FloatDType, IntDType, TensorData};
 
+use crate::{ExecutionMode, ExecutionModeGuard, ProfileWindow};
+
+#[cfg(feature = "external")]
+pub use burn_dispatch::backends::external::{ExternalDeviceError, IrBackend};
+
 #[cfg(feature = "capture")]
 pub use burn_dispatch::backends::capture::{
-    CaptureError, CaptureScope, CapturedGraph, CompletedCaptureScope, TensorId,
+    CaptureError, CaptureScope, CaptureTensor, CapturedGraph, CompletedCaptureScope,
+    IntoCaptureOutputs, TensorId,
 };
 
-#[cfg(feature = "remote-websocket")]
+#[cfg(any(
+    feature = "cpu",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "wgpu",
+    feature = "metal"
+))]
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -26,7 +55,8 @@ use alloc::vec::Vec;
 ///
 /// [`Device`] provides a unified interface to interact with the underlying compute backend.
 ///
-/// Autodiff support is a property of the device rather than a separate type parameter.
+/// Autodiff support is configured on the device rather than through a separate type parameter.
+/// Tensors inherit that context when created and can later change it independently.
 #[cfg_attr(
     feature = "autodiff",
     doc = "Wrap a device with [`.autodiff()`](Device::autodiff) to enable automatic differentiation with the device."
@@ -37,6 +67,15 @@ use alloc::vec::Vec;
 )]
 ///
 /// # Backend selection
+///
+/// Default Cargo features do not enable an execution backend. Select one explicitly,
+/// for example with the `wgpu` or `flex` feature; there is no implicit CPU fallback.
+/// Backend-free builds can expose tensor/model APIs, but cannot create an execution device.
+///
+/// [`Device::default()`] selects the first enabled backend in this order:
+/// CUDA, Metal, ROCm, Vulkan, WebGPU, wgpu, CPU, Flex, Remote.
+/// Use an explicit factory method when the choice must be independent of Cargo feature unification.
+/// Without an execution backend, `Device::default()` panics with configuration guidance.
 ///
 /// Enable the desired backend via Cargo feature flags, then call the
 /// corresponding factory method:
@@ -56,11 +95,10 @@ use alloc::vec::Vec;
 /// ```
 ///
 /// Available factory methods (each gated by its matching Cargo feature):
-/// `Device::cpu`, `Device::cuda` / `Device::rocm` / `Device::libtorch_cuda`
-/// (take an integer index or a [`DeviceIndex`]), `Device::wgpu` /
-/// `Device::vulkan` / `Device::metal` / `Device::webgpu` (take a
-/// [`DeviceKind`]), `Device::flex`, `Device::ndarray`, `Device::libtorch`,
-/// `Device::libtorch_mps`, `Device::libtorch_vulkan`, `Device::capture`.
+/// `Device::cpu`, `Device::cuda` / `Device::rocm`
+/// (take an integer index or a [`DeviceIndex`]), `Device::metal`, `Device::wgpu` /
+/// `Device::vulkan` / `Device::wgpu_msl` / `Device::webgpu` (take a
+/// [`DeviceKind`]), `Device::flex`, `Device::capture`, and `Device::external`.
 ///
 /// # Autodiff
 ///
@@ -71,8 +109,8 @@ use alloc::vec::Vec;
 /// ```rust,ignore
 /// let device = Device::default().autodiff();
 ///
-/// // Tensors created on this device will track gradients
-/// let x = Tensor::<1>::from_floats([1.0, 2.0, 3.0], &device);
+/// // Tensors created on this device can participate in an autodiff graph.
+/// let x = Tensor::<1>::from_floats([1.0, 2.0, 3.0], &device).require_grad();
 /// ```
 pub struct Device {
     blob: device_opaque::Opaque,
@@ -108,19 +146,15 @@ impl core::fmt::Debug for Device {
 // Manually implement both `eq` and `ne` to add documentation on equality.
 #[allow(clippy::partialeq_ne_impl)]
 impl PartialEq for Device {
-    /// Compares devices based on hardware identity.
-    ///
-    /// Returns `true` if both devices represent the same compute resource.
-    /// Note that this comparison ignores autodiff and checkpointing settings.
-    /// To check if two devices have identical capabilities, check [`Device::is_autodiff`].
+    /// Compares external devices by interpreter identity and other devices by hardware identity.
+    /// Note that this comparison ignores autodiff and checkpointing settings. Inspect
+    /// [`Device::is_autodiff`] and `Device::gradient_checkpointing_strategy()` when execution
+    /// context also matters.
     fn eq(&self, other: &Self) -> bool {
         self.as_dispatch() == other.as_dispatch()
     }
 
-    /// Compares devices based on hardware identity.
-    ///
-    /// Returns `false` if both devices represent the same compute resource,
-    /// even if one has autodiff enabled and the other does not.
+    /// The inverse of device equality, including for autodiff devices.
     fn ne(&self, other: &Self) -> bool {
         !self.eq(other)
     }
@@ -159,6 +193,13 @@ impl Device {
     pub(crate) fn into_dispatch(self) -> DispatchDevice {
         self.blob.into_inner()
     }
+
+    pub(crate) fn as_dispatch_vec(devices: &[Self]) -> Vec<DispatchDevice> {
+        devices
+            .iter()
+            .map(|device| device.as_dispatch().clone())
+            .collect()
+    }
 }
 
 impl<D: Into<DispatchDevice>> From<D> for Device {
@@ -170,9 +211,8 @@ impl<D: Into<DispatchDevice>> From<D> for Device {
 /// Selector for the hardware index of a backend whose devices are simply
 /// indexed (e.g. CUDA, ROCm).
 ///
-/// Backend factory methods that take an index (`Device::cuda`, `Device::rocm`,
-/// `Device::libtorch_cuda`) accept `impl Into<DeviceIndex>`, so the common
-/// shorthand is to pass a plain integer literal:
+/// Backend factory methods that take an index (`Device::cuda`, `Device::rocm`)
+/// accept `impl Into<DeviceIndex>`, so the common shorthand is to pass a plain integer literal:
 ///
 /// ```rust,ignore
 /// Device::cuda(0);                    // hardware index 0
@@ -198,7 +238,7 @@ impl DeviceIndex {
     /// [`DeviceIndex::Default`]. Backend factory methods are each gated by a
     /// Cargo feature, so this looks dead when none of them are enabled.
     #[allow(dead_code)]
-    fn resolve(self) -> usize {
+    pub(crate) fn resolve(self) -> usize {
         match self {
             DeviceIndex::Specified(i) => i,
             DeviceIndex::Default => 0,
@@ -240,7 +280,7 @@ impl From<i64> for DeviceIndex {
 /// enum (e.g. WGPU, which can target a discrete/integrated/virtual GPU, a CPU
 /// adapter, an externally-created wgpu setup, or just "best available").
 ///
-/// The variants mirror `WgpuDevice` from cubecl so the mapping is direct, but
+/// The variants mirror `WgpuDeviceKind` from cubecl so the mapping is direct, but
 /// it is kept as a burn-owned enum so callers don't have to depend on cubecl.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, Default)]
 pub enum DeviceKind {
@@ -272,7 +312,9 @@ pub enum DeviceKind {
     ///
     /// # Notes
     ///
-    /// This can be initialized with `init_device` from the wgpu runtime.
+    /// This identifies an already registered runtime. To register an application's
+    /// setup, use `Device::wgpu_options().setup(setup).init()` and retain the
+    /// returned device. Clone that device to share it; do not invent an existing ID.
     Existing(u32),
 }
 
@@ -303,6 +345,7 @@ impl Device {
     ) -> Result<CapturedGraph, CaptureError> {
         match self.as_dispatch() {
             DispatchDevice::Capture(device) => device.capture_scope(capture),
+            #[allow(unreachable_patterns)] // Capture can be the only enabled backend.
             _ => Err(CaptureError::InvalidDevice),
         }
     }
@@ -310,7 +353,7 @@ impl Device {
     /// Default CPU device backed by CubeCL's CPU backend.
     #[cfg(feature = "cpu")]
     pub fn cpu() -> Self {
-        Self::new(burn_dispatch::devices::CpuDevice::default())
+        Self::new(burn_dispatch::devices::CpuDevice)
     }
 
     /// CUDA device at the given hardware index.
@@ -341,215 +384,119 @@ impl Device {
         Self::new(burn_dispatch::devices::FlexDevice)
     }
 
-    /// Default NdArray (CPU) device.
-    #[cfg(feature = "ndarray")]
-    #[deprecated(
-        since = "0.22.0",
-        note = "burn-ndarray is deprecated and will be removed in a future release. Use `Device::flex()` for pure-Rust CPU execution instead."
-    )]
-    #[allow(deprecated)] // constructing the deprecated device is this constructor's job
-    pub fn ndarray() -> Self {
-        Self::new(burn_dispatch::devices::NdArrayDevice::default())
-    }
-
-    /// LibTorch CPU device.
-    #[cfg(feature = "tch")]
-    pub fn libtorch() -> Self {
-        Self::new(burn_dispatch::devices::LibTorchDevice::Cpu)
-    }
-
-    /// LibTorch CUDA device at the given hardware index.
-    #[cfg(feature = "tch")]
-    pub fn libtorch_cuda(index: impl Into<DeviceIndex>) -> Self {
-        Self::new(burn_dispatch::devices::LibTorchDevice::Cuda(
-            index.into().resolve(),
-        ))
-    }
-
-    /// LibTorch Metal Performance Shaders (MPS) device.
-    #[cfg(feature = "tch")]
-    pub fn libtorch_mps() -> Self {
-        Self::new(burn_dispatch::devices::LibTorchDevice::Mps)
-    }
-
-    /// LibTorch Vulkan device.
-    #[cfg(feature = "tch")]
-    pub fn libtorch_vulkan() -> Self {
-        Self::new(burn_dispatch::devices::LibTorchDevice::Vulkan)
-    }
-
-    /// Legacy WebSocket remote device. New integrations should prefer [`Device::remote_iroh`].
+    /// Create a process-local device that executes operations on the supplied backend.
+    /// Clone the returned device to share its interpreter and tensors.
     ///
-    /// Connects to a burn-remote WebSocket server at the given address. `index` selects which of
-    /// the server's devices to use; two devices with the same address but different indices target
-    /// distinct devices on the same host.
-    #[cfg(feature = "remote-websocket")]
-    pub fn remote_websocket(address: &str, index: impl Into<DeviceIndex>) -> Self {
-        let index = index.into().resolve();
-        let device = burn_dispatch::devices::RemoteDevice::websocket(address, index);
-        device.connect(); // initializes the connection (required to get the device default settings)
-        Self::new(device)
-    }
-
-    /// Iroh peer-to-peer remote device.
+    /// # Errors
     ///
-    /// `endpoint` is the application-owned Iroh endpoint to dial from; `peer` is the compute
-    /// server's identity (from [`RemoteSecret::id`](burn_dispatch::backends::remote::RemoteSecret::id)),
-    /// optionally carrying direct/relay dialing hints.
-    /// On wasm, use [`remote_iroh_async`](Self::remote_iroh_async) instead since sessions cannot
-    /// be opened synchronously.
-    #[cfg(all(feature = "remote", not(target_family = "wasm")))]
-    pub fn remote_iroh(
-        endpoint: &burn_dispatch::backends::remote::Endpoint,
-        peer: impl Into<burn_dispatch::backends::remote::EndpointAddr>,
-        index: impl Into<DeviceIndex>,
-    ) -> Self {
-        let index = index.into().resolve();
-        let device =
-            burn_dispatch::backends::remote::RemoteDevice::iroh(endpoint, peer.into(), index);
-        device.connect();
-        Self::new(device)
-    }
-
-    /// Browser counterpart of [`remote_iroh`](Self::remote_iroh). Wasm cannot block to connect,
-    /// so the session is established asynchronously before the device is returned.
-    #[cfg(all(feature = "remote", any(target_family = "wasm", doc)))]
-    pub async fn remote_iroh_async(
-        endpoint: &burn_dispatch::backends::remote::Endpoint,
-        peer: impl Into<burn_dispatch::backends::remote::EndpointAddr>,
-        index: impl Into<DeviceIndex>,
-    ) -> Self {
-        let index = index.into().resolve();
-        let device =
-            burn_dispatch::backends::remote::RemoteDevice::iroh(endpoint, peer.into(), index);
-        device.connect_async().await;
-        Self::new(device)
-    }
-
-    /// Like `remote_iroh`, but carries an authorization credential the server's PeerAuthorizer
-    /// will check. Use against servers that require a credential; open servers take `remote_iroh`.
-    #[cfg(all(feature = "remote", not(target_family = "wasm")))]
-    pub fn remote_iroh_authorized(
-        endpoint: &burn_dispatch::backends::remote::Endpoint,
-        peer: impl Into<burn_dispatch::backends::remote::EndpointAddr>,
-        index: impl Into<DeviceIndex>,
-        credential: Vec<u8>,
-    ) -> Self {
-        let index = index.into().resolve();
-        let device = burn_dispatch::backends::remote::RemoteDevice::iroh_authorized(
-            endpoint,
-            peer.into(),
-            index,
-            credential,
-        );
-        device.connect();
-        Self::new(device)
-    }
-
-    /// Browser counterpart of `remote_iroh_authorized`. Establishes the session asynchronously.
-    #[cfg(all(feature = "remote", any(target_family = "wasm", doc)))]
-    pub async fn remote_iroh_authorized_async(
-        endpoint: &burn_dispatch::backends::remote::Endpoint,
-        peer: impl Into<burn_dispatch::backends::remote::EndpointAddr>,
-        index: impl Into<DeviceIndex>,
-        credential: Vec<u8>,
-    ) -> Self {
-        let index = index.into().resolve();
-        let device = burn_dispatch::backends::remote::RemoteDevice::iroh_authorized(
-            endpoint,
-            peer.into(),
-            index,
-            credential,
-        );
-        device.connect_async().await;
-        Self::new(device)
+    /// Returns an error if no more external device IDs are available.
+    #[cfg(feature = "external")]
+    pub fn external<B: IrBackend>(device: B::Device) -> Result<Self, ExternalDeviceError> {
+        burn_dispatch::devices::ExternalDevice::new::<B>(device).map(Self::new)
     }
 
     /// WGPU device, selected via [`DeviceKind`].
     ///
-    /// This variant uses the runtime [`AutoCompiler`](burn_dispatch::backends::wgpu::AutoCompiler)
-    /// to dispatch to the most appropriate shader language (WGSL, SPIR-V, or MSL) based on the
-    /// enabled features.
+    /// [`AutoCompiler`](burn_dispatch::devices::AutoCompiler) dispatches to the most
+    /// appropriate shader language (WGSL, SPIR-V, or MSL) based on the enabled features.
     ///
     /// For [`DeviceKind::DefaultDevice`], the adapter is picked by `wgpu`'s
     /// selection heuristics (high-power GPU preferred, or overridden by
     /// `CUBECL_WGPU_DEFAULT_DEVICE`).
     ///
-    /// `Device::vulkan`, `Device::metal`, and `Device::webgpu` also use the Wgpu runtime,
-    /// but bypass runtime dispatch by pinning specific compilers at compile time.
+    /// The graphics API — and so the shader compiler — is the runtime's to settle, from the
+    /// enabled features and what the machine offers. `Device::vulkan`, `Device::wgpu_msl` and
+    /// `Device::webgpu` pin one instead: the same adapter on two APIs is two devices.
+    ///
+    /// This constructor is lazy. Use [`Device::wgpu_options`] to initialize with runtime
+    /// options or share an existing wgpu setup. In a browser, initialize asynchronously
+    /// with [`init_async`](crate::wgpu::WgpuOptions::init_async) before creating tensors.
     #[cfg(feature = "wgpu")]
     pub fn wgpu(device_kind: DeviceKind) -> Self {
-        Self::new(DispatchDevice::Wgpu(wgpu_device(device_kind)))
+        Self::new(wgpu_device(
+            device_kind,
+            burn_dispatch::devices::WgpuBackend::Auto,
+        ))
     }
 
-    #[cfg(all(feature = "wgpu", target_family = "wasm"))]
-    /// Asynchronously creates a WGPU device, initializing the client.
-    pub async fn wgpu_async(device_kind: DeviceKind) -> Self {
-        Self::new(DispatchDevice::Wgpu(wgpu_init_async(device_kind).await))
-    }
-
-    /// Vulkan-backed WGPU device, selected via [`DeviceKind`].
+    /// Vulkan-backed WGPU device, selected via [`DeviceKind`] — and so `SPIR-V`, where the
+    /// build and the adapter allow it.
     ///
-    /// Pins the wgpu shader compiler to SPIR-V at compile time, avoiding
-    /// the runtime [`AutoCompiler`](burn_dispatch::backends::wgpu::AutoCompiler) dispatch.
+    /// Pinned to Vulkan: the device comes up there or not at all, rather than quietly on
+    /// whichever API [`Device::wgpu`] would settle on.
     #[cfg(feature = "vulkan")]
     pub fn vulkan(device_kind: DeviceKind) -> Self {
-        Self::new(DispatchDevice::Vulkan(wgpu_device(device_kind)))
+        Self::new(wgpu_device(
+            device_kind,
+            burn_dispatch::devices::WgpuBackend::Vulkan,
+        ))
     }
 
-    /// Metal-backed WGPU device, selected via [`DeviceKind`].
-    ///
-    /// Pins the wgpu shader compiler to MSL at compile time.
+    /// Metal device on cubecl's own Metal runtime, with no wgpu in between: the system's
+    /// default GPU.
     #[cfg(feature = "metal")]
-    pub fn metal(device_kind: DeviceKind) -> Self {
-        Self::new(DispatchDevice::Metal(wgpu_device(device_kind)))
+    pub fn metal() -> Self {
+        Self::new(burn_dispatch::devices::MetalDevice::default())
     }
 
-    /// WebGPU-backed device, selected via [`DeviceKind`].
+    /// Metal-backed WGPU device, selected via [`DeviceKind`], requiring native MSL support:
+    /// wgpu compiling the same MSL [`Device::metal`] runs on cubecl's own runtime.
     ///
-    /// Pins the wgpu shader compiler to WGSL at compile time.
+    /// Pinned to Metal, as `Device::vulkan` is to Vulkan. Runtime initialization panics if
+    /// native MSL is unavailable on the selected device. Use [`Device::wgpu`] for automatic
+    /// compiler selection with WGSL fallback.
+    #[cfg(feature = "wgpu-msl")]
+    pub fn wgpu_msl(device_kind: DeviceKind) -> Self {
+        Self::new(wgpu_device(
+            device_kind,
+            burn_dispatch::devices::WgpuBackend::Metal,
+        ))
+    }
+
+    /// WebGPU-backed device, selected via [`DeviceKind`] — the browser's own. Pinned to
+    /// WebGPU, as `Device::vulkan` is to Vulkan.
     #[cfg(feature = "webgpu")]
     pub fn webgpu(device_kind: DeviceKind) -> Self {
-        Self::new(DispatchDevice::WebGpu(wgpu_device(device_kind)))
+        Self::new(wgpu_device(
+            device_kind,
+            burn_dispatch::devices::WgpuBackend::WebGpu,
+        ))
     }
 
     /// Enables autodiff on this device.
     ///
-    /// Autodiff is a property of the device: tensors created on the returned device
-    /// will participate in the autodiff graph.
+    /// Tensors created on the returned device inherit its autodiff context. A tensor can later
+    /// change that context independently with [`Tensor::autodiff`](crate::Tensor::autodiff) or
+    /// [`Tensor::without_autodiff`](crate::Tensor::without_autodiff).
     ///
-    /// Only first-order autodiff is supported. Calling this method on a device that
-    /// already has autodiff enabled will panic.
+    /// Calling this method on a device that already has autodiff enabled returns it unchanged,
+    /// preserving its gradient-checkpointing strategy. This operation is idempotent.
+    /// Calling it repeatedly doesn't enable higher-order differentiation; only first-order
+    /// autodiff is supported.
     ///
     /// # Example
     ///
     /// ```rust,ignore
     /// let device = Device::default().autodiff();
-    /// let x = Tensor::<1>::from_floats([1.0, 2.0, 3.0], &device);
-    /// // x.backward() is now available
+    /// let x = Tensor::<1>::from_floats([1.0, 2.0, 3.0], &device).require_grad();
+    /// let gradients = x.backward();
     /// ```
     ///
-    /// # Panics
-    ///
-    /// Panics if autodiff is already enabled on this device.
     #[cfg(feature = "autodiff")]
+    #[must_use]
     pub fn autodiff(self) -> Self {
         match self.into_dispatch() {
-            DispatchDevice::Autodiff(_) => unimplemented!("Only first-order autodiff is supported"),
+            device @ DispatchDevice::Autodiff(_) => Self::new(device),
             other => Self::new(DispatchDevice::autodiff(other)),
         }
     }
 
-    /// Returns an autodiff device's gradient checkpointing strategy.
-    ///
-    /// # Panics
-    ///
-    /// Panics if autodiff is not enabled on this device.
+    /// Returns this device's gradient-checkpointing strategy when autodiff is enabled.
     #[cfg(feature = "autodiff")]
-    pub fn gradient_checkpointing_strategy(&self) -> GradientCheckpointingStrategy {
+    pub fn gradient_checkpointing_strategy(&self) -> Option<GradientCheckpointingStrategy> {
         match self.as_dispatch() {
-            DispatchDevice::Autodiff(device) => device.gradient_checkpointing_strategy(),
-            _ => panic!("Autodiff is not enabled on this device"),
+            DispatchDevice::Autodiff(device) => Some(device.gradient_checkpointing_strategy()),
+            _ => None,
         }
     }
 
@@ -570,31 +517,42 @@ impl Device {
     ///
     /// Panics if autodiff is not enabled on this device.
     #[cfg(feature = "autodiff")]
+    #[must_use]
     pub fn gradient_checkpointing(self) -> Self {
+        self.with_gradient_checkpointing_strategy(GradientCheckpointingStrategy::Balanced)
+    }
+
+    /// Sets the gradient-checkpointing strategy on this autodiff device.
+    #[cfg(feature = "autodiff")]
+    #[must_use]
+    pub(crate) fn with_gradient_checkpointing_strategy(
+        self,
+        strategy: GradientCheckpointingStrategy,
+    ) -> Self {
         match self.into_dispatch() {
-            DispatchDevice::Autodiff(device) => {
-                Self::new(DispatchDevice::autodiff_with_gradient_checkpointing(
-                    device.inner(),
-                    GradientCheckpointingStrategy::Balanced,
-                ))
-            }
-            _ => panic!("Autodiff is not enabled on this device"),
+            DispatchDevice::Autodiff(device) => Self::new(
+                DispatchDevice::autodiff_with_gradient_checkpointing(device.inner(), strategy),
+            ),
+            _ => panic!(
+                "Gradient checkpointing requires autodiff; use Device::autodiff().gradient_checkpointing()"
+            ),
         }
     }
 
-    /// Returns the underlying device, removing the autodiff capability if present.
+    /// Returns this device without its autodiff association.
     ///
-    /// If autodiff is not enabled, this method returns the device as-is.
+    /// If autodiff is not enabled, the device is returned unchanged. This operation is idempotent.
     ///
     /// # Example
     ///
     /// ```rust,ignore
     /// let device = Device::default().autodiff();
-    /// let inner_device = device.inner();
+    /// let inference_device = device.without_autodiff();
     ///
-    /// assert!(!inner_device.is_autodiff());
+    /// assert!(!inference_device.is_autodiff());
     /// ```
-    pub fn inner(self) -> Self {
+    #[must_use]
+    pub fn without_autodiff(self) -> Self {
         if self.is_autodiff() {
             Self::new(self.into_dispatch().inner())
         } else {
@@ -602,11 +560,48 @@ impl Device {
         }
     }
 
+    /// Applies `source`'s autodiff association and gradient-checkpointing strategy to this device,
+    /// discarding this device's own.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn with_autodiff_context_from(self, source: &Self) -> Self {
+        #[cfg(feature = "autodiff")]
+        {
+            match source.gradient_checkpointing_strategy() {
+                Some(strategy) => self
+                    .autodiff()
+                    .with_gradient_checkpointing_strategy(strategy),
+                None => self.without_autodiff(),
+            }
+        }
+
+        #[cfg(not(feature = "autodiff"))]
+        {
+            let _ = source;
+            self
+        }
+    }
+
+    /// Returns this device without its autodiff association.
+    ///
+    /// This is equivalent to [`without_autodiff`](Self::without_autodiff). `inner` reflects the
+    /// historical backend-decorator model, while `without_autodiff` describes the device's runtime
+    /// property directly.
+    #[must_use]
+    pub fn inner(self) -> Self {
+        self.without_autodiff()
+    }
+
     /// Synchronize the device, waiting for all pending operations to complete.
     ///
     /// # Errors
     ///
-    /// Returns an [`ExecutionError`] if an operation failed to execute.
+    /// Returns an [`ExecutionError`] when the device can no longer execute work: it is poisoned,
+    /// or a remote device's session ended. A failure of an operation itself is deferred to the
+    /// tensors it was going to write, and operations reading them are skipped: the read of one of
+    /// those tensors reports it, while work sharing no tensor with the failure is unaffected.
+    /// The exception is the replay of a captured graph on a remote device, which the server cannot
+    /// attribute to tensors: its failure is reported by the next sync or read on its stream.
     pub fn sync(&self) -> Result<(), ExecutionError> {
         Dispatch::sync(self.as_dispatch())
     }
@@ -623,8 +618,135 @@ impl Device {
     /// Unlike [`sync`](Self::sync), this does not block on results — it only ensures buffered
     /// operations are dispatched instead of sitting idle. Eager backends, which execute each
     /// operation as it is registered, have nothing buffered and treat this as a no-op.
-    pub fn flush(&self) {
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ExecutionError`] when the buffered operations cannot be dispatched, e.g. on a
+    /// device that is poisoned or a remote device whose session ended. As with
+    /// [`sync`](Self::sync), a failure of an operation itself is reported by a read.
+    pub fn flush(&self) -> Result<(), ExecutionError> {
         Dispatch::flush(self.as_dispatch())
+    }
+
+    /// Measure how long this device spends on the work `func` puts on it, in
+    /// device time.
+    ///
+    /// The measurement is a [`ProfileDuration`]: a future the device answers
+    /// once it has run both ends of the window, so nothing here waits on the
+    /// device, and windows nest — an inner `profile` costs the outer one
+    /// nothing. Collect them and [`resolve`](ProfileDuration::resolve) once
+    /// the run is over.
+    ///
+    /// The window spans the stream from the call to `func`'s return. Work the
+    /// stream still owed from before falls in; work a backend queues past the
+    /// end falls out — the fusion backend holds a closure's last operations
+    /// back to batch them, so a window over lazy work alone can read as
+    /// empty. Ending the closure with a read, or
+    /// [`profile_with`](Self::profile_with) and
+    /// [`ProfileOptions::flush`], closes the window over all of it. A window
+    /// that nothing ran in reads as no time.
+    ///
+    /// A backend with no device clock (such as a remote device
+    /// whose server has none) measures wall-clock time between two syncs
+    /// instead: that one waits, and an inner window's syncs are charged to
+    /// the outer.
+    ///
+    /// ```rust,ignore
+    /// let (output, duration) = device.profile(|| model.forward(input))?;
+    /// // Later, once the run is over:
+    /// let ticks = duration.resolve().await.expect("the window carried work");
+    /// println!("forward: {:?}", ticks.duration());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ExecutionError`] when the device refuses to open or close
+    /// the window — a remote device does from a browser thread, which cannot
+    /// wait on the server.
+    pub fn profile<O: Send + 'static>(
+        &self,
+        func: impl FnOnce() -> O + Send,
+    ) -> Result<(O, ProfileDuration), ExecutionError> {
+        self.profile_with(ProfileOptions::default(), func)
+    }
+
+    /// [`profile`](Self::profile) with [`ProfileOptions`].
+    pub fn profile_with<O: Send + 'static>(
+        &self,
+        options: ProfileOptions,
+        func: impl FnOnce() -> O + Send,
+    ) -> Result<(O, ProfileDuration), ExecutionError> {
+        Dispatch::profile(self.as_dispatch(), options, func)
+    }
+
+    /// Open a profiling window at the calling stream's current position, to be closed with
+    /// [`ProfileWindow::close`], or `None` from a device that opens no windows (one without a
+    /// device clock, which measures only with [`profile`](Self::profile)).
+    ///
+    /// The split form of [`profile`](Self::profile), for work that cannot run inside its `Send`
+    /// closure, such as the replay of a captured graph held by a value that is not `Send`. The
+    /// window measures the work the calling stream queues between the open and the close;
+    /// work other threads queue on their own streams is neither kept out nor counted apart.
+    /// Windows opened on several devices time each device's share of work queued on all of
+    /// them. The close may come from another thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ExecutionError`] when the device refuses a window, as one does on a stream
+    /// that is recording a graph.
+    pub fn open_profile_window(&self) -> Result<Option<ProfileWindow>, ExecutionError> {
+        ProfileWindow::open(self.clone())
+    }
+
+    /// Open `mode` on this device until the returned guard closes.
+    ///
+    /// - A [`ProcessMode`](crate::ProcessMode) applies to all the device's work: `CompileOnly`
+    ///   compiles what the work launches, `CompileAndAutotune` also tunes it by
+    ///   measuring, and both discard the launches themselves. A pass that wants
+    ///   a workload's kernels compiled and its autotune keys tuned, and not its
+    ///   results, runs the workload once inside the guard and reads what it
+    ///   triggered from the guard's [reader](ExecutionModeGuard::reader).
+    /// - A [`StreamMode`](crate::StreamMode) applies to the calling stream's work alone
+    ///   ([`StreamId::current`](crate::StreamId::current); another stream
+    ///   opens its own from inside [`StreamId::executes`](crate::StreamId::executes)),
+    ///   whatever the process mode says: `Execute` is how a step that has to
+    ///   run for real does so inside a pass that discards launches.
+    ///
+    /// ```rust,ignore
+    /// let compile = device.mode(ProcessMode::CompileOnly)?;
+    /// model.forward(input.clone());
+    /// let compiled = compile.close()?;
+    ///
+    /// let tune = device.mode(ProcessMode::CompileAndAutotune)?;
+    /// let execute = device.mode(StreamMode::Execute)?;
+    /// step_that_must_run();
+    /// execute.close()?;
+    /// model.forward(input);
+    /// let tuned = tune.close()?;
+    /// ```
+    ///
+    /// The mode applies where the device's work runs: on a remote device, on
+    /// its server. It opens after every operation registered so far on the
+    /// calling stream. A backend that compiles nothing runs every launch
+    /// whatever the mode ([`ExecutionModeGuard::applies`] says so).
+    ///
+    /// The cubecl runtimes apply a process mode to the whole process: every
+    /// device of the process runs under it, one is open at a time, and opening
+    /// the one already open joins it, its statistics then counting both
+    /// openers' work. On a remote device, that process is the server's — the
+    /// work of every client of the server is discarded while it is open.
+    ///
+    /// # Errors
+    ///
+    /// Another process mode is open where this one would apply, the device is
+    /// a group (open the mode on its devices), or the device could not be
+    /// reached — a remote device from a browser thread, which cannot wait on
+    /// the server.
+    pub fn mode(
+        &self,
+        mode: impl Into<ExecutionMode>,
+    ) -> Result<ExecutionModeGuard, ExecutionError> {
+        ExecutionModeGuard::new(self.clone(), mode.into())
     }
 
     /// Seeds the random number generator for this device.
@@ -648,7 +770,10 @@ impl Device {
         Dispatch::seed(self.as_dispatch(), seed)
     }
 
-    /// Returns `true` if autodiff (gradient tracking) is enabled on this device.
+    /// Returns whether this device is associated with autodiff.
+    ///
+    /// This is device context inherited by newly created tensors, not a statement that any tensor
+    /// participates in a graph or retains gradients.
     ///
     /// # Example
     ///
@@ -705,6 +830,89 @@ impl Device {
         Dispatch::memory_cleanup(self.as_dispatch());
     }
 
+    /// Release what the process holds on this device, its memory, compiled kernels and driver
+    /// context included.
+    ///
+    /// # Assumptions
+    ///
+    /// No tensor of the device is alive, and no thread holds back the drop of one it dropped
+    /// while panicking.
+    ///
+    /// # Guarantees
+    ///
+    /// On success, the next use of the device starts it again. Every other device keeps
+    /// serving, another backend's device of the same index included.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ExecutionError`] when the device does not reach the release in time. It may
+    /// still hold what it held.
+    pub fn release(&self) -> Result<(), ExecutionError> {
+        Dispatch::release_device(self.as_dispatch())
+    }
+
+    /// What this device is, as its driver states it, without opening it: its name, the sort of
+    /// hardware, the memory it can use, the architecture its kernels compile for and the
+    /// driver's version. Cheap enough to describe every device a machine has. A remote device is
+    /// described by its server. `None` from a backend whose driver states nothing.
+    pub fn description(&self) -> Option<DeviceDescription> {
+        Dispatch::device_description(self.as_dispatch())
+    }
+
+    /// One reading of the counters of the card behind this device: how busy it and its memory
+    /// are, how hot it runs and what it draws. Every figure is `None` where no counter gives it.
+    pub fn measure_telemetry(&self) -> DeviceTelemetry {
+        Dispatch::measure_telemetry(self.as_dispatch())
+    }
+
+    /// What this device's allocator holds now, after the work registered so far on the calling
+    /// stream: its usage, and each pool that carves pages. `None` from a backend that does not
+    /// report it.
+    pub fn measure_memory(&self) -> Option<MemoryReport> {
+        Dispatch::measure_memory(self.as_dispatch())
+    }
+
+    /// The peak throughput of this device for each of `keys`, in order, in the unit its key names
+    /// per second, or an error. A probe can take time, so measure once and keep the answer.
+    ///
+    /// On CubeCL, `CUBECL_THROUGHPUT_PROBE=off` disables new probes. Cached peaks remain
+    /// available, and uncached keys return [`PeakError::Unsupported`].
+    pub fn measure_peaks(&self, keys: &[PeakKey]) -> Vec<Result<Peak, PeakError>> {
+        Dispatch::measure_peaks(self.as_dispatch(), keys)
+    }
+
+    /// Measure every peak the backend's kernel estimates read on this device, and keep each
+    /// where they read it, so no estimate launches a probe while a model's kernels are gathered
+    /// or its tunes measured. A peak already kept is not measured again. A cubecl device keeps
+    /// them in its active compute environment, so one activated empty measures each again.
+    pub fn measure_device_peaks(&self) {
+        Dispatch::measure_device_peaks(self.as_dispatch())
+    }
+
+    /// The peak throughput of the link from this device to `to` for each of `sizes`, in order, in
+    /// bytes per second when one transfer moves that many bytes: the peak, or why the link has
+    /// none. Every size is [unsupported](PeakError::Unsupported) between a device and itself,
+    /// between devices of two backends, and from a backend that runs no link probe. A probe moves
+    /// data between the two for a while, so measure once and keep the answer.
+    pub fn measure_link(&self, to: &Device, sizes: &[u64]) -> Vec<Result<Peak, PeakError>> {
+        Dispatch::measure_link(self.as_dispatch(), to.as_dispatch(), sizes)
+    }
+
+    /// The peak throughput of the link between the calling process and this device for each of
+    /// `sizes`, in order, in bytes per second when one transfer moves that many bytes the way
+    /// `transfer` names: the peak, or why the link has none. A remote device answers for this
+    /// process's network, timed until the server holds an upload on its device, from a native
+    /// client only; a browser client and a local backend report every size
+    /// [unsupported](PeakError::Unsupported) for now. A probe moves data for a while, so measure
+    /// once and keep the answer.
+    pub fn measure_host_link(
+        &self,
+        transfer: HostTransfer,
+        sizes: &[u64],
+    ) -> Vec<Result<Peak, PeakError>> {
+        Dispatch::measure_host_link(self.as_dispatch(), transfer, sizes)
+    }
+
     /// Prepares the given data for transfer between the CPU and accelerator devices such as GPUs.
     ///
     /// Depending on the backend, the data may be transferred to pinned memory
@@ -718,12 +926,19 @@ impl Device {
 
     /// Returns the [`DeviceSettings`] for this device.
     ///
-    /// Settings include the default float and integer data types used when creating
+    /// Settings include the default float, integer, and boolean data types used when creating
     /// tensors on this device.
     ///
-    /// See [`configure`](Device::configure) to configure them.
+    /// Before initialization, returns a snapshot of the backend defaults without locking them.
+    /// Another thread may configure the device afterward, so subsequent tensor operations may use
+    /// different settings. [Configure the device](Device::configure) before relying on its defaults.
     pub fn settings(&self) -> DeviceSettings {
         burn_backend::get_device_settings::<Dispatch>(self.as_dispatch())
+    }
+
+    /// Returns settings for tensor operations, initializing them to defaults if unset.
+    pub(crate) fn get_or_init_settings(&self) -> DeviceSettings {
+        burn_backend::get_or_init_device_settings::<Dispatch>(self.as_dispatch())
     }
 
     /// Configures the [settings](DeviceSettings) for this device.
@@ -731,23 +946,27 @@ impl Device {
     /// This configures the dtype used when no explicit type is specified at tensor
     /// creation time.
     ///
-    /// Settings can only be initialized once per device, and must happen before any
-    /// tensor is created on the device. The first tensor operation will lock the device
-    /// to its defaults, causing subsequent initializations attempt to return
-    /// [`DeviceError::AlreadyInitialized`].
+    /// Settings can only be initialized once per device. Configure defaults before creating
+    /// tensors or initializing model parameters: tensor creation locks them to the backend's
+    /// defaults, even with an explicit dtype, and any later call returns
+    /// [`DeviceError::AlreadyInitialized`]. Querying [`settings`](Device::settings) does not lock them.
+    ///
+    /// Individual tensors can still use an explicit supported dtype at creation or be converted
+    /// with [`Tensor::cast`](crate::Tensor::cast); neither changes the defaults.
     ///
     /// # Errors
     ///
-    /// Returns [`DeviceError::AlreadyInitialized`] if settings have already been set
-    /// for this device (either by a prior call or because a tensor operation has
-    /// already occurred).
+    /// Returns [`DeviceError::UnsupportedDType`] if a requested dtype is unsupported.
+    /// Returns [`DeviceError::AlreadyInitialized`] if settings have already been initialized
+    /// for this device, either by a prior call or by a tensor operation.
     ///
     /// # Example
     ///
     /// ```rust,ignore
-    /// let device = Default::default();
+    /// use burn_tensor::{Device, FloatDType, Int, IntDType, Tensor};
     ///
-    /// device.configure((FloatDType::F16, IntDType::I32))?
+    /// let mut device = Device::cuda(0);
+    /// device.configure((FloatDType::F16, IntDType::I32))?;
     ///
     /// // Float tensors will now use F16
     /// let floats = Tensor::<2>::zeros([2, 3], &device);
@@ -773,21 +992,21 @@ impl Device {
 
     /// Retrieves all available [`Device`]s that match the given [`DeviceType`] filter.
     ///
-    /// Local backends (CPU, CUDA, WGPU, …) enumerate the hardware found on the host. The
-    /// [`Remote`](DeviceType::Remote) variant instead lists every device hosted by the
-    /// `burn-remote` server at the given address — it connects to the server to learn how
-    /// many devices it exposes:
+    /// Backends enumerate the hardware found on this machine, and `DeviceType::Remote` every
+    /// device a remote server hosts:
     ///
     /// ```rust,ignore
     /// // Every CUDA device on this machine.
     /// let local = Device::enumerate(DeviceType::Cuda);
     ///
-    /// // Every device hosted by a remote server.
-    /// let remote = Device::enumerate(DeviceType::remote_websocket("ws://host:3000"));
-    ///
     /// // Filters combine with `|`.
-    /// let both = Device::enumerate(DeviceType::Cuda | DeviceType::remote_websocket("ws://host:3000"));
+    /// let both = Device::enumerate(DeviceType::Cuda | DeviceType::Remote(host));
     /// ```
+    ///
+    /// # Panics
+    ///
+    /// Where `RemoteHost::devices` returns an error for a `DeviceType::Remote`, and on wasm for any
+    /// `DeviceType::Remote`, which a browser can only list with `RemoteHost::devices_async`.
     pub fn enumerate(filter: impl Into<DeviceFilter>) -> Devices {
         #[allow(unused)]
         let mut devices = Vec::new();
@@ -796,33 +1015,55 @@ impl Device {
         for device_type in filter.into() {
             #[allow(unused)]
             let type_id = match device_type {
+                // The cubecl runtimes are one dispatch backend, so `DispatchDeviceId::Cube`
+                // would list every runtime's devices at once. These name the runtime the
+                // caller asked for instead. `WgpuMsl`, `Vulkan` and `WebGpu` pin wgpu to the
+                // requested graphics API; `Wgpu` leaves the API to auto-selection.
                 #[cfg(feature = "cpu")]
-                DeviceType::Cpu => DispatchDeviceId::Cpu,
+                DeviceType::Cpu => {
+                    push_cube(&mut devices, RuntimeId::Cpu);
+                    continue;
+                }
                 #[cfg(feature = "cuda")]
-                DeviceType::Cuda => DispatchDeviceId::Cuda,
+                DeviceType::Cuda => {
+                    push_cube(&mut devices, RuntimeId::Cuda);
+                    continue;
+                }
                 #[cfg(feature = "rocm")]
-                DeviceType::Rocm => DispatchDeviceId::Rocm,
+                DeviceType::Rocm => {
+                    push_cube(&mut devices, RuntimeId::Hip);
+                    continue;
+                }
                 #[cfg(feature = "wgpu")]
-                DeviceType::Wgpu => DispatchDeviceId::Wgpu,
+                DeviceType::Wgpu => {
+                    push_cube(&mut devices, RuntimeId::Wgpu);
+                    continue;
+                }
+                #[cfg(feature = "wgpu-msl")]
+                DeviceType::WgpuMsl => {
+                    push_wgpu(&mut devices, WgpuBackend::Metal);
+                    continue;
+                }
                 #[cfg(feature = "metal")]
-                DeviceType::Metal => DispatchDeviceId::Metal,
+                DeviceType::Metal => {
+                    push_cube(&mut devices, RuntimeId::Metal);
+                    continue;
+                }
                 #[cfg(feature = "vulkan")]
-                DeviceType::Vulkan => DispatchDeviceId::Vulkan,
+                DeviceType::Vulkan => {
+                    push_wgpu(&mut devices, WgpuBackend::Vulkan);
+                    continue;
+                }
                 #[cfg(feature = "webgpu")]
-                DeviceType::WebGpu => DispatchDeviceId::WebGpu,
+                DeviceType::WebGpu => {
+                    push_wgpu(&mut devices, WgpuBackend::WebGpu);
+                    continue;
+                }
                 #[cfg(feature = "flex")]
                 DeviceType::Flex => DispatchDeviceId::Flex,
-                #[cfg(feature = "ndarray")]
-                DeviceType::NdArray => DispatchDeviceId::NdArray,
-                #[cfg(feature = "tch")]
-                DeviceType::LibTorch => DispatchDeviceId::LibTorch,
-                // Remote devices are keyed by address, not a backend type id, so they take a
-                // dedicated enumeration path (connecting to the server for its device count).
-                #[cfg(feature = "remote-websocket")]
-                DeviceType::Remote(address) => {
-                    for device in Dispatch::enumerate_remote_websocket(&address) {
-                        devices.push(Device::new(device));
-                    }
+                #[cfg(feature = "remote")]
+                DeviceType::Remote(host) => {
+                    devices.extend(host.enumerate());
                     continue;
                 }
             };
@@ -836,109 +1077,187 @@ impl Device {
         Devices(devices)
     }
 
-    /// Measure peak compute and memory throughput for this device.
-    ///
-    /// Runs cubecl-std's throughput benchmarks for each [`ThroughputKey`],
-    /// returning one [`ThroughputStat`] per key (in the same order). Only
-    /// cubecl-backed devices (cuda, wgpu, ...) report measurements; other
-    /// backends return an empty vector.
+    /// What the cubecl device behind this one can do, opening it: the features, limits and
+    /// memory its runtime reports, who it is — its name, what its kernels compile for and, for a
+    /// card on this host, the card — and its compile target. What a kernel written in cubecl
+    /// selects its routines by. An autodiff device answers for the device it wraps, a remote
+    /// device with what its server's device reports, without the card: a card's ids only mean
+    /// something on the host that read them. `None` for a device on no cubecl runtime.
     #[cfg(feature = "cubecl")]
-    pub fn performance_stats(&self, keys: &[ThroughputKey]) -> Vec<ThroughputStat> {
-        self.as_dispatch()
-            .performance_stats(keys)
-            .into_iter()
-            .zip(keys.iter().copied())
-            .map(|(value, key)| ThroughputStat { key, value })
-            .collect()
+    pub fn capabilities(&self) -> Option<CubeCapabilities> {
+        self.as_dispatch().capabilities()
     }
-}
 
-/// A single peak-throughput measurement produced by [`Device::performance_stats`].
-#[cfg(feature = "cubecl")]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ThroughputStat {
-    /// The measurement key (mode + dtype) that was benchmarked.
-    pub key: ThroughputKey,
-    /// The measured throughput for that key.
-    pub value: ThroughputValue,
-}
-
-/// Short, column-friendly name for a throughput mode.
-#[cfg(feature = "cubecl")]
-fn mode_label(mode: &ThroughputMode) -> &'static str {
-    match mode {
-        ThroughputMode::ComputeDirect { .. } => "compute-direct",
-        ThroughputMode::ComputeCmma { .. } => "compute-cmma",
-        ThroughputMode::Memory => "memory",
-        ThroughputMode::MemoryRead => "memory-read",
-        ThroughputMode::MemoryWorkingSet { .. } => "memory-working-set",
-        ThroughputMode::Launch => "launch",
+    /// The hardware of the cubecl device behind this one, opening it, as its autotune tables are
+    /// named: a tune measured on one device holds for every device of the same hardware. A
+    /// sharded compute device names every member's, in member order, a remote device its
+    /// server's device's. Empty for a device on no cubecl runtime.
+    #[cfg(feature = "cubecl")]
+    pub fn hardware_identities(&self) -> Vec<String> {
+        match self.shard_members() {
+            Some(members) => members.iter().flat_map(Self::hardware_identities).collect(),
+            None => self
+                .capabilities()
+                .map(|capabilities| capabilities.hardware)
+                .into_iter()
+                .collect(),
+        }
     }
-}
 
-#[cfg(feature = "cubecl")]
-impl core::fmt::Display for ThroughputStat {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // Width/alignment flags are ignored on `ThroughputMode`/`ElemType` directly
-        // (their fmt impls don't call `f.pad`), so render them to `String`s first —
-        // `str`'s `Display` honors padding. The mode is labelled by hand rather than
-        // derived through `Debug`: its variants carry payloads that would blow out the column.
-        let mode = mode_label(&self.key.mode);
-
-        // `ThroughputKey::dtype()` reports f32 for the modes that don't compute with an
-        // element type, so blank the column there rather than print a misleading type.
-        let dtype = match self.key.mode {
-            ThroughputMode::ComputeDirect { dtype } | ThroughputMode::ComputeCmma { dtype, .. } => {
-                alloc::format!("{dtype}")
+    /// Every card this build can reach, once each, with the devices that reach it.
+    ///
+    /// A card visible to two runtimes (an NVIDIA GPU under CUDA and under Vulkan) is one entry
+    /// holding both devices, so a caller placing work on cards never puts two stages on one
+    /// card by another name. Opens every device of every runtime, so call it once and keep
+    /// the answer.
+    #[cfg(any(
+        feature = "cpu",
+        feature = "cuda",
+        feature = "rocm",
+        feature = "wgpu",
+        feature = "metal"
+    ))]
+    pub fn enumerate_physical() -> Vec<PhysicalGpu> {
+        let mut gpus: Vec<PhysicalGpu> = Vec::new();
+        for device in Dispatch::enumerate(DispatchDeviceId::Cube) {
+            let device = Device::new(device);
+            let Some(DeviceIdentity {
+                name,
+                physical: Some(physical),
+                ..
+            }) = device
+                .capabilities()
+                .map(|capabilities| capabilities.properties.identity)
+            else {
+                continue;
+            };
+            match gpus
+                .iter_mut()
+                .find(|gpu| gpu.physical.is_same_card(&physical))
+            {
+                Some(gpu) => {
+                    gpu.physical.fill_from(&physical);
+                    gpu.devices.0.push(device);
+                }
+                None => gpus.push(PhysicalGpu {
+                    physical,
+                    name,
+                    devices: Devices(vec![device]),
+                }),
             }
-            ThroughputMode::Memory
-            | ThroughputMode::MemoryRead
-            | ThroughputMode::MemoryWorkingSet { .. }
-            | ThroughputMode::Launch => alloc::string::String::new(),
-        };
-
-        let value = self.value.format(&self.key);
-
-        write!(f, "{mode:<14} {dtype:<5} {value}")
+        }
+        gpus
     }
 }
 
-/// Map our backend-agnostic [`DeviceKind`] onto cubecl's `WgpuDevice` enum.
+/// One card and every device that reaches it, from [`Device::enumerate_physical`].
+#[cfg(any(
+    feature = "cpu",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "wgpu",
+    feature = "metal"
+))]
+#[derive(Debug, Clone)]
+pub struct PhysicalGpu {
+    /// The card's PCI address, Windows LUID and vendor, from whichever of its runtimes reported
+    /// each.
+    pub physical: PhysicalDevice,
+    /// The part as the first runtime that reached it names it.
+    pub name: String,
+    /// Every device that runs on this card, one per runtime that reaches it.
+    pub devices: Devices,
+}
+
+/// Append every device of the cubecl `runtime` to `devices`, skipping any already listed.
 ///
-/// Shared by [`Device::wgpu`], [`Device::vulkan`], [`Device::metal`], and
-/// [`Device::webgpu`], which differ only in which Cargo feature gates them.
-#[cfg(feature = "wgpu")]
-fn wgpu_device(device_kind: DeviceKind) -> burn_dispatch::devices::WgpuDevice {
-    use burn_dispatch::devices::WgpuDevice;
-    match device_kind {
-        DeviceKind::DiscreteGpu(i) => WgpuDevice::DiscreteGpu(i),
-        DeviceKind::IntegratedGpu(i) => WgpuDevice::IntegratedGpu(i),
-        DeviceKind::VirtualGpu(i) => WgpuDevice::VirtualGpu(i),
-        DeviceKind::Cpu => WgpuDevice::Cpu,
-        DeviceKind::DefaultDevice => WgpuDevice::DefaultDevice,
-        DeviceKind::Existing(id) => WgpuDevice::Existing(id),
+/// A filter can name the same runtime twice (e.g. two `DeviceType::Cuda` entries),
+/// and a caller enumerating hardware should see each device once.
+#[cfg(any(
+    feature = "cpu",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "wgpu",
+    feature = "metal"
+))]
+fn push_cube(devices: &mut Vec<Device>, runtime: RuntimeId) {
+    for device in Dispatch::enumerate_cube(runtime) {
+        let device = Device::new(device);
+        if !devices.contains(&device) {
+            devices.push(device);
+        }
     }
 }
 
-#[cfg(all(feature = "wgpu", target_family = "wasm"))]
-// TODO: this is only helpful for the default graphics api and runtime options.. we'd have to expose other methods but that leaks the types
-// so we might have to introduce some wrapper types.
-async fn wgpu_init_async(device_kind: DeviceKind) -> burn_dispatch::devices::WgpuDevice {
-    use burn_dispatch::backends::wgpu::{graphics::AutoGraphicsApi, init_setup_async};
+/// Append every wgpu device on `backend`, skipping any already listed.
+#[cfg(any(feature = "wgpu-msl", feature = "vulkan", feature = "webgpu"))]
+fn push_wgpu(devices: &mut Vec<Device>, backend: WgpuBackend) {
+    push_wgpu_with(
+        devices,
+        backend,
+        burn_dispatch::devices::CubeDevice::enumerate,
+    );
+}
 
-    let device = wgpu_device(device_kind);
-    init_setup_async::<AutoGraphicsApi>(&device, Default::default()).await;
-    device
+#[cfg(any(feature = "wgpu-msl", feature = "vulkan", feature = "webgpu"))]
+fn push_wgpu_with(
+    devices: &mut Vec<Device>,
+    backend: WgpuBackend,
+    mut enumerate: impl FnMut(DeviceId) -> Vec<DeviceId>,
+) {
+    use burn_dispatch::devices::{CubeDevice, WgpuDevice, WgpuDeviceKind};
+
+    // Enumeration preserves the seed's kind and graphics API. Ask for each concrete
+    // kind on the requested API: Auto may expose different kinds or fewer adapters.
+    // DefaultDevice is an alias, and Existing devices cannot be discovered.
+    for kind in [
+        WgpuDeviceKind::DiscreteGpu(0),
+        WgpuDeviceKind::IntegratedGpu(0),
+        WgpuDeviceKind::VirtualGpu(0),
+        WgpuDeviceKind::Cpu,
+        WgpuDeviceKind::Other(0),
+    ] {
+        let seed = CubeDevice::Wgpu(WgpuDevice::new(kind).on(backend));
+        for id in enumerate(seed.to_id()) {
+            let device = Device::new(CubeDevice::from_id(id));
+            if !devices.contains(&device) {
+                devices.push(device);
+            }
+        }
+    }
+}
+
+/// Map our backend-agnostic [`DeviceKind`] onto cubecl's `WgpuDevice`, on `backend`.
+///
+/// Shared by [`Device::wgpu`], which leaves the graphics API to the runtime, and
+/// [`Device::vulkan`], [`Device::wgpu_msl`] and [`Device::webgpu`], which each pin theirs.
+#[cfg(feature = "wgpu")]
+pub(crate) fn wgpu_device(
+    device_kind: DeviceKind,
+    backend: burn_dispatch::devices::WgpuBackend,
+) -> burn_dispatch::devices::WgpuDevice {
+    use burn_dispatch::devices::{WgpuDevice, WgpuDeviceKind};
+
+    let kind = match device_kind {
+        DeviceKind::DiscreteGpu(i) => WgpuDeviceKind::DiscreteGpu(i),
+        DeviceKind::IntegratedGpu(i) => WgpuDeviceKind::IntegratedGpu(i),
+        DeviceKind::VirtualGpu(i) => WgpuDeviceKind::VirtualGpu(i),
+        DeviceKind::Cpu => WgpuDeviceKind::Cpu,
+        DeviceKind::DefaultDevice => WgpuDeviceKind::DefaultDevice,
+        DeviceKind::Existing(id) => WgpuDeviceKind::Existing(id),
+    };
+
+    WgpuDevice::new(kind).on(backend)
 }
 
 /// Represents the devices that can be used.
 ///
-/// `DeviceType` is used to filter the available device types for [`Device::enumerate`]. Most
-/// variants are fieldless and select a backend's local hardware; [`Remote`](Self::Remote)
-/// carries the network address of a `burn-remote` server whose devices should be listed.
+/// `DeviceType` is used to filter the available device types for [`Device::enumerate`]. Each
+/// variant selects a backend's hardware on this machine, except `Remote`, which selects a remote
+/// server's devices.
 ///
 /// Variants combine into a [`DeviceFilter`] with the `|` operator, so a single
-/// [`Device::enumerate`] call can span several backends and remote hosts.
+/// [`Device::enumerate`] call can span several backends and remote servers.
 #[allow(missing_docs)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceType {
@@ -950,41 +1269,29 @@ pub enum DeviceType {
     Rocm,
     #[cfg(feature = "wgpu")]
     Wgpu,
+    /// cubecl's own Metal runtime.
     #[cfg(feature = "metal")]
     Metal,
+    /// wgpu pinned to Metal, compiling MSL.
+    #[cfg(feature = "wgpu-msl")]
+    WgpuMsl,
     #[cfg(feature = "vulkan")]
     Vulkan,
     #[cfg(feature = "webgpu")]
     WebGpu,
     #[cfg(feature = "flex")]
     Flex,
-    #[cfg(feature = "ndarray")]
-    NdArray,
-    #[cfg(feature = "tch")]
-    LibTorch,
-    /// Devices hosted by the `burn-remote` server at the given address
-    /// (e.g. `"ws://host:3000"`). Unlike the other variants this is resolved at runtime by
-    /// connecting to the server, which reports how many devices it exposes.
-    #[cfg(feature = "remote-websocket")]
-    Remote(String),
-}
-
-#[cfg(feature = "remote-websocket")]
-impl DeviceType {
-    /// Filter selecting every device hosted by the `burn-remote` server at `address`
-    /// (e.g. `"ws://host:3000"`).
-    ///
-    /// Convenience for [`DeviceType::Remote`] that accepts anything string-like.
-    pub fn remote_websocket(address: impl Into<String>) -> Self {
-        DeviceType::Remote(address.into())
-    }
+    /// Every device the remote server `host` hosts, connected on first use like any listed device.
+    /// [`RemoteHost::devices`](crate::remote::RemoteHost::devices) does the same and returns an
+    /// error where `enumerate` panics.
+    #[cfg(feature = "remote")]
+    Remote(crate::remote::RemoteHost),
 }
 
 /// A set of [`DeviceType`]s passed to [`Device::enumerate`].
 ///
 /// Built from a single [`DeviceType`], a `Vec<DeviceType>`, or by combining variants with the
-/// `|` operator (`DeviceType::Cuda | DeviceType::Cpu`). Because [`DeviceType::Remote`] carries
-/// an address, this is a plain list rather than a bitset.
+/// `|` operator (`DeviceType::Cuda | DeviceType::Cpu`).
 #[derive(Debug, Clone, Default)]
 pub struct DeviceFilter(Vec<DeviceType>);
 
@@ -1120,19 +1427,33 @@ impl From<(FloatDType, IntDType)> for DeviceConfig {
 ///
 /// `Devices` dereferences to a slice of [`Device`], so it can be iterated,
 /// indexed, and passed anywhere a `&[Device]` is expected.
+#[derive(Debug, Clone)]
 pub struct Devices(Vec<Device>);
 
 impl Devices {
     /// Enables autodiff across all contained devices.
     ///
-    /// Only first-order autodiff is supported. Calling this method on a device that
-    /// already has autodiff enabled will panic.
+    /// Devices that already have autodiff enabled are left unchanged, preserving their
+    /// gradient-checkpointing strategy.
     ///
     /// See [`Device::autodiff`].
     #[cfg(feature = "autodiff")]
+    #[must_use]
     pub fn autodiff(mut self) -> Self {
         for device in &mut self.0 {
             *device = core::mem::take(device).autodiff();
+        }
+
+        self
+    }
+
+    /// Removes the autodiff association from every contained device.
+    ///
+    /// See [`Device::without_autodiff`].
+    #[must_use]
+    pub fn without_autodiff(mut self) -> Self {
+        for device in &mut self.0 {
+            *device = core::mem::take(device).without_autodiff();
         }
 
         self
@@ -1143,10 +1464,11 @@ impl Devices {
     /// This configures the dtype used when no explicit type is specified at tensor
     /// creation time.
     ///
-    /// Settings can only be initialized once per device, and must happen before any
-    /// tensor is created on the device. The first tensor operation will lock the device
-    /// to its defaults, causing subsequent initializations attempt to return
-    /// [`DeviceError::AlreadyInitialized`].
+    /// Settings can only be initialized once per device. Configure defaults before creating
+    /// tensors or initializing model parameters; tensor creation locks them, even with an explicit
+    /// dtype. Querying [`Device::settings`] does not lock them.
+    ///
+    /// Stops at the first error; devices configured before it keep their settings.
     ///
     /// See [`Device::configure`].
     pub fn configure(&mut self, config: impl Into<DeviceConfig>) -> Result<(), DeviceError> {
@@ -1164,6 +1486,12 @@ impl Devices {
 }
 
 // Loop over `&Devices` or `Devices` seamlessly
+impl FromIterator<Device> for Devices {
+    fn from_iter<I: IntoIterator<Item = Device>>(devices: I) -> Self {
+        Self(devices.into_iter().collect())
+    }
+}
+
 impl IntoIterator for Devices {
     type Item = Device;
     type IntoIter = alloc::vec::IntoIter<Device>;
@@ -1182,6 +1510,53 @@ impl core::ops::Deref for Devices {
 #[cfg(all(test, feature = "capture"))]
 mod capture_tests {
     use super::*;
+
+    #[cfg(all(feature = "flex", feature = "autodiff"))]
+    #[test]
+    #[should_panic(expected = "Cannot move a tensor to a capture device with autodiff enabled")]
+    fn capture_transfer_rejects_autodiff_context() {
+        let tensor = crate::Tensor::<1, crate::Int>::from_ints([1, 2], &Device::flex().autodiff());
+        let capture = Device::capture();
+        let _ = capture.capture_scope(|scope| {
+            let _ = tensor.to_device(&capture);
+            scope.complete([], [])
+        });
+    }
+
+    #[cfg(all(feature = "flex", feature = "autodiff"))]
+    #[test]
+    #[should_panic(expected = "Cannot move a tensor to a capture device with autodiff enabled")]
+    fn capture_float_transfer_rejects_autodiff_context() {
+        let tensor =
+            crate::Tensor::<1>::from_floats([1.0, 2.0], &Device::flex().autodiff()).require_grad();
+        let capture = Device::capture();
+        let _ = capture.capture_scope(|scope| {
+            let _ = tensor.to_device(&capture);
+            scope.complete([], [])
+        });
+    }
+
+    #[cfg(feature = "autodiff")]
+    #[test]
+    #[should_panic(expected = "Capture does not support autodiff")]
+    fn rejects_creation_on_an_autodiff_capture_device() {
+        let device = Device::capture();
+        let _ = device.capture_scope(|scope| {
+            let _ = crate::Tensor::<1>::from_floats([1.0], &device.clone().autodiff());
+            scope.complete([], [])
+        });
+    }
+
+    #[cfg(feature = "autodiff")]
+    #[test]
+    #[should_panic(expected = "Capture does not support autodiff")]
+    fn rejects_attaching_autodiff_to_a_captured_tensor() {
+        let device = Device::capture();
+        let _ = device.capture_scope(|scope| {
+            let _ = crate::Tensor::<1>::from_floats([1.0], &device).autodiff();
+            scope.complete([], [])
+        });
+    }
 
     #[test]
     fn user_facing_capture_device_supports_repeated_scopes() {
@@ -1226,11 +1601,10 @@ mod capture_tests {
 
 #[cfg(all(test, feature = "flex", feature = "autodiff"))]
 mod autodiff_move_tests {
-    use crate::{Device, Tensor};
+    use crate::{Bool, Device, GradientCheckpointingStrategy, Int, Tensor, TensorData};
 
-    // A non-tracked float tensor (e.g. a gradient) can be moved onto an autodiff device; it
-    // lands on the underlying hardware and stays non-tracked. Regression test for a panic in
-    // `float_to_device` ("Cannot move between autodiff and non-autodiff instances").
+    // A tensor without autodiff (e.g. a gradient) can be moved onto an autodiff device; it lands
+    // on the underlying hardware and stays outside autodiff.
     #[test]
     fn move_non_autodiff_float_tensor_to_autodiff_device() {
         let device = Device::default();
@@ -1239,9 +1613,187 @@ mod autodiff_move_tests {
         let t = Tensor::<2>::from_floats([[1.0, 2.0], [3.0, 4.0]], &device);
         let moved = t.to_device(&ad_device);
 
+        assert!(!moved.is_autodiff());
+        assert!(!moved.is_tracked());
         assert_eq!(
             moved.try_into_vec_as::<f32>().unwrap(),
             vec![1.0, 2.0, 3.0, 4.0]
         );
+    }
+
+    #[test]
+    fn move_autodiff_tensor_preserves_association_strategy_and_graph() {
+        let device = Device::default();
+        let ad_device = device.clone().autodiff().gradient_checkpointing();
+
+        let tensor = Tensor::<1>::from_floats([1.0, 2.0], &ad_device).require_grad();
+        let moved = tensor.clone().to_device(&device);
+
+        assert!(moved.is_autodiff());
+        assert!(moved.is_tracked());
+        // The transfer is a differentiable operation, so its result is a derived tensor whose own
+        // gradient isn't retained by default.
+        assert!(!moved.is_require_grad());
+        assert_eq!(
+            moved.gradient_checkpointing_strategy(),
+            Some(GradientCheckpointingStrategy::Balanced)
+        );
+
+        let grads = moved.sum().backward();
+        tensor
+            .grad(&grads)
+            .expect("the transfer should preserve the graph")
+            .into_data()
+            .assert_eq(&TensorData::from([1.0f32, 1.0]), true);
+    }
+
+    #[test]
+    fn move_non_float_tensors_preserves_context() {
+        let device = Device::default();
+        let ad_device = device.clone().autodiff().gradient_checkpointing();
+
+        let plain_int = Tensor::<1, Int>::from_ints([1, 2], &device).to_device(&ad_device);
+        assert!(!plain_int.is_autodiff());
+
+        let autodiff_bool =
+            Tensor::<1, Bool>::from_bool([true, false], &ad_device).to_device(&device);
+        assert!(autodiff_bool.is_autodiff());
+        assert_eq!(
+            autodiff_bool.gradient_checkpointing_strategy(),
+            Some(GradientCheckpointingStrategy::Balanced)
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Gradient checkpointing requires autodiff; use Device::autodiff().gradient_checkpointing()"
+    )]
+    fn gradient_checkpointing_requires_autodiff() {
+        let _ = Device::default().gradient_checkpointing();
+    }
+}
+
+#[cfg(all(test, feature = "cuda", feature = "wgpu"))]
+mod tests {
+    use super::*;
+
+    /// `cargo test -p burn-tensor --features cuda,wgpu a_card_reached_by_two_runtimes -- --ignored`
+    #[test]
+    #[ignore = "needs an NVIDIA card reachable through CUDA and Vulkan"]
+    fn a_card_reached_by_two_runtimes_is_listed_once() {
+        let gpus = Device::enumerate_physical();
+        let nvidia: Vec<_> = gpus
+            .iter()
+            .filter(|gpu| gpu.physical.vendor == Some(PciVendor::Nvidia))
+            .collect();
+        assert!(!nvidia.is_empty(), "no NVIDIA card in {gpus:?}");
+        for gpu in &nvidia {
+            assert!(
+                gpu.physical.pci_address.is_some(),
+                "{} has no PCI address",
+                gpu.name
+            );
+            assert!(
+                gpu.devices.len() >= 2,
+                "{} is reached by {:?} only",
+                gpu.name,
+                gpu.devices
+            );
+        }
+        for (i, gpu) in gpus.iter().enumerate() {
+            for other in &gpus[i + 1..] {
+                assert!(
+                    !gpu.physical.is_same_card(&other.physical),
+                    "one card listed twice: {gpu:?} and {other:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    any(feature = "wgpu-msl", feature = "vulkan", feature = "webgpu")
+))]
+mod enumerate_wgpu_tests {
+    use super::*;
+    use burn_dispatch::devices::{CubeDevice, WgpuDevice, WgpuDeviceKind};
+
+    fn cube_device(kind: WgpuDeviceKind, backend: WgpuBackend) -> CubeDevice {
+        CubeDevice::Wgpu(WgpuDevice::new(kind).on(backend))
+    }
+
+    #[test]
+    fn enumerate_requested_api_independently_of_auto() {
+        for backend in [WgpuBackend::Metal, WgpuBackend::Vulkan, WgpuBackend::WebGpu] {
+            // An existing Auto device must not limit discovery on the requested API
+            // or be deduplicated with a device pinned to that API.
+            let auto = cube_device(WgpuDeviceKind::DiscreteGpu(0), WgpuBackend::Auto);
+            let expected = [
+                WgpuDeviceKind::DiscreteGpu(0),
+                WgpuDeviceKind::DiscreteGpu(1),
+                WgpuDeviceKind::IntegratedGpu(0),
+                WgpuDeviceKind::VirtualGpu(0),
+                WgpuDeviceKind::Cpu,
+                WgpuDeviceKind::Other(0),
+            ]
+            .map(|kind| cube_device(kind, backend));
+            let enumerate = |seed: DeviceId| {
+                let CubeDevice::Wgpu(seed_device) = CubeDevice::from_id(seed) else {
+                    panic!("expected a wgpu seed");
+                };
+                assert_eq!(seed_device.backend, backend);
+                expected
+                    .iter()
+                    .filter(|device| device.to_id().type_id == seed.type_id)
+                    .map(CubeDevice::to_id)
+                    .collect()
+            };
+
+            let mut devices = vec![Device::new(auto.clone())];
+            push_wgpu_with(&mut devices, backend, enumerate);
+            let expected_devices: Vec<_> = core::iter::once(&auto)
+                .chain(expected.iter())
+                .cloned()
+                .map(Device::new)
+                .collect();
+            assert_eq!(devices, expected_devices);
+
+            push_wgpu_with(&mut devices, backend, enumerate);
+            assert_eq!(
+                devices, expected_devices,
+                "repeated filters must not duplicate devices"
+            );
+        }
+    }
+
+    #[test]
+    fn enumerate_unavailable_api_is_empty() {
+        let mut devices = Vec::new();
+        push_wgpu_with(&mut devices, WgpuBackend::Vulkan, |_| Vec::new());
+        assert!(devices.is_empty());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn enumerate_pins_the_graphics_api() {
+        let cases = [
+            #[cfg(feature = "wgpu-msl")]
+            (DeviceType::WgpuMsl, WgpuBackend::Metal),
+            #[cfg(feature = "vulkan")]
+            (DeviceType::Vulkan, WgpuBackend::Vulkan),
+            #[cfg(feature = "webgpu")]
+            (DeviceType::WebGpu, WgpuBackend::WebGpu),
+        ];
+        for (device_type, backend) in cases {
+            for device in Device::enumerate(device_type).iter() {
+                match device.as_dispatch() {
+                    DispatchDevice::Cube(CubeDevice::Wgpu(wgpu)) => {
+                        assert_eq!(wgpu.backend, backend);
+                    }
+                    other => panic!("expected a wgpu device, got {other:?}"),
+                }
+            }
+        }
     }
 }

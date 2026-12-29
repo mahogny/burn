@@ -93,6 +93,7 @@ pub mod attention;
 pub mod binary;
 mod bool;
 pub mod cat;
+mod collective;
 pub mod comparison;
 #[macro_use]
 mod conv_common;
@@ -101,6 +102,7 @@ pub mod conv_transpose;
 pub mod cumulative;
 pub mod deform_conv;
 pub mod expand;
+#[cfg(feature = "fft")]
 pub mod fft;
 pub mod flip;
 mod float;
@@ -120,4 +122,3 @@ pub mod sort;
 mod transaction;
 pub mod unary;
 pub mod unfold;
-pub(crate) mod vec_math;

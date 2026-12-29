@@ -1,10 +1,14 @@
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use burn_backend::Backend;
 use burn_backend::{
     AutodiffBackend, Distribution, Scalar, TensorData, TensorMetadata,
-    ops::{IntTensorOps, TransactionPrimitive},
+    distributed::ReduceOperation,
+    ops::{CollectiveOps, IntTensorOps, ReadFuture, TransactionPrimitive},
 };
 use burn_dispatch::Dispatch;
-use burn_std::{DType, ExecutionError, IndexingUpdateOp, Shape, Slice};
+use burn_std::{DType, IndexingUpdateOp, IntDType, PadMode, Shape, Slice};
+use core::pin::Pin;
 
 use crate::{
     Device, Int,
@@ -156,8 +160,8 @@ impl BasicOps for Int {
         BridgeTensor::int(Dispatch::int_to_device(tensor.into(), device.as_dispatch()))
     }
 
-    async fn into_data_async(tensor: BridgeTensor) -> Result<TensorData, ExecutionError> {
-        Dispatch::int_into_data(tensor.into()).await
+    fn into_data_async(tensor: BridgeTensor) -> Pin<Box<dyn ReadFuture<TensorData>>> {
+        Dispatch::int_into_data(tensor.into())
     }
 
     fn from_data(data: TensorData, device: &Device, dtype: DType) -> BridgeTensor {
@@ -233,9 +237,39 @@ impl BasicOps for Int {
     fn unfold(tensor: BridgeTensor, dim: usize, size: usize, step: usize) -> BridgeTensor {
         BridgeTensor::int(Dispatch::int_unfold(tensor.into(), dim, size, step))
     }
+
+    fn all_gather(tensors: Vec<BridgeTensor>, dim: usize) -> Vec<BridgeTensor> {
+        BridgeTensor::ints(Dispatch::int_all_gather(
+            BridgeTensor::into_dispatch_vec(tensors),
+            dim,
+        ))
+    }
+
+    fn all_to_all(
+        tensors: Vec<BridgeTensor>,
+        split_dim: usize,
+        concat_dim: usize,
+    ) -> Vec<BridgeTensor> {
+        BridgeTensor::ints(Dispatch::int_all_to_all(
+            BridgeTensor::into_dispatch_vec(tensors),
+            split_dim,
+            concat_dim,
+        ))
+    }
+
+    fn broadcast(tensor: BridgeTensor, devices: &[Device]) -> Vec<BridgeTensor> {
+        BridgeTensor::ints(Dispatch::int_broadcast(
+            tensor.into(),
+            &Device::as_dispatch_vec(devices),
+        ))
+    }
 }
 
 impl Numeric for Int {
+    fn pad(tensor: BridgeTensor, padding: &[(usize, usize)], mode: PadMode) -> BridgeTensor {
+        BridgeTensor::int(Dispatch::int_pad(tensor.into(), padding, mode))
+    }
+
     fn add(lhs: BridgeTensor, rhs: BridgeTensor) -> BridgeTensor {
         BridgeTensor::int(Dispatch::int_add(lhs.into(), rhs.into()))
     }
@@ -276,6 +310,11 @@ impl Numeric for Int {
 
     fn sum_dim(tensor: BridgeTensor, dim: usize) -> BridgeTensor {
         BridgeTensor::int(Dispatch::int_sum_dim(tensor.into(), dim))
+    }
+
+    fn sum_dims(tensor: BridgeTensor, dims: &[usize]) -> BridgeTensor {
+        dims.iter()
+            .fold(tensor, |tensor, &dim| Self::sum_dim(tensor, dim))
     }
 
     fn prod(tensor: BridgeTensor) -> BridgeTensor {
@@ -332,6 +371,7 @@ impl Numeric for Int {
             distribution,
             device.as_dispatch(),
             dtype.into(),
+            Dispatch::next_random_key(device.as_dispatch()),
         ))
     }
 
@@ -349,6 +389,25 @@ impl Numeric for Int {
     fn matmul(lhs: BridgeTensor, rhs: BridgeTensor) -> BridgeTensor {
         BridgeTensor::int(Dispatch::int_matmul(lhs.into(), rhs.into()))
     }
+
+    fn all_reduce(tensors: Vec<BridgeTensor>, op: ReduceOperation) -> Vec<BridgeTensor> {
+        BridgeTensor::ints(Dispatch::int_all_reduce(
+            BridgeTensor::into_dispatch_vec(tensors),
+            op,
+        ))
+    }
+
+    fn reduce_scatter(
+        tensors: Vec<BridgeTensor>,
+        dim: usize,
+        op: ReduceOperation,
+    ) -> Vec<BridgeTensor> {
+        BridgeTensor::ints(Dispatch::int_reduce_scatter(
+            BridgeTensor::into_dispatch_vec(tensors),
+            dim,
+            op,
+        ))
+    }
 }
 
 impl Ordered for Int {
@@ -360,13 +419,25 @@ impl Ordered for Int {
         tensor: BridgeTensor,
         dim: usize,
         descending: bool,
+        indices_dtype: IntDType,
     ) -> (BridgeTensor, BridgeTensor) {
-        let (values, indices) = Dispatch::int_sort_with_indices(tensor.into(), dim, descending);
+        let (values, indices) =
+            Dispatch::int_sort_with_indices(tensor.into(), dim, descending, indices_dtype);
         (BridgeTensor::int(values), BridgeTensor::int(indices))
     }
 
-    fn argsort(tensor: BridgeTensor, dim: usize, descending: bool) -> BridgeTensor {
-        BridgeTensor::int(Dispatch::int_argsort(tensor.into(), dim, descending))
+    fn argsort(
+        tensor: BridgeTensor,
+        dim: usize,
+        descending: bool,
+        indices_dtype: IntDType,
+    ) -> BridgeTensor {
+        BridgeTensor::int(Dispatch::int_argsort(
+            tensor.into(),
+            dim,
+            descending,
+            indices_dtype,
+        ))
     }
 
     fn cummin(tensor: BridgeTensor, dim: usize) -> BridgeTensor {
@@ -429,12 +500,17 @@ impl Ordered for Int {
         BridgeTensor::bool(Dispatch::int_lower_equal_elem(lhs.into(), rhs, bool_dtype))
     }
 
-    fn argmax(tensor: BridgeTensor, dim: usize) -> BridgeTensor {
-        BridgeTensor::int(Dispatch::int_argmax(tensor.into(), dim))
+    fn argmax(tensor: BridgeTensor, dim: usize, indices_dtype: IntDType) -> BridgeTensor {
+        BridgeTensor::int(Dispatch::int_argmax(tensor.into(), dim, indices_dtype))
     }
 
-    fn argtopk(tensor: BridgeTensor, dim: usize, k: usize) -> BridgeTensor {
-        BridgeTensor::int(Dispatch::int_argtopk(tensor.into(), dim, k))
+    fn argtopk(
+        tensor: BridgeTensor,
+        dim: usize,
+        k: usize,
+        indices_dtype: IntDType,
+    ) -> BridgeTensor {
+        BridgeTensor::int(Dispatch::int_argtopk(tensor.into(), dim, k, indices_dtype))
     }
 
     fn topk(tensor: BridgeTensor, dim: usize, k: usize) -> BridgeTensor {
@@ -445,13 +521,15 @@ impl Ordered for Int {
         tensor: BridgeTensor,
         dim: usize,
         k: usize,
+        indices_dtype: IntDType,
     ) -> (BridgeTensor, BridgeTensor) {
-        let (values, indices) = Dispatch::int_topk_with_indices(tensor.into(), dim, k);
+        let (values, indices) =
+            Dispatch::int_topk_with_indices(tensor.into(), dim, k, indices_dtype);
         (BridgeTensor::int(values), BridgeTensor::int(indices))
     }
 
-    fn argmin(tensor: BridgeTensor, dim: usize) -> BridgeTensor {
-        BridgeTensor::int(Dispatch::int_argmin(tensor.into(), dim))
+    fn argmin(tensor: BridgeTensor, dim: usize, indices_dtype: IntDType) -> BridgeTensor {
+        BridgeTensor::int(Dispatch::int_argmin(tensor.into(), dim, indices_dtype))
     }
 
     fn max(tensor: BridgeTensor) -> BridgeTensor {
@@ -462,8 +540,13 @@ impl Ordered for Int {
         BridgeTensor::int(Dispatch::int_max_dim(tensor.into(), dim))
     }
 
-    fn max_dim_with_indices(tensor: BridgeTensor, dim: usize) -> (BridgeTensor, BridgeTensor) {
-        let (values, indices) = Dispatch::int_max_dim_with_indices(tensor.into(), dim);
+    fn max_dim_with_indices(
+        tensor: BridgeTensor,
+        dim: usize,
+        indices_dtype: IntDType,
+    ) -> (BridgeTensor, BridgeTensor) {
+        let (values, indices) =
+            Dispatch::int_max_dim_with_indices(tensor.into(), dim, indices_dtype);
         (BridgeTensor::int(values), BridgeTensor::int(indices))
     }
 
@@ -483,8 +566,13 @@ impl Ordered for Int {
         BridgeTensor::int(Dispatch::int_min_dim(tensor.into(), dim))
     }
 
-    fn min_dim_with_indices(tensor: BridgeTensor, dim: usize) -> (BridgeTensor, BridgeTensor) {
-        let (values, indices) = Dispatch::int_min_dim_with_indices(tensor.into(), dim);
+    fn min_dim_with_indices(
+        tensor: BridgeTensor,
+        dim: usize,
+        indices_dtype: IntDType,
+    ) -> (BridgeTensor, BridgeTensor) {
+        let (values, indices) =
+            Dispatch::int_min_dim_with_indices(tensor.into(), dim, indices_dtype);
         (BridgeTensor::int(values), BridgeTensor::int(indices))
     }
 

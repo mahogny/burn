@@ -7,7 +7,7 @@ edition.workspace = true
 keywords = ["deep-learning", "machine-learning", "gpu", "cuda"]
 license.workspace = true
 name = "burn-cuda"
-readme.workspace = true
+readme = "README.md"
 repository = "https://github.com/tracel-ai/burn/tree/main/crates/burn-cuda"
 version.workspace = true
 
@@ -18,20 +18,15 @@ workspace = true
 default = ["std", "fusion", "autotune", "burn-cubecl/default", "cubecl/default"]
 doc = ["burn-cubecl/doc"]
 std = ["burn-cubecl/std", "cubecl/std"]
-tracing = [
-    "burn-backend/tracing",
-    "burn-cubecl/tracing",
-    "burn-fusion?/tracing",
-    "cubecl/tracing",
-]
 
 fusion = ["burn-fusion", "burn-cubecl/fusion"]
+persistence = ["burn-cubecl/persistence"]
 autotune = ["burn-cubecl/autotune"]
 autotune-checks = ["burn-cubecl/autotune-checks"]
 
 [dependencies]
 burn-fusion = { workspace = true, optional = true, features = ["default"] }
-burn-cubecl = { workspace = true }
+burn-cubecl = { workspace = true, features = ["cuda"] }
 burn-backend = { workspace = true, features = [
     "cubecl-cuda",
 ] }

@@ -67,7 +67,7 @@ To convert an _existing_ tensor to another element type, use
 let x_f64 = x.cast(FloatDType::F64); // convert the f32 tensor above to f64
 ```
 
-Burn Tensors are defined by the number of dimensions D in its declaration as opposed to its shape.
+Burn Tensors are defined by the number of dimensions D in their declaration as opposed to their shape.
 The actual shape of the tensor is inferred from its initialization. For example, a Tensor of size
 (5,) is initialized as below:
 
@@ -87,12 +87,12 @@ let tensor_1 = Tensor::<1>::from_floats(floats, &device);
 ### Initialization
 
 Burn Tensors are primarily initialized using the `from_data()` method which takes the `TensorData`
-struct as input. The `TensorData` struct has two public fields: `shape` and `dtype`. The `value`,
-now stored as bytes, is private but can be accessed via any of the following methods: `as_slice`,
-`as_mut_slice`, `to_vec` and `iter`. To retrieve the data from a tensor, the method `.to_data()`
-should be employed when intending to reuse the tensor afterward. Alternatively, `.into_data()` is
-recommended for one-time use. Let's look at a couple of examples for initializing a tensor from
-different inputs.
+struct as input. The `TensorData` fields are private: `shape()` and `dtype()` return the shape and
+data type, and the values, stored as bytes, can be accessed via any of the following methods:
+`as_slice`, `as_mut_slice`, `try_to_vec`, `try_to_vec_as` and `iter`. To retrieve the data from a
+tensor, the method `.to_data()` should be employed when intending to reuse the tensor afterward.
+Alternatively, `.into_data()` is recommended for one-time use. Let's look at a couple of examples
+for initializing a tensor from different inputs.
 
 ```rust, ignore
 
@@ -127,6 +127,9 @@ let data  = TensorData::from([bmi.age as f32, bmi.height as f32, bmi.weight]);
 let tensor_5 = Tensor::<1>::from_data(data, &device);
 
 ```
+
+Reading a tensor's data is also where a failed computation surfaces. `into_data()` and `to_data()`
+panic in that case; use `try_into_data()` or `try_to_data()` to handle the `ExecutionError` instead.
 
 ## Ownership and Cloning
 
@@ -165,9 +168,26 @@ println!("{}", input.to_data());// Success: [0.0, 0.33333334, 0.6666667, 1.0]
 We don't need to be worried about memory overhead because with cloning, the tensor's buffer isn't
 copied, and only a reference to it is increased. This makes it possible to determine exactly how
 many times a tensor is used, which is very convenient for reusing tensor buffers or even fusing
-operations into a single kernel ([burn-fusion](https://burn.dev/docs/burn_fusion/index.htmls)). For
+operations into a single kernel ([burn-fusion](https://docs.rs/burn-fusion/latest/burn_fusion/)). For
 that reason, we don't provide explicit inplace operations. If a tensor is used only one time,
 inplace operations will always be used when available.
+
+## Shape Assertions
+
+The rank of a tensor is checked by the type system, and `let [b, t, c] = x.dims();` names its axes.
+To check the size of each axis, use the shape macros from the prelude:
+
+```rust, ignore
+let [batch_size, seq_length, _] = x.dims();
+assert_shape!(x, [_, _, 80]);
+assert_shape!(y, [batch_size, seq_length, 256]);
+assert_shape!(flat, [batch_size * seq_length, 256]);
+assert_shape!(w, [.., 256]); // any rank, last axis checked
+debug_assert_shape!(z, [batch_size, _, 256]);
+```
+
+See [Forward Contract](./module.md#forward-contract) for the slot syntax and guidance on which macro
+to use where.
 
 ## Tensor Operations
 
@@ -176,6 +196,11 @@ them useful only for data preprocessing or inference-only model implementations.
 focus more on _what_ the model should do, rather than on _how_ to do it. We take the responsibility
 of making your code run as fast as possible during training as well as inference. The same
 principles apply to broadcasting; all operations support broadcasting unless specified otherwise.
+
+`Tensor::matmul` and elementwise operations such as tensor addition and multiplication take two
+tensors of the same rank. For example, `matmul` broadcasts the batch dimensions of `[2, 1, M, K]`
+and `[1, 4, K, N]` to give a result of shape `[2, 4, M, N]`. To multiply a single `[M, K]` matrix
+by a `[B, K, N]` batch, use `matrix.unsqueeze::<3>()` to give the matrix shape `[1, M, K]`.
 
 Here, we provide a list of all supported operations along with their PyTorch equivalents. Note that
 for the sake of simplicity, we ignore type signatures. For more details, refer to the
@@ -189,7 +214,7 @@ Those operations are available for all tensor kinds: `Int`, `Float`, and `Bool`.
 | ---------------------------------------------------- | ------------------------------------------------------------------------- |
 | `Tensor::cat(tensors, dim)`                          | `torch.cat(tensors, dim)`                                                 |
 | `Tensor::empty(shape, options)`                      | `torch.empty(shape, device=device, dtype=dtype)`                          |
-| `tensor::empty_like()`                               | `tensor.empty_like(tensor)`                                               |
+| `tensor.empty_like()`                                | `torch.empty_like(tensor)`                                                |
 | `Tensor::from_primitive(primitive)`                  | N/A                                                                       |
 | `Tensor::stack(tensors, dim)`                        | `torch.stack(tensors, dim)`                                               |
 | `tensor.all()`                                       | `tensor.all()`                                                            |
@@ -210,9 +235,10 @@ Those operations are available for all tensor kinds: `Int`, `Float`, and `Bool`.
 | `tensor.full_like(fill_value)`                       | `torch.full_like(tensor, fill_value)`                                     |
 | `tensor.gather(dim, indices)`                        | `torch.gather(tensor, dim, indices)`                                      |
 | `tensor.into_data()`                                 | N/A                                                                       |
-| `tensor.into_primitive()`                            | N/A                                                                       |
+| `tensor.try_into_primitive()`                        | N/A                                                                       |
 | `tensor.into_scalar()`                               | `tensor.item()`                                                           |
 | `tensor.mask_fill(mask, value)`                      | `tensor.masked_fill(mask, value)`                                         |
+| `tensor.mask_scatter(mask, source)`                  | `tensor.masked_scatter(mask, source)`                                     |
 | `tensor.mask_select(mask)`                           | `tensor.masked_select(mask)`                                              |
 | `tensor.mask_where(mask, value_tensor)`              | `torch.where(mask, value_tensor, tensor)`                                 |
 | `tensor.movedim(src, dst)`                           | `tensor.movedim(src, dst)`                                                |
@@ -254,6 +280,11 @@ Those operations are available for all tensor kinds: `Int`, `Float`, and `Bool`.
 | `Tensor::ones(shape, options)`                       | `torch.ones(shape, device=device, dtype=dtype)`                           |
 | `Tensor::zeros(shape, options)`                      | `torch.zeros(shape, device=device, dtype=dtype)`                          |
 
+`mask_scatter` writes consecutive values from a 1D source into the true positions of the mask in
+row-major order. Burn requires the mask to have the same shape as the input and exactly one source
+value per true position. Like `mask_select`, it synchronizes with the device and may read the entire
+mask back to the host. Use `mask_scatter_async` when the device cannot be read synchronously.
+
 ### Numeric Operations
 
 Those operations are available for numeric tensor kinds: `Float` and `Int`.
@@ -263,7 +294,6 @@ Those operations are available for numeric tensor kinds: `Float` and `Int`.
 | `tensor.abs()`                                                  | `torch.abs(tensor)`                           |
 | `tensor.add(other)` or `tensor + other`                         | `tensor + other`                              |
 | `tensor.add_scalar(scalar)` or `tensor + scalar`                | `tensor + scalar`                             |
-| `tensor.all_close(other, atol, rtol)`                           | `torch.allclose(tensor, other, atol, rtol)`   |
 | `tensor.argmax(dim)`                                            | `tensor.argmax(dim)`                          |
 | `tensor.argmin(dim)`                                            | `tensor.argmin(dim)`                          |
 | `tensor.argsort(dim)`                                           | `tensor.argsort(dim)`                         |
@@ -343,6 +373,7 @@ Those operations are only available for `Float` tensors.
 | -------------------------------------------- | ------------------------------------------ |
 | `tensor.acos()`                              | `tensor.acos()`                            |
 | `tensor.acosh()`                             | `tensor.acosh()`                           |
+| `tensor.all_close(other, Some(rtol), Some(atol))` | `torch.allclose(tensor, other, rtol=rtol, atol=atol)` |
 | `tensor.asin()`                              | `tensor.asin()`                            |
 | `tensor.asinh()`                             | `tensor.asinh()`                           |
 | `tensor.atan()`                              | `tensor.atan()`                            |
@@ -362,18 +393,23 @@ Those operations are only available for `Float` tensors.
 | `tensor.fmod_scalar(scalar)`                 | `tensor.fmod(scalar)`                      |
 | `tensor.from_floats(floats, device)`         | N/A                                        |
 | `tensor.int()`                               | Similar to `tensor.to(torch.long)`         |
-| `tensor.is_close(other, atol, rtol)`         | `torch.isclose(tensor, other, atol, rtol)` |
+| `tensor.is_close(other, Some(rtol), Some(atol))` | `torch.isclose(tensor, other, rtol=rtol, atol=atol)` |
 | `tensor.is_finite()`                         | `torch.isfinite(tensor)`                   |
 | `tensor.is_inf()`                            | `torch.isinf(tensor)`                      |
 | `tensor.is_nan()`                            | `torch.isnan(tensor)`                      |
 | `tensor.log()`                               | `tensor.log()`                             |
 | `tensor.log1p()`                             | `tensor.log1p()`                           |
 | `tensor.matmul(other)`                       | `tensor.matmul(other)`                     |
+| `tensor.nan_max()`                           | N/A                                        |
+| `tensor.nan_max_dim(dim)`                    | N/A                                        |
+| `tensor.nan_min()`                           | N/A                                        |
+| `tensor.nan_min_dim(dim)`                    | N/A                                        |
 | `tensor.rad2deg()`                           | `torch.rad2deg()`                          |
 | `tensor.random(shape, distribution, device)` | N/A                                        |
 | `tensor.random_like(distribution)`           | `torch.rand_like()` only uniform           |
 | `tensor.recip()` or `1.0 / tensor`           | `tensor.reciprocal()` or `1.0 / tensor`    |
 | `tensor.round()`                             | `tensor.round()`                           |
+| `tensor.round_to(decimals)`                  | `torch.round(tensor, decimals=decimals)`   |
 | `tensor.sin()`                               | `tensor.sin()`                             |
 | `tensor.sinh()`                              | `tensor.sinh()`                            |
 | `tensor.square()`                            | `tensor.square()`                          |
@@ -439,6 +475,70 @@ strategies.
 | `tensor.quantize(scheme, qparams)` | N/A                |
 | `tensor.dequantize()`              | N/A                |
 
+## Einstein Summation
+
+Use `einsum!` to express tensor contractions with an equation. Each letter names an input axis;
+commas separate operands, and `->` lists the output axes in order. Values are multiplied along
+matching labels and summed over labels omitted from the output. For example, `"ij,jk->ik"`
+multiplies two matrices and sums over `j`.
+
+| Equation               | Operation                                             |
+| ---------------------- | ----------------------------------------------------- |
+| `"ij,jk->ik"`          | Matrix multiplication                                 |
+| `"ij->ji"`             | Transpose                                             |
+| `"ii->i"`              | Extract a diagonal                                    |
+| `"ii->"`               | Trace (sum of the diagonal)                           |
+| `"i,i->"`              | Dot product                                           |
+| `"...ij,...jk->...ik"` | Matrix multiplication with broadcast batch dimensions |
+
+```rust,ignore
+use burn::tensor::{Tensor, einsum};
+
+// Queries: [batch, queries, channels]; features: [batch, channels, height, width].
+// Sum over channels to produce [batch, queries, height, width].
+let masks = einsum!("bqc,bchw->bqhw", &queries, &features);
+
+// Runtime equations accept operands of different ranks through `.into()`.
+let equation = "ij,j->i";
+let output = Tensor::<1>::einsum(equation, [matrix.into(), vector.into()]);
+```
+
+The macro checks the equation, operand count, and statically determined ranks at compile time.
+Shapes and broadcasting are checked at runtime.
+
+### Broadcasting and diagonals
+
+Matching labels across operands must have equal sizes or a size of one, which broadcasts to the
+other size. Repeated labels within a single operand extract a diagonal and require equal axis sizes;
+singleton broadcasting does not apply there.
+
+An ellipsis (`...`) matches zero or more axes. Ellipsis dimensions broadcast from the right:
+`"...ij,...jk->...ik"` can multiply shapes `[2, 3, 4]` and `[4, 5]` to produce `[2, 3, 5]`. Supply
+the result type when an output ellipsis has unknown width:
+
+```rust,ignore
+let result: Tensor<3> = einsum!("...ij,...jk->...ik", batches, matrix);
+```
+
+Omitting `...` from an explicit output sums over its dimensions. With no `->`, the output contains
+the ellipsis first, followed by labels occurring exactly once across all inputs, sorted `A-Z`, then
+`a-z`. Each axis label is a single letter from `a-z` or `A-Z`. Uppercase and lowercase letters are
+distinct labels.
+
+### Types and limitations
+
+Float and Int operands must share their kind, dtype, and device. Scalar results have shape `[1]`; an
+empty input subscript also accepts a tensor of shape `[1]`. Quantized operands are unsupported.
+Operands are contracted from left to right using existing tensor operations, so floating-point
+contractions support autodiff. The implementation does not search for an optimized contraction
+order.
+
+Run the matrix multiplication, mask prediction, and gradient demo from the repository:
+
+```sh
+cargo run -p burn-tensor --example einsum --features flex,autodiff
+```
+
 ## Activation Functions
 
 | Burn API                                          | PyTorch Equivalent                                  |
@@ -495,6 +595,8 @@ strategies.
 | `linalg::lp_norm(tensor, p, dim)`                  | _No direct equivalent_                              |
 | `linalg::lu(tensor)`                               | `torch.linalg.lu(tensor)`                           |
 | `linalg::qr(tensor)`                               | `torch.linalg.qr(tensor)`                           |
+| `linalg::solve(a, b)`                              | `torch.linalg.solve(a, b)`                          |
+| `linalg::svd(tensor, sweeps)`                      | `torch.linalg.svd(tensor)`                          |
 | `linalg::matvec(matrix, vector)`                   | `torch.matmul(matrix, vector)` / `@` operator       |
 | `linalg::max_abs_norm(tensor, dim)`                | _No direct equivalent_                              |
 | `linalg::min_abs_norm(tensor, dim)`                | _No direct equivalent_                              |
@@ -506,16 +608,26 @@ strategies.
 
 ## Signal Processing Functions
 
-Signal-processing helpers live in `burn::tensor::signal` and operate on real-valued float tensors.
-FFT length `n` (and `n_fft` in STFT) must currently be a power of two: when `n` is `Some(size)`, the
-input is truncated or zero-padded to `size` and the output has `size / 2 + 1` frequency bins.
-Non-power-of-two sizes panic at the public API boundary; general arbitrary-size DFT support
-(Bluestein's algorithm) is a tracked follow-up.
+Signal-processing helpers live in the `burn-signal` extension crate and operate on real-valued
+float tensors. Enable Burn's optional `signal` feature to use `burn::signal`; the compatibility
+path `burn::tensor::signal` exports the same functions. The direct `burn_tensor::signal` and
+`burn_core::tensor::signal` paths have been removed.
+
+FFT operations use the `SignalOps` backend extension. Windows and STFT/ISTFT
+compose tensor operations. Enable `autodiff` to differentiate through FFTs. Remote servers and
+captured-graph interpreters must register `burn_signal::register_fft_ops` in their custom-operation
+registry (with the `router` feature enabled).
+
+FFT length `n` (and `n_fft` in STFT) can be any size: when `n` is `Some(size)`, the input is
+truncated or zero-padded to `size` and the output has `size / 2 + 1` frequency bins. Power-of-two
+sizes use the backend's radix-2 FFT, while other sizes fall back to Bluestein's chirp-z algorithm.
 
 | Burn API                                              | PyTorch Equivalent                                                                |
 | ----------------------------------------------------- | --------------------------------------------------------------------------------- |
 | `signal::rfft(tensor, dim, n)`                        | `torch.fft.rfft(tensor, n, dim)`                                                  |
 | `signal::irfft(re, im, dim, n)`                       | `torch.fft.irfft(complex, n, dim)`                                                |
+| `signal::cfft(re, im, dim, n)`                        | `torch.fft.fft(complex, n, dim)`                                                 |
+| `signal::ifft(re, im, dim, n)`                        | `torch.fft.ifft(complex, n, dim)`                                                |
 | `signal::stft(signal, window, options)`               | `torch.stft(signal, n_fft, hop_length, win_length, window, center)`               |
 | `signal::istft(stft_matrix, window, length, options)` | `torch.istft(stft_matrix, n_fft, hop_length, win_length, window, center, length)` |
 | `signal::blackman_window(size, periodic, options)`    | `torch.blackman_window(size, periodic)`                                           |
@@ -525,7 +637,7 @@ Non-power-of-two sizes panic at the public API boundary; general arbitrary-size 
 `stft` and `istft` share a `StftOptions` struct with fields `n_fft`, `hop_length`, `win_length`,
 `center`, and `onesided`. Use `StftOptions::new(n_fft)` for PyTorch-style defaults
 (`hop_length = n_fft / 4`, `win_length = None`, `center = true`, `onesided = true`). The option set
-is validated on entry to both `stft` and `istft`; `n_fft` must be a power of two and
+is validated on entry to both `stft` and `istft`; `n_fft` can be any size and
 `hop_length <= effective_win_length` (the COLA prerequisite for invertibility).
 
 ## Displaying Tensor Details
@@ -615,10 +727,9 @@ Options:
   Here's an example of how to use `check_closeness`:
 
   ```rust, ignore
-  use burn::tensor::{check_closeness, Tensor};
-  type B = burn::backend::Flex;
+  use burn::tensor::{check_closeness, Device, Tensor};
 
-  let device = Default::default();
+  let device = Device::flex();
   let tensor1 = Tensor::<1>::from_floats(
       [1.0, 2.0, 3.0, 4.0, 5.0, 6.001, 7.002, 8.003, 9.004, 10.1],
       &device,

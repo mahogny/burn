@@ -1,37 +1,32 @@
 use super::{expand, numeric, permute, unfold};
 use crate::CubeBackend;
-use crate::CubeRuntime;
+use crate::CubeDevice;
 use crate::kernel::matmul::{MatmulStrategy, matmul};
 use crate::kernel::prng::{random_bernoulli, random_normal, random_uniform};
 use crate::kernel::unary_basic::BasicFloatUnaryKind;
 use crate::kernel::{
     self, FloatUnaryOp, FloatUnaryOpFamily, launch_unary_float, reduce, unary_basic,
 };
+use burn_backend::RandomKey;
 use burn_backend::cubecl::dtype_to_storage_type;
 use burn_backend::ops::GridSampleOptions;
+use burn_backend::ops::ReadFuture;
 use burn_backend::tensor::{BoolTensor, Device, FloatTensor, IntTensor};
 use burn_backend::{DType, ElementConversion, FloatDType, Slice};
 use burn_backend::{Distribution, Shape, TensorData, ops::FloatTensorOps};
-use burn_backend::{ExecutionError, Scalar, get_device_settings};
+use burn_backend::{Scalar, get_or_init_device_settings};
 use burn_std::{BoolDType, IntDType};
 use cubecl::prelude::*;
-use cubek::reduce::components::instructions::ReduceOperationConfig;
+use cubek::reduce::ReduceOperation;
 use std::ops::Range;
 
-impl<R> FloatTensorOps<Self> for CubeBackend<R>
-where
-    R: CubeRuntime,
-{
-    #[cfg_attr(feature = "tracing", tracing::instrument(
-        level="trace",
-        skip(data),
-        fields(?data.shape, ?data.dtype)
-    ))]
+impl FloatTensorOps<Self> for CubeBackend {
     fn float_from_data(data: TensorData, device: &Device<Self>) -> FloatTensor<Self> {
-        match data.dtype {
-            DType::F64 | DType::F32 | DType::F16 | DType::BF16 => super::from_data(data, device),
-            _ => unimplemented!("Unsupported dtype for `float_from_data`"),
+        let dtype = data.dtype();
+        if !dtype.is_float() {
+            unimplemented!("Unsupported dtype for `float_from_data`: {dtype:?}");
         }
+        super::from_data(data, device)
     }
 
     fn float_random(
@@ -39,34 +34,27 @@ where
         distribution: Distribution,
         device: &Device<Self>,
         dtype: FloatDType,
+        key: RandomKey,
     ) -> FloatTensor<Self> {
         let dtype = dtype.into();
         match distribution {
-            Distribution::Default => random_uniform(shape, device, 0., 1., dtype),
+            Distribution::Default => random_uniform(shape, device, 0., 1., dtype, key),
             Distribution::Uniform(low, high) => {
-                random_uniform(shape, device, low.elem(), high.elem(), dtype)
+                random_uniform(shape, device, low.elem(), high.elem(), dtype, key)
             }
-            Distribution::Bernoulli(prob) => random_bernoulli(shape, device, prob as f32, dtype),
+            Distribution::Bernoulli(prob) => {
+                random_bernoulli(shape, device, prob as f32, dtype, key)
+            }
             Distribution::Normal(mean, std) => {
-                random_normal(shape, device, mean.elem(), std.elem(), dtype)
+                random_normal(shape, device, mean.elem(), std.elem(), dtype, key)
             }
         }
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(
-        level="trace",
-        skip(tensor),
-        fields(from = ?tensor.device, meta = ?tensor.meta, dtype = ?tensor.dtype)
-    ))]
-    async fn float_into_data(tensor: FloatTensor<Self>) -> Result<TensorData, ExecutionError> {
-        super::into_data(tensor).await
+    fn float_into_data(tensor: FloatTensor<Self>) -> impl ReadFuture<TensorData> {
+        super::into_data(tensor)
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(
-        level="trace",
-        skip(tensor),
-        fields(from = ?tensor.device, meta = ?tensor.meta, dtype = ?tensor.dtype)
-    ))]
     fn float_to_device(tensor: FloatTensor<Self>, device: &Device<Self>) -> FloatTensor<Self> {
         super::to_device(tensor, device)
     }
@@ -93,11 +81,11 @@ where
     fn float_full(
         shape: Shape,
         fill_value: Scalar,
-        device: &R::Device,
+        device: &CubeDevice,
         dtype: FloatDType,
     ) -> FloatTensor<Self> {
         let dtype: DType = dtype.into();
-        let client = R::client(device);
+        let client = device.client();
         numeric::full_device_dtype(
             client,
             shape,
@@ -148,6 +136,15 @@ where
         numeric::remainder_scalar(lhs, InputScalar::new(rhs, dtype_to_storage_type(dtype)))
     }
 
+    fn float_fmod(lhs: FloatTensor<Self>, rhs: FloatTensor<Self>) -> FloatTensor<Self> {
+        crate::kernel::fmod(lhs, rhs)
+    }
+
+    fn float_fmod_scalar(lhs: FloatTensor<Self>, rhs: Scalar) -> FloatTensor<Self> {
+        let dtype = lhs.dtype;
+        crate::kernel::fmod_scalar(lhs, InputScalar::new(rhs, dtype_to_storage_type(dtype)))
+    }
+
     fn float_matmul(lhs: FloatTensor<Self>, rhs: FloatTensor<Self>) -> FloatTensor<Self> {
         let dtype = lhs.dtype;
         matmul(lhs, rhs, None, MatmulStrategy::default(), dtype).unwrap()
@@ -177,13 +174,30 @@ where
         kernel::gather(dim, tensor, indices)
     }
 
-    fn float_scatter_add(
+    fn float_scatter(
         dim: usize,
         tensor: FloatTensor<Self>,
         indices: IntTensor<Self>,
         value: FloatTensor<Self>,
+        update: burn_backend::tensor::IndexingUpdateOp,
     ) -> FloatTensor<Self> {
-        kernel::scatter(dim, tensor, indices, value, false)
+        match update {
+            burn_backend::tensor::IndexingUpdateOp::Assign => {
+                kernel::scatter_assign(dim, tensor, indices, value)
+            }
+            burn_backend::tensor::IndexingUpdateOp::Add => {
+                kernel::scatter(dim, tensor, indices, value, false)
+            }
+            burn_backend::tensor::IndexingUpdateOp::Mul => {
+                kernel::scatter_mul(dim, tensor, indices, value)
+            }
+            burn_backend::tensor::IndexingUpdateOp::Min => {
+                kernel::scatter_min(dim, tensor, indices, value)
+            }
+            burn_backend::tensor::IndexingUpdateOp::Max => {
+                kernel::scatter_max(dim, tensor, indices, value)
+            }
+        }
     }
 
     fn float_scatter_nd(
@@ -207,13 +221,30 @@ where
         kernel::select(tensor, dim, indices)
     }
 
-    fn float_select_add(
+    fn float_select_assign(
         tensor: FloatTensor<Self>,
         dim: usize,
         indices: IntTensor<Self>,
         value: FloatTensor<Self>,
+        update: burn_backend::tensor::IndexingUpdateOp,
     ) -> FloatTensor<Self> {
-        kernel::select_assign(tensor, dim, indices, value, false)
+        match update {
+            burn_backend::tensor::IndexingUpdateOp::Assign => {
+                kernel::select_assign_replace(tensor, dim, indices, value)
+            }
+            burn_backend::tensor::IndexingUpdateOp::Add => {
+                kernel::select_assign(tensor, dim, indices, value, false)
+            }
+            burn_backend::tensor::IndexingUpdateOp::Mul => {
+                kernel::select_assign_mul(tensor, dim, indices, value)
+            }
+            burn_backend::tensor::IndexingUpdateOp::Min => {
+                kernel::select_assign_min(tensor, dim, indices, value)
+            }
+            burn_backend::tensor::IndexingUpdateOp::Max => {
+                kernel::select_assign_max(tensor, dim, indices, value)
+            }
+        }
     }
 
     fn float_slice(tensor: FloatTensor<Self>, slices: &[Slice]) -> FloatTensor<Self> {
@@ -394,47 +425,27 @@ where
     }
 
     fn float_sum(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        reduce::sum_fallback(tensor, Default::default()).unwrap()
+        reduce::sum(tensor, Default::default()).unwrap()
     }
 
     fn float_max(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        reduce::reduce(tensor, None, Default::default(), ReduceOperationConfig::Max).unwrap()
+        reduce::reduce(tensor, None, Default::default(), ReduceOperation::Max).unwrap()
     }
 
     fn float_max_dim(tensor: FloatTensor<Self>, dim: usize) -> FloatTensor<Self> {
-        reduce::reduce_dim(
-            tensor,
-            None,
-            dim,
-            Default::default(),
-            ReduceOperationConfig::Max,
-        )
-        .unwrap()
+        reduce::reduce_dim(tensor, None, dim, Default::default(), ReduceOperation::Max).unwrap()
     }
 
     fn float_min(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        reduce::reduce(tensor, None, Default::default(), ReduceOperationConfig::Min).unwrap()
+        reduce::reduce(tensor, None, Default::default(), ReduceOperation::Min).unwrap()
     }
 
     fn float_min_dim(tensor: FloatTensor<Self>, dim: usize) -> FloatTensor<Self> {
-        reduce::reduce_dim(
-            tensor,
-            None,
-            dim,
-            Default::default(),
-            ReduceOperationConfig::Min,
-        )
-        .unwrap()
+        reduce::reduce_dim(tensor, None, dim, Default::default(), ReduceOperation::Min).unwrap()
     }
 
     fn float_max_abs(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        reduce::reduce(
-            tensor,
-            None,
-            Default::default(),
-            ReduceOperationConfig::MaxAbs,
-        )
-        .unwrap()
+        reduce::reduce(tensor, None, Default::default(), ReduceOperation::MaxAbs).unwrap()
     }
 
     fn float_max_abs_dim(tensor: FloatTensor<Self>, dim: usize) -> FloatTensor<Self> {
@@ -443,13 +454,13 @@ where
             None,
             dim,
             Default::default(),
-            ReduceOperationConfig::MaxAbs,
+            ReduceOperation::MaxAbs,
         )
         .unwrap()
     }
 
     fn float_any(tensor: FloatTensor<Self>, out_dtype: BoolDType) -> BoolTensor<Self> {
-        reduce::reduce_logical(tensor, None, ReduceOperationConfig::Any, out_dtype)
+        reduce::reduce_logical(tensor, None, ReduceOperation::Any, out_dtype)
     }
 
     fn float_any_dim(
@@ -457,11 +468,11 @@ where
         dim: usize,
         out_dtype: BoolDType,
     ) -> BoolTensor<Self> {
-        reduce::reduce_logical(tensor, Some(dim), ReduceOperationConfig::Any, out_dtype)
+        reduce::reduce_logical(tensor, Some(dim), ReduceOperation::Any, out_dtype)
     }
 
     fn float_all(tensor: FloatTensor<Self>, out_dtype: BoolDType) -> BoolTensor<Self> {
-        reduce::reduce_logical(tensor, None, ReduceOperationConfig::All, out_dtype)
+        reduce::reduce_logical(tensor, None, ReduceOperation::All, out_dtype)
     }
 
     fn float_all_dim(
@@ -469,39 +480,23 @@ where
         dim: usize,
         out_dtype: BoolDType,
     ) -> BoolTensor<Self> {
-        reduce::reduce_logical(tensor, Some(dim), ReduceOperationConfig::All, out_dtype)
+        reduce::reduce_logical(tensor, Some(dim), ReduceOperation::All, out_dtype)
     }
 
     fn float_sum_dim(tensor: FloatTensor<Self>, dim: usize) -> FloatTensor<Self> {
-        reduce::reduce_dim(
-            tensor,
-            None,
-            dim,
-            Default::default(),
-            ReduceOperationConfig::Sum,
-        )
-        .unwrap()
+        reduce::reduce_dim(tensor, None, dim, Default::default(), ReduceOperation::Sum).unwrap()
+    }
+
+    fn float_sum_dims(tensor: FloatTensor<Self>, dims: &[usize]) -> FloatTensor<Self> {
+        reduce::reduce_dims(tensor, None, dims, Default::default(), ReduceOperation::Sum).unwrap()
     }
 
     fn float_mean_dim(tensor: FloatTensor<Self>, dim: usize) -> FloatTensor<Self> {
-        reduce::reduce_dim(
-            tensor,
-            None,
-            dim,
-            Default::default(),
-            ReduceOperationConfig::Mean,
-        )
-        .unwrap()
+        reduce::reduce_dim(tensor, None, dim, Default::default(), ReduceOperation::Mean).unwrap()
     }
 
     fn float_mean(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        reduce::reduce(
-            tensor,
-            None,
-            Default::default(),
-            ReduceOperationConfig::Mean,
-        )
-        .unwrap()
+        reduce::reduce(tensor, None, Default::default(), ReduceOperation::Mean).unwrap()
     }
 
     fn float_cumsum(tensor: FloatTensor<Self>, dim: usize) -> FloatTensor<Self> {
@@ -521,36 +516,55 @@ where
     }
 
     fn float_prod(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        reduce::reduce(
-            tensor,
-            None,
-            Default::default(),
-            ReduceOperationConfig::Prod,
-        )
-        .unwrap()
+        reduce::reduce(tensor, None, Default::default(), ReduceOperation::Prod).unwrap()
     }
 
     fn float_prod_dim(tensor: FloatTensor<Self>, dim: usize) -> FloatTensor<Self> {
-        reduce::reduce_dim(
-            tensor,
-            None,
-            dim,
-            Default::default(),
-            ReduceOperationConfig::Prod,
-        )
-        .unwrap()
+        reduce::reduce_dim(tensor, None, dim, Default::default(), ReduceOperation::Prod).unwrap()
     }
 
     fn float_exp(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Exp)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Exp)
     }
 
     fn float_log(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Log)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Log)
     }
 
     fn float_log1p(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Log1p)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Log1p)
+    }
+
+    fn float_expm1(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Expm1)
+    }
+
+    fn float_powi_scalar_impl(lhs: FloatTensor<Self>, rhs: Scalar) -> FloatTensor<Self> {
+        let exponent = rhs.elem::<f64>();
+        // CubeCL's powi takes i32; preserve the fallback rather than narrowing the exponent.
+        if f64::from(exponent as i32) != exponent {
+            return Self::float_powf_scalar_impl(lhs, rhs);
+        }
+
+        struct Powi;
+
+        #[cube]
+        impl<F: Float, N: Size> FloatUnaryOp<F, N> for Powi {
+            type Options = InputScalar;
+
+            fn execute(input: Vector<F, N>, options: &Self::Options) -> Vector<F, N> {
+                Vector::powi(input, Vector::new(options.get::<i32>()))
+            }
+        }
+
+        impl FloatUnaryOpFamily for Powi {
+            type Options = InputScalar;
+            type Unary<F: Float, N: Size> = Self;
+        }
+
+        launch_unary_float::<Powi, _>(lhs, |_| {
+            InputScalar::new(exponent as i32, dtype_to_storage_type(DType::I32))
+        })
     }
 
     fn float_powf_scalar_impl(lhs: FloatTensor<Self>, rhs: Scalar) -> FloatTensor<Self> {
@@ -571,93 +585,91 @@ where
         }
 
         let dtype = lhs.dtype;
-        launch_unary_float::<R, Powf, _>(lhs, |_| {
-            InputScalar::new(rhs, dtype_to_storage_type(dtype))
-        })
+        launch_unary_float::<Powf, _>(lhs, |_| InputScalar::new(rhs, dtype_to_storage_type(dtype)))
     }
 
     fn float_sqrt(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Sqrt)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Sqrt)
     }
 
     fn float_abs(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Abs)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Abs)
     }
 
     fn float_sign(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Sign)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Sign)
     }
 
     fn float_cos(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Cos)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Cos)
     }
 
     fn float_sin(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Sin)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Sin)
     }
 
     fn float_tan(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Tan)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Tan)
     }
 
     fn float_cosh(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Cosh)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Cosh)
     }
 
     fn float_sinh(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Sinh)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Sinh)
     }
 
     fn float_tanh(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Tanh)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Tanh)
     }
 
     fn float_acos(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::ArcCos)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::ArcCos)
     }
 
     fn float_acosh(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::ArcCosh)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::ArcCosh)
     }
 
     fn float_asin(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::ArcSin)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::ArcSin)
     }
 
     fn float_asinh(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::ArcSinh)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::ArcSinh)
     }
 
     fn float_atan(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::ArcTan)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::ArcTan)
     }
 
     fn float_atanh(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::ArcTanh)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::ArcTanh)
     }
 
     fn float_atan2(lhs: FloatTensor<Self>, rhs: FloatTensor<Self>) -> FloatTensor<Self> {
-        crate::kernel::atan2::<R>(lhs, rhs)
+        crate::kernel::atan2(lhs, rhs)
     }
 
     fn float_round(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Round)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Round)
     }
 
     fn float_floor(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Floor)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Floor)
     }
 
     fn float_ceil(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Ceil)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Ceil)
     }
 
     fn float_trunc(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Trunc)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Trunc)
     }
 
     fn float_erf(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Erf)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Erf)
     }
 
     fn float_argmax(tensor: FloatTensor<Self>, dim: usize, out_dtype: IntDType) -> IntTensor<Self> {
@@ -666,7 +678,7 @@ where
             Some(out_dtype.into()),
             dim,
             Default::default(),
-            ReduceOperationConfig::ArgMax,
+            ReduceOperation::ArgMax,
         )
         .unwrap()
     }
@@ -682,7 +694,7 @@ where
             Some(out_dtype.into()),
             dim,
             Default::default(),
-            ReduceOperationConfig::ArgTopK(k),
+            ReduceOperation::ArgTopK { k },
         )
         .unwrap()
     }
@@ -693,7 +705,7 @@ where
             None,
             dim,
             Default::default(),
-            ReduceOperationConfig::TopK(k),
+            ReduceOperation::TopK { k },
         )
         .unwrap()
     }
@@ -711,7 +723,7 @@ where
             out_dtype.into(),
             dim,
             Default::default(),
-            ReduceOperationConfig::TopK(k),
+            ReduceOperation::TopK { k },
         )
         .unwrap()
     }
@@ -727,7 +739,7 @@ where
             indices_dtype.into(),
             dim,
             Default::default(),
-            ReduceOperationConfig::Max,
+            ReduceOperation::Max,
         )
         .unwrap()
     }
@@ -743,7 +755,7 @@ where
             indices_dtype.into(),
             dim,
             Default::default(),
-            ReduceOperationConfig::Min,
+            ReduceOperation::Min,
         )
         .unwrap()
     }
@@ -754,7 +766,7 @@ where
             Some(out_dtype.into()),
             dim,
             Default::default(),
-            ReduceOperationConfig::ArgMin,
+            ReduceOperation::ArgMin,
         )
         .unwrap()
     }
@@ -765,7 +777,7 @@ where
 
     fn float_clamp(tensor: FloatTensor<Self>, min: Scalar, max: Scalar) -> FloatTensor<Self> {
         let dtype = tensor.dtype;
-        kernel::clamp(
+        kernel::clamp_float(
             tensor,
             InputScalar::new(min, dtype_to_storage_type(dtype)),
             InputScalar::new(max, dtype_to_storage_type(dtype)),
@@ -773,7 +785,7 @@ where
     }
 
     fn float_recip(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
-        unary_basic::launch::<R, _>(tensor, |_| BasicFloatUnaryKind::Recip)
+        unary_basic::launch::<_>(tensor, |_| BasicFloatUnaryKind::Recip)
     }
 
     fn float_repeat_dim(tensor: FloatTensor<Self>, dim: usize, times: usize) -> FloatTensor<Self> {
@@ -793,7 +805,7 @@ where
     }
 
     fn float_flip(tensor: FloatTensor<Self>, axes: &[usize]) -> FloatTensor<Self> {
-        let bool_dtype = get_device_settings::<Self>(&tensor.device).bool_dtype;
+        let bool_dtype = get_or_init_device_settings::<Self>(&tensor.device).bool_dtype;
         kernel::flip(tensor, axes, bool_dtype.into())
     }
 

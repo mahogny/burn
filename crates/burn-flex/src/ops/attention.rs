@@ -36,11 +36,13 @@ const TILE_KV: usize = 64;
 ///
 /// Naive attention materializes a [seq_q, seq_kv] score matrix per head.
 /// When this exceeds the budget, flash attention is used instead.
-/// 8M elements = 32 MB for f32. This still keeps the per-head materialized score
-/// matrix bounded while avoiding the flash path for medium ViT token grids where
-/// two larger GEMMs are faster than many tiled GEMMs plus per-row online-softmax
-/// bookkeeping.
-const NAIVE_SCORE_BUDGET: usize = 8 * 1024 * 1024;
+/// 256K elements = 1 MB for f32, fits comfortably in L2.
+const NAIVE_SCORE_BUDGET: usize = 256 * 1024;
+
+/// Minimum total multiply-accumulates across both GEMMs for outer parallelism.
+/// Smaller workloads cannot amortize Rayon scheduling and scratch allocation.
+#[cfg(feature = "rayon")]
+const PARALLEL_THRESHOLD: usize = 256 * 1024;
 
 /// Auto-selecting attention: picks the fastest strategy based on sequence length.
 ///
@@ -307,10 +309,11 @@ where
     .unwrap();
     let softcap: Option<T> = options.softcap.map(|s| T::from(s).unwrap());
     let causal_offset = if options.is_causal {
-        Some(seq_kv as isize - seq_q as isize)
+        Some(options.causal_alignment.offset(seq_q, seq_kv) as isize)
     } else {
         None
     };
+    let sliding_window = options.sliding_window;
 
     let q_data: &[T] = query.storage();
     let k_data: &[T] = key.storage();
@@ -336,49 +339,72 @@ where
     let v_head_stride = seq_kv * val_dim;
     let v_batch_stride = kv_heads * v_head_stride;
     let o_head_stride = seq_q * val_dim;
-    let o_batch_stride = heads * o_head_stride;
     let mask_tile_len = seq_q * seq_kv;
+
+    if output.is_empty() || seq_kv == 0 {
+        return FlexTensor::new(
+            Bytes::from_elems(output),
+            Layout::contiguous(burn_std::Shape::from(vec![batch, heads, seq_q, val_dim])),
+            T::dtype(),
+        );
+    }
 
     let params = AttentionParams {
         scale,
         softcap,
         causal_offset,
+        sliding_window,
         seq_q,
         seq_kv,
         head_dim,
         val_dim,
     };
 
-    // Allocate scratch buffers once and reuse across all (batch, head) pairs
-    let mut scratch = ScratchBuffers {
-        row_max: vec![T::neg_infinity(); seq_q],
-        row_sum: vec![T::zero(); seq_q],
-        scores: vec![T::zero(); seq_q * TILE_KV],
+    let run_head = |scratch: &mut ScratchBuffers<T>, (head_idx, o_chunk): (usize, &mut [T])| {
+        let b = head_idx / heads;
+        let h = head_idx % heads;
+        // Map query head `h` to its shared K/V head (GQA/MQA).
+        let kv_h = h / q_per_kv;
+        let q_off = b * q_batch_stride + h * q_head_stride;
+        let k_off = b * k_batch_stride + kv_h * k_head_stride;
+        let v_off = b * v_batch_stride + kv_h * v_head_stride;
+        let mask_off = b * mask_batch_step + h * mask_head_step;
+        let bias_off = b * bias_batch_step + h * bias_head_step;
+
+        flash_attention_head(
+            &q_data[q_off..q_off + q_head_stride],
+            &k_data[k_off..k_off + k_head_stride],
+            &v_data[v_off..v_off + v_head_stride],
+            o_chunk,
+            mask_data.map(|m| &m[mask_off..mask_off + mask_tile_len]),
+            bias_data.map(|bd| &bd[bias_off..bias_off + mask_tile_len]),
+            &params,
+            scratch,
+        );
+    };
+    let run_serial = |output: &mut [T]| {
+        let mut scratch = ScratchBuffers::new(seq_q);
+        for head in output.chunks_exact_mut(o_head_stride).enumerate() {
+            run_head(&mut scratch, head);
+        }
     };
 
-    for b in 0..batch {
-        for h in 0..heads {
-            // Map query head `h` to its shared K/V head (GQA/MQA).
-            let kv_h = h / q_per_kv;
-            let q_off = b * q_batch_stride + h * q_head_stride;
-            let k_off = b * k_batch_stride + kv_h * k_head_stride;
-            let v_off = b * v_batch_stride + kv_h * v_head_stride;
-            let o_off = b * o_batch_stride + h * o_head_stride;
-            let mask_off = b * mask_batch_step + h * mask_head_step;
-            let bias_off = b * bias_batch_step + h * bias_head_step;
-
-            flash_attention_head(
-                &q_data[q_off..q_off + q_head_stride],
-                &k_data[k_off..k_off + k_head_stride],
-                &v_data[v_off..v_off + v_head_stride],
-                &mut output[o_off..o_off + o_head_stride],
-                mask_data.map(|m| &m[mask_off..mask_off + mask_tile_len]),
-                bias_data.map(|b| &b[bias_off..bias_off + mask_tile_len]),
-                &params,
-                &mut scratch,
-            );
+    // Reuse scratch within each Rayon job. GEMMs stay single-threaded to
+    // avoid nested parallelism; small workloads reuse one serial buffer.
+    #[cfg(feature = "rayon")]
+    {
+        if params.should_parallelize(batch * heads) {
+            use rayon::prelude::*;
+            output
+                .par_chunks_exact_mut(o_head_stride)
+                .enumerate()
+                .for_each_init(|| ScratchBuffers::new(seq_q), run_head);
+        } else {
+            run_serial(&mut output);
         }
     }
+    #[cfg(not(feature = "rayon"))]
+    run_serial(&mut output);
 
     let shape = burn_std::Shape::from(vec![batch, heads, seq_q, val_dim]);
     FlexTensor::new(
@@ -392,17 +418,12 @@ where
 ///
 /// Wraps `gemm::gemm` for f32 and f64 so `flash_attention_head` stays generic.
 /// Convention: dst = alpha * dst + beta * (lhs @ rhs)
-trait FlashGemm: Float + Pod + Copy + core::ops::AddAssign {
+trait FlashGemm: Float + Pod + Copy + core::ops::AddAssign + Send + Sync {
     /// Block matrix multiply used for score and value matmuls.
     ///
     /// # Safety
     /// All pointers must be valid for the given dimensions and strides.
     unsafe fn block_gemm(args: BlockGemmArgs<Self>);
-
-    /// `row = softmax(row * scale)`, or `false` if there is no fused version for this type.
-    fn scaled_softmax(_row: &mut [Self], _scale: Self) -> bool {
-        false
-    }
 }
 
 /// Arguments for a block matrix multiply: dst = alpha * dst + beta * (lhs @ rhs).
@@ -425,10 +446,8 @@ struct BlockGemmArgs<T> {
 }
 
 macro_rules! impl_flash_gemm {
-    ($ty:ty $(, $scaled_softmax:item)?) => {
+    ($ty:ty) => {
         impl FlashGemm for $ty {
-            $($scaled_softmax)?
-
             unsafe fn block_gemm(a: BlockGemmArgs<Self>) {
                 unsafe {
                     gemm::gemm(
@@ -458,20 +477,28 @@ macro_rules! impl_flash_gemm {
     };
 }
 
-impl_flash_gemm!(
-    f32,
-    fn scaled_softmax(row: &mut [f32], scale: f32) -> bool {
-        crate::ops::vec_math::scaled_softmax_inplace(row, scale);
-        true
-    }
-);
+impl_flash_gemm!(f32);
 impl_flash_gemm!(f64);
 
-/// Scratch buffers reused across (batch, head) pairs to avoid per-head allocation.
+/// Scratch buffers reused across heads within a Rayon job or the serial loop.
 struct ScratchBuffers<T> {
     row_max: Vec<T>,
     row_sum: Vec<T>,
     scores: Vec<T>,
+}
+
+impl<T: Float + Copy> ScratchBuffers<T> {
+    /// Allocate a fresh set of scratch buffers sized for `seq_q` query rows.
+    ///
+    /// Parallel execution allocates per Rayon job, which may happen more than
+    /// once per worker. Serial execution allocates once for the whole operation.
+    fn new(seq_q: usize) -> Self {
+        Self {
+            row_max: vec![T::neg_infinity(); seq_q],
+            row_sum: vec![T::zero(); seq_q],
+            scores: vec![T::zero(); seq_q * TILE_KV],
+        }
+    }
 }
 
 /// Parameters for a single (batch, head) flash attention computation.
@@ -479,13 +506,24 @@ struct AttentionParams<T> {
     scale: T,
     softcap: Option<T>,
     causal_offset: Option<isize>,
+    sliding_window: Option<u32>,
     seq_q: usize,
     seq_kv: usize,
     head_dim: usize,
     val_dim: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "rayon")]
+impl<T> AttentionParams<T> {
+    fn should_parallelize(&self, num_heads: usize) -> bool {
+        let work = num_heads
+            .saturating_mul(self.seq_q)
+            .saturating_mul(self.seq_kv)
+            .saturating_mul(self.head_dim.saturating_add(self.val_dim));
+        num_heads > 1 && work >= PARALLEL_THRESHOLD
+    }
+}
+
 /// Process a single (batch, head) pair with flash attention.
 ///
 /// Uses gemm for the two block matmuls per tile:
@@ -494,6 +532,7 @@ struct AttentionParams<T> {
 ///
 /// The online softmax (scale, mask, bias, exp, correction) is applied
 /// row-by-row between the two gemm calls.
+#[allow(clippy::too_many_arguments)]
 fn flash_attention_head<T: FlashGemm>(
     q: &[T],
     k: &[T],
@@ -514,6 +553,7 @@ fn flash_attention_head<T: FlashGemm>(
         scale,
         softcap,
         causal_offset,
+        sliding_window,
         seq_q,
         seq_kv,
         head_dim,
@@ -585,6 +625,15 @@ fn flash_attention_head<T: FlashGemm>(
                     && (kv_idx as isize) > (qi as isize) + offset
                 {
                     val = neg_inf;
+                }
+
+                if let Some(sliding_window) = sliding_window {
+                    let right = qi as isize + seq_kv as isize - seq_q as isize;
+                    let left = right - (sliding_window as isize - 1);
+                    let kv = kv_idx as isize;
+                    if kv > right || kv < left {
+                        val = neg_inf;
+                    }
                 }
 
                 if let Some(b) = bias {
@@ -711,7 +760,7 @@ fn attention_naive_impl<T>(
     options: AttentionModuleOptions,
 ) -> FlexTensor
 where
-    T: FlashGemm + burn_backend::Element + Send + Sync,
+    T: FlashGemm + burn_backend::Element,
 {
     if let Some(softcap) = options.softcap {
         assert!(softcap > 0.0, "softcap must be positive, got {softcap}");
@@ -769,10 +818,11 @@ where
     .unwrap();
     let softcap: Option<T> = options.softcap.map(|s| T::from(s).unwrap());
     let causal_offset = if options.is_causal {
-        Some(seq_kv as isize - seq_q as isize)
+        Some(options.causal_alignment.offset(seq_q, seq_kv) as isize)
     } else {
         None
     };
+    let sliding_window = options.sliding_window;
 
     let q_data: &[T] = query.storage();
     let k_data: &[T] = key.storage();
@@ -797,85 +847,74 @@ where
     let v_head_stride = seq_kv * val_dim;
     let v_batch_stride = kv_heads * v_head_stride;
     let o_head_stride = seq_q * val_dim;
-    let o_batch_stride = heads * o_head_stride;
     let mask_tile_len = seq_q * seq_kv;
+
+    if output.is_empty() || seq_kv == 0 {
+        return FlexTensor::new(
+            Bytes::from_elems(output),
+            Layout::contiguous(burn_std::Shape::from(vec![batch, heads, seq_q, val_dim])),
+            T::dtype(),
+        );
+    }
 
     let params = AttentionParams {
         scale,
         softcap,
         causal_offset,
+        sliding_window,
         seq_q,
         seq_kv,
         head_dim,
         val_dim,
     };
 
-    #[cfg(feature = "rayon")]
-    if batch * heads > 1 && batch * heads * seq_q * seq_kv >= crate::ops::PARALLEL_THRESHOLD {
-        use rayon::prelude::*;
+    let run_head = |scores: &mut Vec<T>, (head_idx, o_chunk): (usize, &mut [T])| {
+        let b = head_idx / heads;
+        let h = head_idx % heads;
+        // Map query head `h` to its shared K/V head (GQA/MQA).
+        let kv_h = h / q_per_kv;
+        let q_off = b * q_batch_stride + h * q_head_stride;
+        let k_off = b * k_batch_stride + kv_h * k_head_stride;
+        let v_off = b * v_batch_stride + kv_h * v_head_stride;
+        let mask_off = b * mask_batch_step + h * mask_head_step;
+        let bias_off = b * bias_batch_step + h * bias_head_step;
 
-        output
-            .par_chunks_mut(o_head_stride)
-            .enumerate()
-            .for_each(|(pair, out)| {
-                let b = pair / heads;
-                let h = pair % heads;
-                let kv_h = h / q_per_kv;
-                let q_off = b * q_batch_stride + h * q_head_stride;
-                let k_off = b * k_batch_stride + kv_h * k_head_stride;
-                let v_off = b * v_batch_stride + kv_h * v_head_stride;
-                let mask_off = b * mask_batch_step + h * mask_head_step;
-                let bias_off = b * bias_batch_step + h * bias_head_step;
-                let mut scores = vec![T::zero(); seq_q * seq_kv];
-
-                naive_attention_head(
-                    &q_data[q_off..q_off + q_head_stride],
-                    &k_data[k_off..k_off + k_head_stride],
-                    &v_data[v_off..v_off + v_head_stride],
-                    out,
-                    &mut scores,
-                    &params,
-                    (
-                        mask_data.map(|m| &m[mask_off..mask_off + mask_tile_len]),
-                        bias_data.map(|b| &b[bias_off..bias_off + mask_tile_len]),
-                    ),
-                );
-            });
-
-        let shape = burn_std::Shape::from(vec![batch, heads, seq_q, val_dim]);
-        return FlexTensor::new(
-            Bytes::from_elems(output),
-            Layout::contiguous(shape),
-            T::dtype(),
+        naive_attention_head(
+            &q_data[q_off..q_off + q_head_stride],
+            &k_data[k_off..k_off + k_head_stride],
+            &v_data[v_off..v_off + v_head_stride],
+            o_chunk,
+            scores,
+            &params,
+            (
+                mask_data.map(|m| &m[mask_off..mask_off + mask_tile_len]),
+                bias_data.map(|bd| &bd[bias_off..bias_off + mask_tile_len]),
+            ),
         );
-    }
+    };
+    let run_serial = |output: &mut [T]| {
+        let mut scores = vec![T::zero(); seq_q * seq_kv];
+        for head in output.chunks_exact_mut(o_head_stride).enumerate() {
+            run_head(&mut scores, head);
+        }
+    };
 
-    let mut scores = vec![T::zero(); seq_q * seq_kv];
-    for b in 0..batch {
-        for h in 0..heads {
-            // Map query head `h` to its shared K/V head (GQA/MQA).
-            let kv_h = h / q_per_kv;
-            let q_off = b * q_batch_stride + h * q_head_stride;
-            let k_off = b * k_batch_stride + kv_h * k_head_stride;
-            let v_off = b * v_batch_stride + kv_h * v_head_stride;
-            let o_off = b * o_batch_stride + h * o_head_stride;
-            let mask_off = b * mask_batch_step + h * mask_head_step;
-            let bias_off = b * bias_batch_step + h * bias_head_step;
-
-            naive_attention_head(
-                &q_data[q_off..q_off + q_head_stride],
-                &k_data[k_off..k_off + k_head_stride],
-                &v_data[v_off..v_off + v_head_stride],
-                &mut output[o_off..o_off + o_head_stride],
-                &mut scores,
-                &params,
-                (
-                    mask_data.map(|m| &m[mask_off..mask_off + mask_tile_len]),
-                    bias_data.map(|b| &b[bias_off..bias_off + mask_tile_len]),
-                ),
-            );
+    // Reuse scratch within each Rayon job. GEMMs stay single-threaded to
+    // avoid nested parallelism; small workloads reuse one serial buffer.
+    #[cfg(feature = "rayon")]
+    {
+        if params.should_parallelize(batch * heads) {
+            use rayon::prelude::*;
+            output
+                .par_chunks_exact_mut(o_head_stride)
+                .enumerate()
+                .for_each_init(|| vec![T::zero(); seq_q * seq_kv], run_head);
+        } else {
+            run_serial(&mut output);
         }
     }
+    #[cfg(not(feature = "rayon"))]
+    run_serial(&mut output);
 
     let shape = burn_std::Shape::from(vec![batch, heads, seq_q, val_dim]);
     FlexTensor::new(
@@ -905,6 +944,7 @@ fn naive_attention_head<T: FlashGemm>(
         scale,
         softcap,
         causal_offset,
+        sliding_window,
         seq_q,
         seq_kv,
         head_dim,
@@ -932,13 +972,8 @@ fn naive_attention_head<T: FlashGemm>(
         });
     }
 
-    let plain = softcap.is_none() && causal_offset.is_none() && mask.is_none() && bias.is_none();
     for qi in 0..seq_q {
         let row = &mut scores[qi * seq_kv..(qi + 1) * seq_kv];
-
-        if plain && T::scaled_softmax(row, scale) {
-            continue;
-        }
 
         let mut row_max = neg_inf;
         for (ki, s) in row.iter_mut().enumerate() {
@@ -958,6 +993,15 @@ fn naive_attention_head<T: FlashGemm>(
                 && (ki as isize) > (qi as isize) + offset
             {
                 val = neg_inf;
+            }
+
+            if let Some(sliding_window) = sliding_window {
+                let right = qi as isize + seq_kv as isize - seq_q as isize;
+                let left = right - (sliding_window as isize - 1);
+                let ki = ki as isize;
+                if ki > right || ki < left {
+                    val = neg_inf;
+                }
             }
 
             if let Some(b) = bias {
@@ -1018,7 +1062,7 @@ fn naive_attention_head<T: FlashGemm>(
 // dtype-specific kernels (f16/f64). Generic attention semantics (causal,
 // custom scale, softcap, cross-attention, bool mask, additive bias,
 // multi-batch/multi-head, single-element) live in
-// crates/burn-backend-tests/tests/tensor/float/module/attention.rs, which
+// crates/burn-backend-tests/tests/attention/forward.rs, which
 // exercises every backend. When adding new tests, keep them here only if
 // they probe flex internals; otherwise add them to that suite.
 #[cfg(test)]
@@ -1096,7 +1140,7 @@ mod tests {
     }
 
     /// GQA/MQA (`kv_heads < q_heads`) must equal plain MHA with each K/V head
-    /// repeated `q_heads / kv_heads` times - ONNX Attention-23 / burn-ndarray
+    /// repeated `q_heads / kv_heads` times - ONNX Attention-23
     /// semantics. covers both the naive and flash inner loops (#4930).
     fn check_grouped_attention(q_heads: usize, kv_heads: usize) {
         let q_per_kv = q_heads / kv_heads;
@@ -1162,18 +1206,6 @@ mod tests {
     }
 
     #[test]
-    fn test_attention_gqa_matches_repeated_kv() {
-        // 4 query heads, 2 KV heads: each KV head shared by 2 query heads.
-        check_grouped_attention(4, 2);
-    }
-
-    #[test]
-    fn test_attention_mqa_matches_repeated_kv() {
-        // Multi-Query Attention: a single KV head shared by all 4 query heads.
-        check_grouped_attention(4, 1);
-    }
-
-    #[test]
     fn test_flash_bias_broadcast_across_batch_and_heads() {
         // Exercises the flash path for a `[1, 1, seq_q, seq_kv]` broadcast
         // bias. The dispatcher in `attention()` routes to naive for
@@ -1181,7 +1213,7 @@ mod tests {
         // attention suite uses small shapes), so the flash entry needs a
         // direct call to stay covered. General broadcast semantics for the
         // main `attention()` path live in
-        // crates/burn-backend-tests/tests/tensor/float/module/attention.rs.
+        // crates/burn-backend-tests/tests/attention/forward.rs.
         let batch = 2;
         let heads = 2;
         let seq_q = 3;
@@ -1509,7 +1541,7 @@ mod tests {
                 }
                 DType::Bool(_) => {
                     let data: Vec<u8> = (0..len)
-                        .map(|i| (i.wrapping_mul(997) % 100 < 30) as u8)
+                        .map(|i| (i.wrapping_mul(37) % 100 < 30) as u8)
                         .collect();
                     flex_bool(data, shape)
                 }
@@ -1576,6 +1608,7 @@ mod tests {
             scale: Some(0.05),
             softcap: Some(30.0),
             is_causal: true,
+            ..Default::default()
         };
 
         run_both(1, 1, 4, 4, 8, 8, false, false, default, "basic_4x4");
@@ -1671,5 +1704,161 @@ mod tests {
             assert!((r0 - 13.30).abs() < 0.2, "{label} row0: got {r0}");
             assert!((r1 - 16.70).abs() < 0.2, "{label} row1: got {r1}");
         }
+    }
+
+    /// Compare multihead dispatch against independently evaluated single heads.
+    /// Small shapes exercise the serial fallback; larger shapes exercise Rayon
+    /// with a partial final KV tile. Each head has distinct Q/K/V, mask and bias.
+    #[test]
+    fn test_attention_parallel_multihead_parity() {
+        let batch = 2;
+        let heads = 8;
+        let head_dim = 32;
+        let val_dim = 24;
+
+        for (seq_q, seq_kv) in [(1, 64), (64, 67)] {
+            for kv_heads in [heads, 2, 1] {
+                let make = |len: usize, seed: usize| -> Vec<f32> {
+                    (0..len)
+                        .map(|i| ((i.wrapping_mul(37) + seed) % 997) as f32 / 997.0 - 0.5)
+                        .collect()
+                };
+                let q = make(batch * heads * seq_q * head_dim, 1);
+                let k = make(batch * kv_heads * seq_kv * head_dim, 19);
+                let v = make(batch * kv_heads * seq_kv * val_dim, 71);
+                let bias = make(batch * heads * seq_q * seq_kv, 53);
+                let mask: Vec<u8> = (0..bias.len()).map(|i| (i % 7 == 0) as u8).collect();
+                let options = AttentionModuleOptions {
+                    is_causal: true,
+                    softcap: Some(2.0),
+                    ..Default::default()
+                };
+
+                // Expand grouped K/V using the independent reference helper,
+                // then evaluate each head as its own batch=1, heads=1 operation.
+                let k_full =
+                    repeat_kv_heads(&k, batch, kv_heads, seq_kv, head_dim, heads / kv_heads);
+                let v_full =
+                    repeat_kv_heads(&v, batch, kv_heads, seq_kv, val_dim, heads / kv_heads);
+                let mut expected = Vec::new();
+                for ((((q, k), v), mask), bias) in q
+                    .chunks_exact(seq_q * head_dim)
+                    .zip(k_full.chunks_exact(seq_kv * head_dim))
+                    .zip(v_full.chunks_exact(seq_kv * val_dim))
+                    .zip(mask.chunks_exact(seq_q * seq_kv))
+                    .zip(bias.chunks_exact(seq_q * seq_kv))
+                {
+                    let out = super::attention_naive(
+                        flex_f32(q.to_vec(), &[1, 1, seq_q, head_dim]),
+                        flex_f32(k.to_vec(), &[1, 1, seq_kv, head_dim]),
+                        flex_f32(v.to_vec(), &[1, 1, seq_kv, val_dim]),
+                        Some(flex_bool(mask.to_vec(), &[1, 1, seq_q, seq_kv])),
+                        Some(flex_f32(bias.to_vec(), &[1, 1, seq_q, seq_kv])),
+                        options,
+                    );
+                    expected.extend_from_slice(out.storage::<f32>());
+                }
+
+                for run in [super::attention_flash, super::attention_naive] {
+                    let out = run(
+                        flex_f32(q.clone(), &[batch, heads, seq_q, head_dim]),
+                        flex_f32(k.clone(), &[batch, kv_heads, seq_kv, head_dim]),
+                        flex_f32(v.clone(), &[batch, kv_heads, seq_kv, val_dim]),
+                        Some(flex_bool(mask.clone(), &[batch, heads, seq_q, seq_kv])),
+                        Some(flex_f32(bias.clone(), &[batch, heads, seq_q, seq_kv])),
+                        options,
+                    );
+                    assert_eq!(
+                        out.layout().shape(),
+                        &Shape::new([batch, heads, seq_q, val_dim])
+                    );
+                    assert_attention_outputs_close(
+                        out.storage(),
+                        &expected,
+                        "multihead vs independent heads",
+                    );
+                }
+            }
+        }
+    }
+
+    /// Ensure zero-size dimensions do not panic.
+    ///
+    /// Exercises the early-return guard that prevents `par_chunks_exact_mut(0)`
+    /// panics and skips scratch allocation on empty workloads.
+    #[test]
+    fn test_attention_empty_sequence() {
+        let head_dim = 8;
+        let opts = AttentionModuleOptions::default();
+
+        // seq_q = 0: no query tokens
+        {
+            let q = flex_f32(vec![], &[1, 1, 0, head_dim]);
+            let k = flex_f32(vec![0.0; 4 * head_dim], &[1, 1, 4, head_dim]);
+            let v = flex_f32(vec![0.0; 4 * head_dim], &[1, 1, 4, head_dim]);
+            let out_flash =
+                super::attention_flash(q.clone(), k.clone(), v.clone(), None, None, opts);
+            let out_naive = super::attention_naive(q, k, v, None, None, opts);
+            let flash_out: &[f32] = out_flash.storage();
+            let naive_out: &[f32] = out_naive.storage();
+            assert_eq!(flash_out.len(), 0, "flash: seq_q=0 output must be empty");
+            assert_eq!(naive_out.len(), 0, "naive: seq_q=0 output must be empty");
+        }
+
+        // batch = 0: no batch elements
+        {
+            let q = flex_f32(vec![], &[0, 1, 4, head_dim]);
+            let k = flex_f32(vec![], &[0, 1, 4, head_dim]);
+            let v = flex_f32(vec![], &[0, 1, 4, head_dim]);
+            let out_flash =
+                super::attention_flash(q.clone(), k.clone(), v.clone(), None, None, opts);
+            let out_naive = super::attention_naive(q, k, v, None, None, opts);
+            let flash_out: &[f32] = out_flash.storage();
+            let naive_out: &[f32] = out_naive.storage();
+            assert_eq!(flash_out.len(), 0, "flash: batch=0 output must be empty");
+            assert_eq!(naive_out.len(), 0, "naive: batch=0 output must be empty");
+        }
+
+        // seq_kv = 0: query present but empty KV context
+        // -> output shape [1, 1, 4, head_dim] filled with zeros
+        {
+            let q = flex_f32(vec![1.0; 4 * head_dim], &[1, 1, 4, head_dim]);
+            let k = flex_f32(vec![], &[1, 1, 0, head_dim]);
+            let v = flex_f32(vec![], &[1, 1, 0, head_dim]);
+            let out_flash =
+                super::attention_flash(q.clone(), k.clone(), v.clone(), None, None, opts);
+            let out_naive = super::attention_naive(q, k, v, None, None, opts);
+            let flash_out: &[f32] = out_flash.storage();
+            let naive_out: &[f32] = out_naive.storage();
+            assert_eq!(
+                flash_out.len(),
+                4 * head_dim,
+                "flash: seq_kv=0 output length"
+            );
+            assert_eq!(
+                naive_out.len(),
+                4 * head_dim,
+                "naive: seq_kv=0 output length"
+            );
+            assert!(
+                flash_out.iter().all(|&x| x == 0.0),
+                "flash: seq_kv=0 output must be all-zero"
+            );
+            assert!(
+                naive_out.iter().all(|&x| x == 0.0),
+                "naive: seq_kv=0 output must be all-zero"
+            );
+        }
+    }
+
+    /// GQA with q_heads=8, kv_heads=2 (q_per_kv=4) must match MHA with each
+    /// K/V head repeated 4 times. Covers both flash and naive paths with the
+    /// new parallel loop structure.
+    #[test]
+    fn test_attention_gqa_mqa() {
+        // 8 query heads, 2 KV heads: each KV head shared by 4 query heads.
+        check_grouped_attention(8, 2);
+        // MQA: single KV head shared by all 8 query heads.
+        check_grouped_attention(8, 1);
     }
 }

@@ -1,14 +1,36 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
-#![recursion_limit = "256"]
 
-//! Burn optimizers.
+//! Optimizers and learning rate schedulers for Burn.
+//!
+//! Applications use these through `burn::optim`, `burn::lr_scheduler` and `burn::grad_clipping`.
+//! An optimizer is built from its config and applied to a module with gradients from a backward pass:
+//!
+//! ```rust,ignore
+//! let mut optimizer = AdamConfig::new().init();
+//! let grads = GradientsParams::from_grads(loss.backward(), &model);
+//! model = optimizer.step(learning_rate, model, grads);
+//! ```
+//!
+//! - Optimizers: SGD, Adam, AdamW, Adagrad, Adafactor, Adan, LAMB, L-BFGS, Lion, Muon and RMSprop,
+//!   with momentum, weight decay and gradient accumulation helpers.
+//! - [`lr_scheduler`]: constant, step, exponential, linear, cosine, Noam, and sequential or
+//!   composed schedules.
+//! - [`grad_clipping`]: clipping by value or by norm.
+//!
+//! # Feature flags
+//!
+//! - `std` (default): standard library support. Without it the crate is `no_std` with `alloc`.
 
 #[macro_use]
 extern crate derive_new;
 
 extern crate alloc;
+extern crate self as burn_optim;
+
+/// Device on which an optimizer record is restored.
+pub use burn_core::tensor::Device;
 
 /// Optimizer module.
 mod optim;
@@ -20,6 +42,9 @@ pub mod grad_clipping;
 /// Learning rate scheduler module.
 #[cfg(feature = "std")]
 pub mod lr_scheduler;
+
+#[cfg(feature = "std")]
+pub mod parallel;
 
 /// Type alias for the learning rate.
 ///

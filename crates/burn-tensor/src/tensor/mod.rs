@@ -6,8 +6,9 @@ pub use api::*;
 
 // Re-exported types
 pub use burn_std::{
-    BoolDType, BoolStore, DType, DataError, FloatDType, IndexingUpdateOp, IntDType, TensorData,
-    TensorReadError, Tolerance, distribution::*, element::*, indexing::*, s, shape::*, slice::*,
+    BoolDType, BoolStore, DType, DataError, FloatDType, IndexingUpdateOp, IntDType, IntRange,
+    IntRangeArg, IntRangeError, TensorData, TensorReadError, Tolerance, distribution::*,
+    element::*, indexing::*, s, shape::*, slice::*,
 };
 
 /// The tensor kind module.
@@ -25,17 +26,11 @@ pub mod container {
 /// The grid module.
 pub mod grid;
 
-/// The linalg module.
-pub mod linalg;
-
 /// The loss module.
 pub mod loss;
 
 /// The neural network module.
 pub mod module;
-
-/// The signal processing module.
-pub mod signal;
 
 /// Operations on tensors module.
 pub mod ops {
@@ -46,7 +41,6 @@ pub mod ops {
 /// Tensor quantization module.
 pub mod quantization;
 
-#[cfg(feature = "std")]
 pub mod distributed;
 
 #[cfg(feature = "std")]

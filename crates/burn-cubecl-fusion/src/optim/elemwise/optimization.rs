@@ -4,7 +4,7 @@ use crate::{
     engine::{
         codegen::{
             DynSize,
-            io::ref_len,
+            io::num_elements,
             ir::{
                 FuseArg, FuseBlockConfig, GlobalArgs, GlobalArgsLaunch, RefLayout,
                 multi_block_variables_init,
@@ -19,15 +19,15 @@ use crate::{
     },
 };
 use burn_fusion::stream::Context;
-use cubecl::{CubeDim, calculate_cube_count_elemwise, client::ComputeClient, prelude::*};
+use cubecl::{CubeDim, calculate_cube_count_elemwise, client::Client, prelude::*};
 use serde::{Deserialize, Serialize};
 
 #[derive(new)]
 /// Fuse element wise operations into a single kernel.
-pub struct ElemwiseOptimization<R: Runtime> {
+pub struct ElemwiseOptimization {
     pub(crate) trace: FuseTrace,
-    client: ComputeClient<R>,
-    device: R::Device,
+    client: Client,
+    device: cubecl::Device,
     len: usize,
 }
 
@@ -38,9 +38,9 @@ pub struct ElemwiseOptimizationState {
     len: usize,
 }
 
-impl<R: Runtime> ElemwiseOptimization<R> {
+impl ElemwiseOptimization {
     /// Execute the optimization.
-    pub fn execute(&self, context: &mut Context<CubeFusionHandle<R>>) {
+    pub fn execute(&self, context: &mut Context<CubeFusionHandle>) {
         let launcher = FuseTraceLauncher::new(&self.trace, &ElemwiseRunner);
 
         match launcher.launch(&self.client, &self.device, context) {
@@ -57,11 +57,11 @@ impl<R: Runtime> ElemwiseOptimization<R> {
     }
 
     /// Create an optimization from its [state](ElemwiseOptimizationState).
-    pub fn from_state(device: &R::Device, state: ElemwiseOptimizationState) -> Self {
+    pub fn from_state(device: &cubecl::Device, state: ElemwiseOptimizationState) -> Self {
         Self {
             trace: state.trace,
             len: state.len,
-            client: R::client(device),
+            client: device.client(),
             device: device.clone(),
         }
     }
@@ -77,15 +77,15 @@ impl<R: Runtime> ElemwiseOptimization<R> {
 
 pub struct ElemwiseRunner;
 
-impl<R: Runtime> Vectorization<R> for ElemwiseRunner {}
-impl<R: Runtime> TraceRunner<R> for ElemwiseRunner {
+impl Vectorization for ElemwiseRunner {}
+impl TraceRunner for ElemwiseRunner {
     type Error = LaunchError; // No error possible
 
     fn run<'a>(
         &'a self,
-        client: &'a ComputeClient<R>,
-        inputs: GlobalArgsLaunch<R>,
-        outputs: GlobalArgsLaunch<R>,
+        client: &'a Client,
+        inputs: GlobalArgsLaunch,
+        outputs: GlobalArgsLaunch,
         configs: &[FuseBlockConfig],
     ) -> Result<(), Self::Error> {
         let config = &configs[0];
@@ -98,7 +98,12 @@ impl<R: Runtime> TraceRunner<R> for ElemwiseRunner {
             RefLayout::Virtual(_) => inputs.shape_ref(&config.ref_layout, config.rank),
         };
         let working_units = shape.iter().product::<usize>() / config.width;
-        let cube_dim = CubeDim::new(client, working_units);
+        let cube_dim = CubeDim::new(client, working_units.min(u32::MAX as usize));
+        let required_cubes = working_units.div_ceil(cube_dim.num_elems() as usize);
+        assert!(
+            u32::try_from(required_cubes).is_ok(),
+            "elementwise fusion requires {required_cubes} workgroups, exceeding CubeCL's workgroup count limit"
+        );
         let cube_count = calculate_cube_count_elemwise(client, working_units, cube_dim);
         let address_type = inputs
             .required_address_type()
@@ -134,7 +139,9 @@ fn elemwise_fuse(
     multi_block_variables_init(&config, &mut outputs.variables);
 
     let mut locals = init_locals(inputs, outputs, &config);
-    let length = ref_len(inputs, &*outputs, &locals, &config);
+    // `pos` counts units of `config.width` elements, while the reference tensor may be launched
+    // with another vector size (an in-place output keeps its input's), so bound by elements.
+    let length = num_elements(&locals, &config) / config.width;
 
     if pos < length {
         fuse_on_write::<f32, DynSize>(inputs, outputs, &mut locals, pos, values, args, &config)
@@ -144,7 +151,7 @@ fn elemwise_fuse(
 /// Name of the element-wise fusion optimization.
 pub const NAME: &str = "ElementWise";
 
-impl<R: Runtime> FusedOperation<R> for ElemwiseOptimization<R> {
+impl FusedOperation for ElemwiseOptimization {
     fn max_relative_shape_id(&self) -> Option<usize> {
         self.trace.max_relative_shape_id()
     }
@@ -158,8 +165,8 @@ impl<R: Runtime> FusedOperation<R> for ElemwiseOptimization<R> {
 
     fn run(
         &mut self,
-        context: &mut Context<CubeFusionHandle<R>>,
-        _fallback: &dyn Fn(usize) -> Box<dyn FallbackOperation<R>>,
+        context: &mut Context<CubeFusionHandle>,
+        _fallback: &dyn Fn(usize) -> Box<dyn FallbackOperation>,
     ) {
         Self::execute(self, context)
     }
@@ -168,7 +175,7 @@ impl<R: Runtime> FusedOperation<R> for ElemwiseOptimization<R> {
         Self::to_state(self)
     }
 
-    fn from_state(device: &R::Device, state: Self::State) -> Self {
+    fn from_state(device: &cubecl::Device, state: Self::State) -> Self {
         Self::from_state(device, state)
     }
 }

@@ -1,6 +1,7 @@
 use super::base::{
     Error, FORMAT_VERSION, HEADER_SIZE, Header, MAX_CBOR_RECURSION_DEPTH, MAX_METADATA_SIZE,
     MAX_TENSOR_COUNT, MAX_TENSOR_SIZE, Metadata, TensorDescriptor, aligned_data_section_start,
+    validate_tensor_byte_len,
 };
 use super::tensor::Tensor;
 use alloc::format;
@@ -8,10 +9,11 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use burn_std::{Bytes, Shape};
 
-#[cfg(feature = "std")]
 use super::base::MAX_FILE_SIZE;
 #[cfg(feature = "std")]
 use alloc::vec;
+#[cfg(feature = "std")]
+use burn_std::OpenedFile;
 #[cfg(feature = "std")]
 use std::fs::File;
 #[cfg(feature = "std")]
@@ -19,12 +21,67 @@ use std::io::Read;
 #[cfg(feature = "std")]
 use std::path::Path;
 
+/// The size limits a [`Reader`] enforces. Defaults are [`MAX_FILE_SIZE`] and [`MAX_TENSOR_SIZE`].
+/// A caller loading trusted files can set either one with [`Reader::with_limits`]:
+///
+/// ```no_run
+/// use burn_pack::{Reader, ReaderLimits};
+///
+/// let limits = ReaderLimits::default()
+///     .with_max_file_size(2 * 1024 * 1024 * 1024 * 1024) // 2 TB
+///     .with_max_tensor_size(64 * 1024 * 1024 * 1024); // 64 GB
+/// let tensors = Reader::from_file("huge.bpk")?.with_limits(limits).into_tensors()?;
+/// # Ok::<(), burn_pack::Error>(())
+/// ```
+///
+/// Both are checked when tensor data is accessed, not when the reader is created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReaderLimits {
+    max_file_size: u64,
+    max_tensor_size: usize,
+}
+
+impl Default for ReaderLimits {
+    fn default() -> Self {
+        Self {
+            max_file_size: MAX_FILE_SIZE,
+            max_tensor_size: MAX_TENSOR_SIZE,
+        }
+    }
+}
+
+impl ReaderLimits {
+    /// The largest file, in bytes, a file-backed reader accepts. In-memory readers are not
+    /// affected.
+    pub fn with_max_file_size(mut self, bytes: u64) -> Self {
+        self.max_file_size = bytes;
+        self
+    }
+
+    /// The largest single tensor, in bytes.
+    pub fn with_max_tensor_size(mut self, bytes: usize) -> Self {
+        self.max_tensor_size = bytes;
+        self
+    }
+
+    /// The largest file, in bytes, a file-backed reader accepts.
+    pub fn max_file_size(&self) -> u64 {
+        self.max_file_size
+    }
+
+    /// The largest single tensor, in bytes.
+    pub fn max_tensor_size(&self) -> usize {
+        self.max_tensor_size
+    }
+}
+
 /// Reader for loading burnpack containers.
 pub struct Reader {
     metadata: Metadata,
     source: Source,
     /// Absolute byte offset where the (256-byte aligned) tensor data section starts.
     data_offset: usize,
+    limits: ReaderLimits,
 }
 
 impl Reader {
@@ -50,13 +107,28 @@ impl Reader {
 
     /// Load a pack from a file.
     ///
-    /// Only the header and metadata are read up front; the whole file is wrapped in a single
-    /// lazy [`Bytes::from_file`] source, and each tensor's data is a [`Bytes::view`] window into
-    /// it, read from disk only when accessed. This integrates with the Burn ecosystem's file
-    /// allocation (pinned-memory staging) for fast file-to-GPU transfers.
-    ///
     /// If `path` has no extension and does not exist as given, the canonical
     /// [`crate::EXTENSION`] (`.bpk`) is appended.
+    ///
+    /// # Assumptions
+    ///
+    /// The opened file's contents remain intact until the tensor data has been read.
+    ///
+    /// # Guarantees
+    ///
+    /// Only the header and metadata are read up front. Tensor data is read lazily through
+    /// [`Bytes::view`] windows into the opened file, even if the path is removed or atomically
+    /// replaced. The windows support pinned-memory staging for file-to-GPU transfers.
+    ///
+    /// The reader and any file-backed tensor bytes it yields keep the file handle open. After the
+    /// path is removed or replaced, the original file can still occupy disk space until that handle
+    /// closes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if opening the file, obtaining its size, or reading its header or metadata
+    /// fails. Also returns an error if the header or metadata is invalid, the format version is
+    /// unsupported, or the file is too short to contain the declared tensor data.
     #[cfg(feature = "std")]
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, Error> {
         let path = path.as_ref();
@@ -66,14 +138,38 @@ impl Reader {
             path.to_path_buf()
         };
 
-        let mut file = File::open(&path).map_err(io_err)?;
+        Self::from_resolved_file(&path)
+    }
+
+    /// Load a pack from a file using the exact path provided.
+    ///
+    /// Unlike [`from_file`](Self::from_file), this never appends [`crate::EXTENSION`] when the
+    /// requested path has no extension and does not probe for a fallback path. It is useful when
+    /// a higher-level caller has already applied its own path policy.
+    ///
+    /// # Assumptions
+    ///
+    /// The opened file's contents remain intact until the tensor data has been read.
+    ///
+    /// # Guarantees
+    ///
+    /// Lazy loading and file handle lifetime follow [`from_file`](Self::from_file).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same file I/O and format validation errors as [`from_file`](Self::from_file),
+    /// using the exact path provided.
+    #[cfg(feature = "std")]
+    pub fn from_file_exact<P: AsRef<Path>>(path: P) -> Result<Self, Error> {
+        Self::from_resolved_file(path.as_ref())
+    }
+
+    #[cfg(feature = "std")]
+    fn from_resolved_file(path: &Path) -> Result<Self, Error> {
+        let mut file = File::open(path)
+            .map_err(|e| Error::IoError(format!("cannot open '{}': {e}", path.display())))?;
 
         let file_size = file.metadata().map_err(io_err)?.len();
-        if file_size > MAX_FILE_SIZE {
-            return Err(Error::ValidationError(format!(
-                "File size {file_size} bytes exceeds maximum allowed size of {MAX_FILE_SIZE} bytes"
-            )));
-        }
 
         let mut header_bytes = [0u8; HEADER_SIZE];
         file.read_exact(&mut header_bytes).map_err(io_err)?;
@@ -83,7 +179,8 @@ impl Reader {
         file.read_exact(&mut metadata_bytes).map_err(io_err)?;
         let metadata = parse_metadata(&metadata_bytes)?;
 
-        let source = Source::File(Bytes::from_file(path.as_path(), file_size, 0));
+        let opened = OpenedFile::new(file, path);
+        let source = Source::File(Bytes::from_opened_file(&opened, file_size, 0));
         Self::assemble(&header, metadata, source, file_size as usize)
     }
 
@@ -98,20 +195,29 @@ impl Reader {
         source: Source,
         available: usize,
     ) -> Result<Self, Error> {
-        let metadata_end = HEADER_SIZE + header.metadata_size as usize;
-        validate_total_size(&metadata, metadata_end, available)?;
+        let data_offset = aligned_data_section_start(header.metadata_size as usize);
+        validate_total_size(&metadata, data_offset, available)?;
 
         Ok(Self {
             metadata,
             source,
-            data_offset: aligned_data_section_start(header.metadata_size as usize),
+            data_offset,
+            limits: ReaderLimits::default(),
         })
+    }
+
+    /// Enforce `limits` instead of the defaults for as long as this reader exists.
+    ///
+    /// See [`ReaderLimits`].
+    pub fn with_limits(mut self, limits: ReaderLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Consume the reader, returning all tensors in sorted (alphabetical) name order.
     ///
     /// Each tensor's bytes are a zero-copy [`Bytes::view`] window into the source — no per-tensor
-    /// copy. For an in-memory source the buffer is [shared](Bytes::shared) once here (a cheap
+    /// copy. For an in-memory source the buffer is [shared](Bytes::into_shared) once here (a cheap
     /// `Arc` move, never a data copy) to make those views available; for a file source the windows
     /// are file-backed and read lazily on access. Consuming `self` lets us hand the source's
     /// ownership to the views directly, so loading never reads or copies tensor data eagerly.
@@ -120,13 +226,16 @@ impl Reader {
             metadata,
             source,
             data_offset,
+            limits,
         } = self;
+        #[cfg(feature = "std")]
+        check_file_size(&source, &limits)?;
 
         // Make the source view-capable: a plain in-memory buffer has no zero-copy window until
         // it's shared behind an `Arc`, whereas a file-backed source already windows lazily (and
         // must NOT be shared, or every view would materialize the whole file).
         let source = match source {
-            Source::Memory(bytes) => bytes.shared(),
+            Source::Memory(bytes) => bytes.into_shared(),
             #[cfg(feature = "std")]
             Source::File(bytes) => bytes,
         };
@@ -134,6 +243,7 @@ impl Reader {
         let mut tensors = Vec::with_capacity(metadata.tensors.len());
         for (name, descriptor) in &metadata.tensors {
             let (start, end) = tensor_range(data_offset, name, descriptor)?;
+            check_tensor_size(name, start, end, &limits)?;
             let bytes = source.view(start, end).map_err(|_| {
                 Error::ValidationError(format!(
                     "Tensor '{name}' data range {start}..{end} could not be viewed (source is {} bytes)",
@@ -174,7 +284,10 @@ impl Reader {
             .tensors
             .get(name)
             .ok_or_else(|| Error::TensorNotFound(name.to_string()))?;
+        #[cfg(feature = "std")]
+        check_file_size(&self.source, &self.limits)?;
         let (start, end) = tensor_range(self.data_offset, name, descriptor)?;
+        check_tensor_size(name, start, end, &self.limits)?;
 
         match &self.source {
             #[cfg(feature = "std")]
@@ -224,13 +337,43 @@ fn tensor_range(
             "Tensor '{name}' has corrupted offset data: end {end} < start {start}"
         )));
     }
-    if end - start > MAX_TENSOR_SIZE {
+    Ok((start, end))
+}
+
+/// Reject a tensor larger than the limits allow.
+fn check_tensor_size(
+    name: &str,
+    start: usize,
+    end: usize,
+    limits: &ReaderLimits,
+) -> Result<(), Error> {
+    let max_tensor_size = limits.max_tensor_size;
+    if end - start > max_tensor_size {
         return Err(Error::ValidationError(format!(
-            "Tensor '{name}' size {} exceeds maximum allowed size of {MAX_TENSOR_SIZE} bytes (potential DoS attack)",
+            "Tensor '{name}' size {} exceeds maximum allowed size of {max_tensor_size} bytes \
+             (potential DoS attack; raise it with `Reader::with_limits`)",
             end - start
         )));
     }
-    Ok((start, end))
+    Ok(())
+}
+
+/// Reject a file-backed source larger than the limits allow.
+#[cfg(feature = "std")]
+fn check_file_size(source: &Source, limits: &ReaderLimits) -> Result<(), Error> {
+    match source {
+        Source::File(bytes) => {
+            let (file_size, max_file_size) = (bytes.len() as u64, limits.max_file_size);
+            if file_size > max_file_size {
+                return Err(Error::ValidationError(format!(
+                    "File size {file_size} bytes exceeds maximum allowed size of \
+                     {max_file_size} bytes (raise it with `Reader::with_limits`)"
+                )));
+            }
+            Ok(())
+        }
+        Source::Memory(_) => Ok(()),
+    }
 }
 
 /// Parse and validate a header from a buffer that starts with it.
@@ -268,24 +411,24 @@ fn parse_metadata(bytes: &[u8]) -> Result<Metadata, Error> {
 /// Ensure the available bytes can hold every tensor the metadata claims.
 fn validate_total_size(
     metadata: &Metadata,
-    metadata_end: usize,
+    data_offset: usize,
     available: usize,
 ) -> Result<(), Error> {
-    if metadata.tensors.is_empty() {
-        return Ok(());
+    let mut min_size = None;
+    for (name, descriptor) in &metadata.tensors {
+        let (start, end) = tensor_range(data_offset, name, descriptor)?;
+        validate_tensor_byte_len(
+            name,
+            descriptor.dtype,
+            &descriptor.shape,
+            (end - start) as u64,
+        )?;
+        min_size = Some(min_size.map_or(end, |current: usize| current.max(end)));
     }
-    let max_offset = metadata
-        .tensors
-        .values()
-        .map(|t| t.data_offsets.1)
-        .max()
-        .unwrap_or(0);
-    let max_offset: usize = max_offset.try_into().map_err(|_| {
-        Error::ValidationError(format!("Data offset {max_offset} exceeds platform maximum"))
-    })?;
-    let min_size = metadata_end
-        .checked_add(max_offset)
-        .ok_or_else(|| Error::ValidationError("File size calculation overflow".into()))?;
+
+    let Some(min_size) = min_size else {
+        return Ok(());
+    };
     if available < min_size {
         return Err(Error::ValidationError(format!(
             "File truncated: expected at least {min_size} bytes, got {available} bytes"
@@ -351,6 +494,7 @@ fn io_err(e: std::io::Error) -> Error {
 mod tests {
     use super::*;
     use crate::{TENSOR_ALIGNMENT, Tensor, Writer};
+    use alloc::collections::BTreeMap;
     use burn_std::DType;
 
     fn tensor(name: &str, elems: usize) -> Tensor {
@@ -361,6 +505,43 @@ mod tests {
             None,
             Bytes::from_bytes_vec(alloc::vec![0u8; elems * 4]),
         )
+    }
+
+    fn pack_with_descriptor(shape: Vec<u64>, data_len: u64) -> Bytes {
+        let mut tensors = BTreeMap::new();
+        tensors.insert(
+            "weight".to_string(),
+            TensorDescriptor {
+                dtype: DType::F32,
+                shape,
+                data_offsets: (0, data_len),
+                param_id: None,
+            },
+        );
+        let metadata = Metadata {
+            tensors,
+            metadata: BTreeMap::new(),
+            scalars: BTreeMap::new(),
+        };
+        let mut metadata_bytes = Vec::new();
+        ciborium::ser::into_writer(&metadata, &mut metadata_bytes).unwrap();
+        let header = Header::new(metadata_bytes.len() as u32);
+        let data_offset = aligned_data_section_start(metadata_bytes.len());
+
+        let mut bytes = header.into_bytes().to_vec();
+        bytes.extend(metadata_bytes);
+        bytes.resize(data_offset + data_len as usize, 0);
+        Bytes::from_bytes_vec(bytes)
+    }
+
+    fn assert_byte_length_error(bytes: Bytes, expected: &str) {
+        match Reader::from_bytes(bytes) {
+            Err(Error::ValidationError(message)) => assert!(
+                message.contains(expected),
+                "expected error containing {expected:?}, got {message:?}"
+            ),
+            _ => panic!("expected a byte-length validation error"),
+        }
     }
 
     #[test]
@@ -378,5 +559,23 @@ mod tests {
                 "tensor '{name}' start offset is not 256-aligned"
             );
         }
+    }
+
+    #[test]
+    fn rejects_tensor_data_shorter_than_declared_shape() {
+        assert_byte_length_error(pack_with_descriptor(vec![2, 3], 16), "need 24");
+    }
+
+    #[test]
+    fn rejects_tensor_data_longer_than_declared_shape() {
+        assert_byte_length_error(pack_with_descriptor(vec![2, 3], 32), "need 24");
+    }
+
+    #[test]
+    fn rejects_tensor_byte_length_overflow() {
+        assert_byte_length_error(
+            pack_with_descriptor(vec![u64::MAX, 2], 0),
+            "calculation overflows u64",
+        );
     }
 }

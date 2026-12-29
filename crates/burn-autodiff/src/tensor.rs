@@ -2,26 +2,59 @@ use crate::{
     checkpoint::{base::Checkpointer, builder::CheckpointerBuilder},
     grads::{BackwardMode, Gradients},
     graph::{ComputingProperty, Node, NodeId, NodeRef, Parent, Requirement, Step},
+    ops::NodeGuard,
     runtime::{AutodiffClient, AutodiffClientImpl},
 };
-#[cfg(feature = "std")]
-use crate::{distributed::DistributedGradientRegistration, grads::GradSyncContext};
 use alloc::{boxed::Box, vec};
 use burn_backend::{Backend, BackendTypes, TensorMetadata};
-
-#[cfg(target_has_atomic = "ptr")]
-use alloc::sync::Arc;
-
-#[cfg(not(target_has_atomic = "ptr"))]
-use portable_atomic_util::Arc;
+use burn_std::sync::Arc;
 
 use burn_backend::distributed::{DistributedParamId, DistributedParams};
 
+/// A backend tensor with autodiff ownership.
+///
+/// Use [`Self::node`] to prepare dependent operations and [`Self::primitive`] to
+/// borrow the backend primitive. [`Self::into_parts`] moves both out together.
 #[derive(Debug, Clone)]
 pub struct AutodiffTensor<B: BackendTypes> {
-    pub primitive: B::FloatTensorPrimitive,
-    pub node: NodeRef,
-    pub rc: NodeRefCount,
+    pub(crate) primitive: B::FloatTensorPrimitive,
+    pub(crate) node: NodeRef,
+    pub(crate) rc: NodeRefCount,
+}
+
+impl<B: BackendTypes> AutodiffTensor<B> {
+    /// Returns a guard that keeps this node available while preparing a dependent operation.
+    ///
+    /// Pass it to [`crate::ops::Backward::prepare`] before consuming the primitive.
+    pub fn node(&self) -> NodeGuard {
+        NodeGuard::new(self.node.clone(), self.rc.clone())
+    }
+
+    /// Returns the node identifier without retaining the node.
+    pub fn id(&self) -> NodeId {
+        self.node.id
+    }
+
+    /// Borrows the inner backend's tensor primitive.
+    pub fn primitive(&self) -> &B::FloatTensorPrimitive {
+        &self.primitive
+    }
+
+    /// Consumes the tensor, releasing its autodiff reference.
+    ///
+    /// When recording a dependent operation, obtain a guard with [`Self::node`]
+    /// first, or use [`Self::into_parts`] to keep the input available.
+    pub fn into_primitive(self) -> B::FloatTensorPrimitive {
+        self.primitive
+    }
+
+    /// Moves out the primitive and its node guard without cloning either.
+    ///
+    /// Pass the guard to the operation's preparation so it remains alive through
+    /// child registration. Do not store it in backward or checkpoint state.
+    pub fn into_parts(self) -> (B::FloatTensorPrimitive, NodeGuard) {
+        (self.primitive, NodeGuard::new(self.node, self.rc))
+    }
 }
 
 impl<B: BackendTypes> TensorMetadata for AutodiffTensor<B> {
@@ -60,10 +93,6 @@ impl Step for RootStep {
         // Nothing to do
     }
 
-    fn node(&self) -> NodeId {
-        self.node.id
-    }
-
     fn parents(&self) -> &[Parent] {
         &self.node.parents
     }
@@ -77,7 +106,55 @@ impl Step for RootStep {
     }
 }
 
+/// Records where a distributed parameter will receive its gradient.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+struct DistributedRootStep {
+    root: RootStep,
+    backend: crate::graph::DistributedBackend,
+    device: burn_backend::DeviceId,
+}
+
+#[cfg(feature = "std")]
+impl Step for DistributedRootStep {
+    fn step(self: Box<Self>, _grads: &mut Gradients, _checkpointer: &mut Checkpointer) {
+        // Root steps have no gradient computation.
+    }
+
+    fn parents(&self) -> &[Parent] {
+        self.root.parents()
+    }
+
+    fn depth(&self) -> usize {
+        self.root.depth()
+    }
+
+    fn distributed_params(&self) -> Option<DistributedParams> {
+        self.root.distributed_params()
+    }
+
+    fn distributed_location(
+        &self,
+    ) -> Option<(crate::graph::DistributedBackend, burn_backend::DeviceId)> {
+        Some((self.backend, self.device))
+    }
+}
+
 impl<B: Backend> AutodiffTensor<B> {
+    fn register_root(self) -> Self {
+        let root = RootStep::new(self.node.clone());
+        #[cfg(feature = "std")]
+        if self.node.distributed_params.is_some() {
+            let step = DistributedRootStep {
+                root,
+                device: burn_backend::DeviceOps::id(&self.primitive.device()),
+                backend: crate::graph::DistributedBackend::for_tensor::<B>(&self.primitive),
+            };
+            return self.register_step(step, CheckpointerBuilder::default());
+        }
+        self.register_step(root, CheckpointerBuilder::default())
+    }
+
     /// Create a new leaf tensor.
     pub fn new(primitive: B::FloatTensorPrimitive) -> Self {
         let id = NodeId::new();
@@ -125,46 +202,20 @@ impl<B: Backend> AutodiffTensor<B> {
                     self.node.distributed_params.clone(),
                 )
                 .into();
-                let step = RootStep::new(self.node.clone());
-
-                self.register_step(step, CheckpointerBuilder::default())
+                self.register_root()
             }
         }
     }
 
     /// Create a tensor from parent infos.
-    pub fn from_parents(
+    pub(crate) fn from_parents(
         primitive: B::FloatTensorPrimitive,
         parent_nodes: &[NodeRef],
         requirement: Requirement,
         computing_properties: ComputingProperty,
     ) -> Self {
-        let order = parent_nodes
-            .iter()
-            .map(|node| node.order)
-            .reduce(usize::max)
-            .unwrap_or(0)
-            + 1;
-
-        let client = parent_nodes
-            .first()
-            .map(|node| node.client.clone())
-            .unwrap_or_else(AutodiffClientImpl::new);
-
-        let node: NodeRef = Node::new(
-            parent_nodes
-                .iter()
-                .filter_map(|node| node.clone_if_require_grad())
-                .map(|node| Parent::new(node.id))
-                .collect(),
-            order,
-            NodeId::new(),
-            requirement,
-            computing_properties,
-            client,
-            None,
-        )
-        .into();
+        let node: NodeRef =
+            Node::from_parents(parent_nodes, requirement, computing_properties).into();
 
         Self {
             rc: Arc::new(node.id),
@@ -177,8 +228,9 @@ impl<B: Backend> AutodiffTensor<B> {
     ///
     /// # Warning
     ///
-    /// This should be called only once per tensor.
-    pub fn register_step<S: Step + 'static>(
+    /// This should be called only once per tensor. Custom operations must keep
+    /// their input `NodeGuard`s alive until this method returns.
+    pub(crate) fn register_step<S: Step + 'static>(
         self,
         step_that_created_the_tensor: S,
         actions: CheckpointerBuilder,
@@ -189,10 +241,6 @@ impl<B: Backend> AutodiffTensor<B> {
             actions,
         );
         self
-    }
-
-    pub fn into_primitive(self) -> B::FloatTensorPrimitive {
-        self.primitive
     }
 
     #[cfg(not(feature = "std"))]
@@ -221,6 +269,10 @@ impl<B: Backend> AutodiffTensor<B> {
     /// # Arguments
     ///
     /// * `param_id` - The module tensor's [`DistributedParamId`].
+    ///
+    /// # Panics
+    ///
+    /// With the `std` feature, registering a nested autodiff gradient for synchronization panics.
     pub fn grad_distributed(mut self, param_id: DistributedParamId) -> Self {
         self.node = Node::new(
             vec![],
@@ -232,30 +284,16 @@ impl<B: Backend> AutodiffTensor<B> {
             Some(DistributedParams { param_id }),
         )
         .into();
-        let step = RootStep::new(self.node.clone());
-
-        self.register_step(step, CheckpointerBuilder::default())
+        self.register_root()
     }
 }
 
 #[cfg(feature = "std")]
 impl<B: Backend> AutodiffTensor<B> {
     pub fn backward(self) -> Gradients {
-        let device = self.primitive.device();
-        let device_cloned = device.clone();
         let client = self.node.client.clone();
-
-        let mode = BackwardMode::Distributed(Box::new(|ctx: GradSyncContext| {
-            let registration = DistributedGradientRegistration::<B>::new(
-                ctx.n_required_map,
-                ctx.distributed_params,
-                device_cloned,
-            );
-            Box::new(registration)
-        }));
-
-        let grads = AutodiffClient::backward::<B>(&client, self, mode);
-        B::submit_sync_collective(&device);
+        let mut grads = AutodiffClient::backward::<B>(&client, self, BackwardMode::Distributed);
+        grads.finish_distributed();
         grads
     }
 }

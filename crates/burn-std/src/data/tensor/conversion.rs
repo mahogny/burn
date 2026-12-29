@@ -7,12 +7,36 @@ use bytemuck::{AnyBitPattern, CheckedBitPattern, Zeroable, cast_mut};
 use crate::element::{Element, ElementConversion};
 use crate::tensor::DType;
 use crate::{
-    BoolStore, QuantMode, QuantScheme, QuantValue, QuantizedBytes, Reader, Writer, bf16, f16,
+    BoolStore, QuantScheme, QuantValue, QuantizedBytes, Reader, Writer, bf16, f16, flex32,
 };
 
-use super::{DataError, TensorData};
+use super::{DataError, TensorData, TensorReadError};
 
 impl TensorData {
+    /// Converts the sole element to `E` regardless of the tensor's rank.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorReadError::InvalidShape`] if the data does not contain exactly one element,
+    /// or [`TensorReadError::Data`] if the element cannot be read or converted.
+    pub fn try_into_scalar<E: Element>(self) -> Result<E, TensorReadError> {
+        let actual = self.num_elements();
+        if actual != 1 {
+            return Err(TensorReadError::InvalidShape {
+                expected: 1,
+                actual,
+            });
+        }
+
+        match self.try_into_vec_as::<E>()?.as_slice() {
+            [value] => Ok(*value),
+            values => Err(TensorReadError::InvalidShape {
+                expected: 1,
+                actual: values.len(),
+            }),
+        }
+    }
+
     /// Copies and converts the data to a [`Vec<E>`].
     ///
     /// By contract, this is equivalent to:
@@ -102,6 +126,11 @@ impl TensorData {
 
     /// Returns an iterator over the values of the tensor data.
     pub fn iter<E: Element>(&self) -> Box<dyn Iterator<Item = E> + '_> {
+        self.iter_exact::<E>()
+    }
+
+    /// Returns an exact-size iterator for internal data comparisons.
+    pub(crate) fn iter_exact<E: Element>(&self) -> Box<dyn ExactSizeIterator<Item = E> + '_> {
         if E::dtype() == self.dtype {
             Box::new(bytemuck::checked::cast_slice(&self.bytes).iter().copied())
         } else {
@@ -173,7 +202,6 @@ impl TensorData {
                 ),
                 DType::QFloat(scheme) => match scheme {
                     QuantScheme {
-                        mode: QuantMode::Symmetric,
                         value:
                             QuantValue::Q8F
                             | QuantValue::Q8S
@@ -201,15 +229,19 @@ impl TensorData {
                         )
                     }
                     QuantScheme {
-                        mode: QuantMode::Symmetric,
                         value:
-                            QuantValue::E4M3 | QuantValue::E5M2 | QuantValue::E2M1,
+                            QuantValue::E4M3
+                            | QuantValue::E5M2
+                            | QuantValue::E2M1
+                            | QuantValue::F32
+                            | QuantValue::F16
+                            | QuantValue::BF16,
                         ..
                     } => {
                         unimplemented!("Not yet implemented for iteration");
                     }
                     QuantScheme {
-                        mode: QuantMode::Lookup,
+                        value: QuantValue::Index8 | QuantValue::Index4 | QuantValue::Index2,
                         ..
                     } => {
                         unimplemented!("lookup quantization is not supported for iteration");
@@ -312,7 +344,8 @@ impl TensorData {
         // Convert target dtype to generic parameter.
         match dtype {
             DType::F64 => self.try_convert_inplace::<Current, f64>(),
-            DType::F32 | DType::Flex32 => self.try_convert_inplace::<Current, f32>(),
+            DType::F32 => self.try_convert_inplace::<Current, f32>(),
+            DType::Flex32 => self.try_convert_inplace::<Current, flex32>(),
             DType::F16 => self.try_convert_inplace::<Current, f16>(),
             DType::BF16 => self.try_convert_inplace::<Current, bf16>(),
             DType::I64 => self.try_convert_inplace::<Current, i64>(),
@@ -412,7 +445,8 @@ impl TensorData {
         // Convert target dtype to generic parameter.
         match dtype {
             DType::F64 => self.try_convert_clone::<Current, f64>(),
-            DType::F32 | DType::Flex32 => self.try_convert_clone::<Current, f32>(),
+            DType::F32 => self.try_convert_clone::<Current, f32>(),
+            DType::Flex32 => self.try_convert_clone::<Current, flex32>(),
             DType::F16 => self.try_convert_clone::<Current, f16>(),
             DType::BF16 => self.try_convert_clone::<Current, bf16>(),
             DType::I64 => self.try_convert_clone::<Current, i64>(),
@@ -476,5 +510,47 @@ impl TensorData {
         }
 
         Ok(TensorData::new(out, self.shape))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scalar_read_converts_to_requested_element() {
+        let scalar = TensorData::from([3i32]).try_into_scalar::<u64>().unwrap();
+
+        assert_eq!(scalar, 3);
+    }
+
+    #[test]
+    fn scalar_read_rejects_multiple_elements() {
+        let error = TensorData::from([1i32, 2])
+            .try_into_scalar::<u64>()
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            TensorReadError::InvalidShape {
+                expected: 1,
+                actual: 2
+            }
+        ));
+    }
+
+    #[test]
+    fn scalar_read_rejects_empty_data() {
+        let error = TensorData::from([0i32; 0])
+            .try_into_scalar::<u64>()
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            TensorReadError::InvalidShape {
+                expected: 1,
+                actual: 0
+            }
+        ));
     }
 }

@@ -1,11 +1,13 @@
+use crate::Initializer;
+use crate::modules::bounds;
 use burn_core as burn;
 
 use crate::norm::group_norm;
 use burn::config::Config;
-use burn::module::Initializer;
+use burn::instrument::{self, Bounds, compute};
 use burn::module::{Content, DisplaySettings, ModuleDisplay};
 use burn::module::{Module, Param};
-use burn::tensor::{Device, Tensor};
+use burn::tensor::{Device, Tensor, assert_shape};
 
 /// Configuration to create a [InstanceNorm](InstanceNorm) layer using the [init function](InstanceNormConfig::init).
 #[derive(Debug, Config)]
@@ -79,6 +81,19 @@ impl InstanceNormConfig {
 }
 
 impl InstanceNorm {
+    /// The floor for a normalization alone: read the input and the parameters once, write the
+    /// output once. The statistics are a pass over the same bytes, so no arithmetic is declared.
+    fn bounds<const D: usize>(&self, input: &Tensor<D>) -> Bounds {
+        Bounds {
+            read: instrument::tensor_bytes(input)
+                + bounds::optional_parameter(&self.gamma)
+                + bounds::optional_parameter(&self.beta),
+            write: instrument::tensor_bytes(input),
+            flops: 0,
+            fp4_flops: 0,
+        }
+    }
+
     /// Applies the forward pass on the input tensor.
     ///
     /// See also [InstanceNormConfig](InstanceNormConfig) for more information.
@@ -87,7 +102,14 @@ impl InstanceNorm {
     ///
     /// - input: `[batch_size, num_channels, *]`
     /// - output: `[batch_size, num_channels, *]`
+    ///
+    /// # Panics
+    ///
+    /// Panics if the input has rank < 2 or its second axis is not `num_channels`.
+    #[compute(bounds = Self::bounds)]
     pub fn forward<const D: usize>(&self, input: Tensor<D>) -> Tensor<D> {
+        assert_shape!(input, [_, self.num_channels, ..]);
+
         // Instance norm is equivalent to group norm when the number of groups is equal to the number of channels.
         let num_groups = self.num_channels;
 
@@ -105,6 +127,16 @@ mod tests {
     use burn::tensor::TensorData;
     use burn::tensor::Tolerance;
     type FT = f32;
+
+    #[test]
+    #[should_panic(
+        expected = "assert_shape!(input, [_, self.num_channels, ..]): axis 1 expected 6, got 4"
+    )]
+    fn input_channels_must_match() {
+        let device = Default::default();
+        let module = InstanceNormConfig::new(6).init(&device);
+        let _ = module.forward(Tensor::<3>::zeros([1, 4, 2], &device));
+    }
 
     #[test]
     fn instance_norm_forward_affine_false() {

@@ -2,6 +2,10 @@
 pub mod container;
 /// Tensor data type definitions.
 pub mod dtype;
+mod int_range;
+pub use int_range::{IntRange, IntRangeArg, IntRangeError};
+/// The order a tensor's dimensions occupy memory in.
+pub mod layout;
 /// Batched matmul transformation utilities.
 pub mod matmul;
 /// Quantization data representation.
@@ -12,6 +16,7 @@ pub mod shape;
 pub mod slice;
 
 pub use dtype::*;
+pub use layout::*;
 pub use matmul::*;
 pub use quantization::*;
 pub use shape::*;
@@ -24,16 +29,27 @@ pub use cubecl_zspace::{Strides, metadata::Metadata, strides};
 ///
 /// A tensor is considered contiguous if its elements are stored in memory
 /// such that the stride at position `k` is equal to the product of the shapes
-/// of all dimensions greater than `k`.
+/// of all dimensions greater than `k`, except for dimensions of size one.
 ///
-/// This means that strides increase as you move from the rightmost to the leftmost dimension.
+/// This means that strides increase as you move from the rightmost to the leftmost dimension,
+/// ignoring dimensions of size one.
+///
+/// Dimensions of size one may have any stride, including zero, since their stride is never applied.
 pub fn is_contiguous(shape: &[usize], strides: &[usize]) -> bool {
     if shape.is_empty() {
         return true;
     }
 
-    for (&expected, &stride) in contiguous_strides(shape).iter().zip(strides) {
-        if expected != stride {
+    // A dimension of size one is visited once, so its stride is never applied and can hold
+    // anything: a permute leaves whatever the axis carried before, and broadcast views use 0.
+    // Comparing it would report a contiguous tensor as strided, as [2, 3, 1] with strides
+    // [3, 1, 3] coming out of `permute([0, 2, 1])`.
+    for ((&expected, &stride), &dim) in contiguous_strides(shape)
+        .iter()
+        .zip(strides)
+        .zip(shape.iter())
+    {
+        if dim != 1 && expected != stride {
             return false;
         }
     }
@@ -155,7 +171,22 @@ impl ReshapeAnalysis {
 
 /// Returns the proper action to take when reshaping a tensor.
 pub fn reshape_action(shape: &Shape, strides: &Strides, shape_new: &Shape) -> ReshapeAction {
-    reshape_analysis(shape, Some(strides), shape_new).action(shape, strides, shape_new)
+    match reshape_analysis(shape, Some(strides), shape_new).action(shape, strides, shape_new) {
+        // Dimensions of size one are never stepped along, so adding or removing them moves no
+        // element, however the others are strided.
+        ReshapeAction::Recompute if same_wide_dims(shape, shape_new) => {
+            ReshapeAction::UpdateStrides {
+                strides: split_strides(shape, strides, shape_new),
+            }
+        }
+        action => action,
+    }
+}
+
+/// Whether two shapes differ only by dimensions of size one.
+fn same_wide_dims(shape: &[usize], shape_new: &[usize]) -> bool {
+    let wide = |dim: &&usize| **dim != 1;
+    shape.iter().filter(wide).eq(shape_new.iter().filter(wide))
 }
 
 /// Calculate the new strides given added batch dimensions.
@@ -277,6 +308,7 @@ pub fn reshape_analysis(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{vec, vec::Vec};
 
     #[test]
     fn test_reshape_analysis_is_contiguous() {
@@ -300,13 +332,31 @@ mod tests {
         assert_eq!(analysis, ReshapeAnalysis::IsContiguous)
     }
 
+    // [32, 1, 1, 1] with strides [1, 32, 32, 32] is contiguous: only the first axis is
+    // ever indexed, and it steps by one. The trailing strides belong to axes of size one
+    // and are never applied, so the analysis short-circuits before reaching the batch and
+    // split branches, which the three tests below cover with genuinely strided inputs.
+    #[test]
+    fn test_reshape_analysis_unit_axes_are_contiguous() {
+        for shape_new in [
+            [1, 1, 32, 1, 1, 1].as_slice(),
+            [32, 1, 1, 1, 1].as_slice(),
+            [4, 8, 1, 1, 1].as_slice(),
+        ] {
+            let analysis = reshape_analysis(
+                &[32, 1, 1, 1].into(),
+                Some(&[1, 32, 32, 32].into()),
+                &shape_new.into(),
+            );
+
+            assert_eq!(analysis, ReshapeAnalysis::IsContiguous, "{shape_new:?}")
+        }
+    }
+
     #[test]
     fn test_reshape_analysis_broadcasted_batch() {
-        let analysis = reshape_analysis(
-            &[32, 1, 1, 1].into(),
-            Some(&[1, 32, 32, 32].into()),
-            &[1, 1, 32, 1, 1, 1].into(),
-        );
+        let analysis =
+            reshape_analysis(&[32, 32].into(), Some(&[1, 32].into()), &[1, 32, 32].into());
 
         assert_eq!(analysis, ReshapeAnalysis::Broadcasted)
     }
@@ -314,24 +364,64 @@ mod tests {
     #[test]
     fn test_reshape_analysis_unsqueeze_split() {
         // Unsqueeze
-        let analysis = reshape_analysis(
-            &[32, 1, 1, 1].into(),
-            Some(&[1, 32, 32, 32].into()),
-            &[32, 1, 1, 1, 1].into(),
-        );
+        let analysis =
+            reshape_analysis(&[32, 32].into(), Some(&[1, 32].into()), &[32, 32, 1].into());
 
         assert_eq!(analysis, ReshapeAnalysis::Split)
     }
 
     #[test]
     fn test_reshape_analysis_split() {
-        let analysis = reshape_analysis(
-            &[32, 1, 1, 1].into(),
-            Some(&[1, 32, 32, 32].into()),
-            &[4, 8, 1, 1, 1].into(),
-        );
+        let analysis =
+            reshape_analysis(&[32, 32].into(), Some(&[1, 32].into()), &[4, 8, 32].into());
 
         assert_eq!(analysis, ReshapeAnalysis::Split)
+    }
+
+    #[test]
+    fn test_reshape_action_only_unit_dims_keeps_strides() {
+        // A column range of a wider matrix, a permuted matrix and a broadcast row.
+        type Case = (Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>);
+        let cases: [Case; 9] = [
+            (
+                vec![4, 1, 6],
+                vec![8, 8, 1],
+                vec![4, 1, 1, 6],
+                vec![8, 8, 8, 1],
+            ),
+            (vec![4, 1, 6], vec![8, 8, 1], vec![4, 6], vec![8, 1]),
+            (
+                vec![2, 3, 1, 5],
+                vec![30, 10, 10, 1],
+                vec![2, 3, 5],
+                vec![30, 10, 1],
+            ),
+            (vec![4, 1, 6], vec![1, 1, 4], vec![4, 6], vec![1, 4]),
+            (vec![4, 1, 6], vec![0, 6, 1], vec![4, 6], vec![0, 1]),
+            // A trailing unit, a unit that moves, equal extents and an empty matrix.
+            (vec![4, 6, 1], vec![8, 1, 1], vec![4, 6], vec![8, 1]),
+            (vec![4, 1, 6], vec![8, 8, 1], vec![1, 4, 6], vec![8, 8, 1]),
+            (vec![6, 1, 6], vec![8, 8, 1], vec![6, 6], vec![8, 1]),
+            (vec![0, 1, 6], vec![8, 8, 1], vec![0, 6], vec![8, 1]),
+        ];
+        for (shape, strides, shape_new, expected) in cases {
+            let action = reshape_action(
+                &shape.clone().into(),
+                &strides.into(),
+                &shape_new.clone().into(),
+            );
+            let ReshapeAction::UpdateStrides { strides } = action else {
+                panic!("{shape:?} to {shape_new:?} should be a view, got {action:?}");
+            };
+            assert_eq!(strides.as_ref(), expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn test_reshape_action_merging_strided_dims_recomputes() {
+        let action = reshape_action(&[4, 1, 6].into(), &[8, 8, 1].into(), &[24].into());
+
+        assert!(matches!(action, ReshapeAction::Recompute));
     }
 
     #[test]

@@ -1,13 +1,31 @@
-use super::{conv, ctc, linear, pool};
+pub use super::attention::AttentionCache;
+use super::{attention, conv, ctc, linear, pool};
 use crate::ops::unfold::{create_unfolding_weight, unfold4d_using_conv2d};
 use crate::tensor::{BoolTensor, FloatTensor, IntTensor};
 use crate::{Backend, Scalar, TensorMetadata};
+#[allow(deprecated)]
 pub use burn_std::ops::{
-    AttentionModuleOptions, ConvOptions, ConvTransposeOptions, DeformConvOptions,
-    GridSampleOptions, GridSamplePaddingMode, InterpolateMode, InterpolateOptions, PadMode,
+    AttentionModuleOptions, AvgPoolOptions, CausalAlignment, ConvOptions, ConvTransposeOptions,
+    CoordinateTransformMode, DeformConvOptions, GridSampleMode, GridSampleOptions,
+    GridSamplePaddingMode, InterpolateMode, InterpolateOptions, MaxPoolOptions, PadMode,
     PaddedConvOptions, UnfoldOptions,
 };
-use burn_std::{IntDType, Shape};
+use burn_std::{IndexingUpdateOp, IntDType, Shape};
+
+/// Gradients computed during the backward pass for each input of
+/// [attention_with_logsumexp](ModuleOps::attention_with_logsumexp).
+#[derive(new)]
+pub struct AttentionBackward<B: Backend> {
+    /// Query gradient, `[batch_size, num_heads, seq_len_q, head_dim]`.
+    pub query_grad: FloatTensor<B>,
+
+    /// Key gradient, `[batch_size, num_kv_heads, seq_len_k, head_dim]`: every query head of a
+    /// group summed into its key head.
+    pub key_grad: FloatTensor<B>,
+
+    /// Value gradient, `[batch_size, num_kv_heads, seq_len_k, val_dim]`.
+    pub value_grad: FloatTensor<B>,
+}
 
 /// Gradient computed during the backward pass for each tensor used by [conv2d](ModuleOps::conv2d).
 #[derive(new)]
@@ -78,9 +96,53 @@ pub struct MaxPool2dBackward<B: Backend> {
     pub x_grad: FloatTensor<B>,
 }
 
+/// Results from [batch_norm_train](ModuleOps::batch_norm_train).
+#[derive(new)]
+pub struct BatchNormTrain<B: Backend> {
+    /// The normalized input.
+    pub output: FloatTensor<B>,
+
+    /// The batch mean per channel, `[channels]`.
+    pub mean: FloatTensor<B>,
+
+    /// The biased batch variance per channel, `[channels]`.
+    pub variance: FloatTensor<B>,
+}
+
+/// Gradient computed during the backward pass for each tensor used by
+/// [batch_norm_train](ModuleOps::batch_norm_train).
+#[derive(new)]
+pub struct BatchNormTrainBackward<B: Backend> {
+    /// Gradient of the input.
+    pub x_grad: FloatTensor<B>,
+
+    /// Gradient of `gamma`, `[channels]`.
+    pub gamma_grad: FloatTensor<B>,
+
+    /// Gradient of `beta`, `[channels]`.
+    pub beta_grad: FloatTensor<B>,
+}
+
 /// Results from [max_pool2d](ModuleOps::max_pool2d_with_indices).
 #[derive(new)]
 pub struct MaxPool2dWithIndices<B: Backend> {
+    /// The output tensor.
+    pub output: FloatTensor<B>,
+
+    /// The indices tensor.
+    pub indices: IntTensor<B>,
+}
+
+/// Gradient computed during the backward pass for each tensor used by [max_pool3d](ModuleOps::max_pool3d).
+#[derive(new, Debug, Clone)]
+pub struct MaxPool3dBackward<B: Backend> {
+    /// Gradient.
+    pub x_grad: FloatTensor<B>,
+}
+
+/// Results from [max_pool3d](ModuleOps::max_pool3d_with_indices).
+#[derive(new, Debug, Clone)]
+pub struct MaxPool3dWithIndices<B: Backend> {
     /// The output tensor.
     pub output: FloatTensor<B>,
 
@@ -95,110 +157,8 @@ pub struct InterpolateBackward<B: Backend> {
     pub x_grad: FloatTensor<B>,
 }
 
-/// Batch normalization output and saved training statistics.
-#[derive(new)]
-pub struct BatchNormTraining<B: Backend> {
-    /// Normalized output.
-    pub output: FloatTensor<B>,
-    /// Per-channel batch mean.
-    pub mean: FloatTensor<B>,
-    /// Per-channel inverse standard deviation.
-    pub inv_std: FloatTensor<B>,
-}
-
-/// Gradients for a training batch normalization operation.
-#[derive(new)]
-pub struct BatchNormBackward<B: Backend> {
-    /// Input gradient.
-    pub x_grad: FloatTensor<B>,
-    /// Scale gradient.
-    pub gamma_grad: FloatTensor<B>,
-    /// Bias gradient.
-    pub beta_grad: FloatTensor<B>,
-}
-
 /// Module operations trait.
 pub trait ModuleOps<B: Backend> {
-    /// Applies training batch normalization and returns the statistics needed
-    /// by both the backward pass and running-state updates.
-    fn batch_norm_training(
-        x: FloatTensor<B>,
-        gamma: FloatTensor<B>,
-        beta: FloatTensor<B>,
-        epsilon: f64,
-    ) -> BatchNormTraining<B> {
-        let shape = x.shape();
-        let batch = shape[0];
-        let channels = shape[1];
-        let spatial = shape.num_elements() / (batch * channels);
-        let x_stats = B::float_reshape(x.clone(), Shape::new([batch, channels, spatial]));
-        let mean = B::float_reshape(
-            B::float_mean_dim(B::float_mean_dim(x_stats.clone(), 0), 2),
-            Shape::new([channels]),
-        );
-        let centered = B::float_sub(
-            x_stats,
-            B::float_reshape(mean.clone(), Shape::new([1, channels, 1])),
-        );
-        let variance = B::float_reshape(
-            B::float_mean_dim(
-                B::float_mean_dim(B::float_powf_scalar(centered, 2.0.into()), 0),
-                2,
-            ),
-            Shape::new([channels]),
-        );
-        let inv_std = B::float_powf_scalar(
-            B::float_add_scalar(variance.clone(), epsilon.into()),
-            (-0.5).into(),
-        );
-        let output = Self::batch_norm(x, gamma, beta, mean.clone(), variance, epsilon);
-        BatchNormTraining::new(output, mean, inv_std)
-    }
-
-    /// Backward pass for training batch normalization.
-    fn batch_norm_backward(
-        x: FloatTensor<B>,
-        gamma: FloatTensor<B>,
-        output_grad: FloatTensor<B>,
-        mean: FloatTensor<B>,
-        inv_std: FloatTensor<B>,
-    ) -> BatchNormBackward<B> {
-        let shape = x.shape();
-        let batch = shape[0];
-        let channels = shape[1];
-        let spatial = shape.num_elements() / (batch * channels);
-        let count = (batch * spatial) as f64;
-        let original_shape = shape;
-        let x = B::float_reshape(x, Shape::new([batch, channels, spatial]));
-        let grad = B::float_reshape(output_grad, Shape::new([batch, channels, spatial]));
-        let gamma = B::float_reshape(gamma, Shape::new([1, channels, 1]));
-        let mean = B::float_reshape(mean, Shape::new([1, channels, 1]));
-        let inv_std = B::float_reshape(inv_std, Shape::new([1, channels, 1]));
-        let normalized = B::float_mul(B::float_sub(x, mean), inv_std.clone());
-        let grad_sum = B::float_sum_dim(B::float_sum_dim(grad.clone(), 0), 2);
-        let grad_norm_sum = B::float_sum_dim(
-            B::float_sum_dim(B::float_mul(grad.clone(), normalized.clone()), 0),
-            2,
-        );
-        let centered_grad = B::float_sub(
-            B::float_sub(
-                B::float_mul_scalar(grad.clone(), count.into()),
-                grad_sum.clone(),
-            ),
-            B::float_mul(normalized.clone(), grad_norm_sum.clone()),
-        );
-        let x_grad = B::float_reshape(
-            B::float_mul_scalar(
-                B::float_mul(B::float_mul(centered_grad, gamma), inv_std),
-                (1.0 / count).into(),
-            ),
-            original_shape,
-        );
-        let gamma_grad = B::float_reshape(grad_norm_sum, Shape::new([channels]));
-        let beta_grad = B::float_reshape(grad_sum, Shape::new([channels]));
-        BatchNormBackward::new(x_grad, gamma_grad, beta_grad)
-    }
-
     /// Applies batch normalization using explicitly supplied channel statistics.
     ///
     /// The input has shape `[batch, channels, ...]`; all other tensors have
@@ -227,6 +187,112 @@ pub trait ModuleOps<B: Backend> {
         let std = B::float_sqrt(B::float_add_scalar(variance, Scalar::Float(epsilon)));
         let normalized = B::float_div(B::float_sub(x, mean), std);
         B::float_add(B::float_mul(normalized, gamma), beta)
+    }
+
+    /// Applies batch normalization with the statistics of the batch itself,
+    /// and returns them.
+    ///
+    /// The input has shape `[batch, channels, ...]`; `gamma` and `beta` have
+    /// shape `[channels]`, as do the returned mean and biased variance — what
+    /// a training path feeds its running statistics.
+    ///
+    /// An autodiff backend differentiates this as one operation, through
+    /// [batch_norm_train_backward](ModuleOps::batch_norm_train_backward),
+    /// rather than through the reductions and broadcasts that computing the
+    /// statistics out of tensor operations would record.
+    fn batch_norm_train(
+        x: FloatTensor<B>,
+        gamma: FloatTensor<B>,
+        beta: FloatTensor<B>,
+        epsilon: f64,
+    ) -> BatchNormTrain<B> {
+        let shape = x.shape();
+        let channels = shape[1];
+        let samples_per_channel = shape.num_elements() / channels;
+        let flattened = Shape::new([channels, samples_per_channel]);
+        let mut per_channel = alloc::vec![1; shape.num_dims()];
+        per_channel[1] = channels;
+
+        // Use mean directly to avoid overflowing intermediate sums in f16.
+        let mean = B::float_mean_dim(
+            B::float_reshape(B::float_swap_dims(x.clone(), 0, 1), flattened.clone()),
+            1,
+        );
+        let mean = B::float_reshape(mean, Shape::from(per_channel));
+        let centered = B::float_sub(x.clone(), mean.clone());
+        let variance = B::float_mean_dim(
+            B::float_reshape(
+                B::float_swap_dims(B::float_mul(centered.clone(), centered), 0, 1),
+                flattened,
+            ),
+            1,
+        );
+        let mean = B::float_reshape(mean, Shape::new([channels]));
+        let variance = B::float_reshape(variance, Shape::new([channels]));
+        let output = B::batch_norm(x, gamma, beta, mean.clone(), variance.clone(), epsilon);
+
+        BatchNormTrain::new(output, mean, variance)
+    }
+
+    /// Gradients of [batch_norm_train](ModuleOps::batch_norm_train) with
+    /// respect to its input, `gamma` and `beta`, given the gradient of its
+    /// output. `mean` and `variance` are the statistics it returned.
+    fn batch_norm_train_backward(
+        x: FloatTensor<B>,
+        gamma: FloatTensor<B>,
+        mean: FloatTensor<B>,
+        variance: FloatTensor<B>,
+        epsilon: f64,
+        output_grad: FloatTensor<B>,
+    ) -> BatchNormTrainBackward<B> {
+        let shape = x.shape();
+        let rank = shape.num_dims();
+        let channels = shape[1];
+        let flattened = Shape::new([channels, shape.num_elements() / channels]);
+        let mut per_channel = alloc::vec![1; rank];
+        per_channel[1] = channels;
+        let per_channel = Shape::from(per_channel);
+
+        let inv_std = B::float_reshape(
+            B::float_recip(B::float_sqrt(B::float_add_scalar(
+                variance,
+                Scalar::Float(epsilon),
+            ))),
+            per_channel.clone(),
+        );
+        let normalized = B::float_mul(
+            B::float_sub(x, B::float_reshape(mean, per_channel.clone())),
+            inv_std.clone(),
+        );
+
+        let output_grad_flat = B::float_reshape(
+            B::float_swap_dims(output_grad.clone(), 0, 1),
+            flattened.clone(),
+        );
+        let normalized_grad_flat = B::float_reshape(
+            B::float_swap_dims(B::float_mul(output_grad.clone(), normalized.clone()), 0, 1),
+            flattened,
+        );
+        let beta_grad = B::float_sum_dim(output_grad_flat.clone(), 1);
+        let gamma_grad = B::float_sum_dim(normalized_grad_flat.clone(), 1);
+
+        // Compute means independently: parameter-gradient sums can overflow in f16.
+        let mean_grad =
+            B::float_reshape(B::float_mean_dim(output_grad_flat, 1), per_channel.clone());
+        let mean_normalized_grad = B::float_reshape(
+            B::float_mean_dim(normalized_grad_flat, 1),
+            per_channel.clone(),
+        );
+        let centred_grad = B::float_sub(output_grad, mean_grad);
+        let projected = B::float_mul(normalized, mean_normalized_grad);
+        let scale = B::float_mul(B::float_reshape(gamma, per_channel), inv_std);
+        let x_grad = B::float_mul(scale, B::float_sub(centred_grad, projected));
+
+        BatchNormTrainBackward::new(
+            x_grad,
+            B::float_reshape(gamma_grad, Shape::new([channels])),
+            B::float_reshape(beta_grad, Shape::new([channels])),
+        )
     }
 
     /// Embedding operation.
@@ -275,7 +341,7 @@ pub trait ModuleOps<B: Backend> {
             B::float_reshape(output_grad, Shape::new([batch_size * seq_length, d_model]));
         let grad = B::float_zeros(Shape::new([n_embeddings, d_model]), &device, dtype.into());
 
-        B::float_select_add(grad, 0, indices, output_grad)
+        B::float_select_assign(grad, 0, indices, output_grad, IndexingUpdateOp::Add)
     }
 
     /// Linear transformation.
@@ -359,28 +425,6 @@ pub trait ModuleOps<B: Backend> {
         bias: Option<FloatTensor<B>>,
         options: ConvOptions<2>,
     ) -> FloatTensor<B>;
-    /// Combined backward pass for [conv2d](ModuleOps::conv2d).
-    ///
-    /// Backends should override this when the underlying library can compute
-    /// input, weight, and bias gradients in one optimized operation.
-    fn conv2d_backward(
-        x: FloatTensor<B>,
-        weight: FloatTensor<B>,
-        bias: Option<FloatTensor<B>>,
-        output_grad: FloatTensor<B>,
-        options: ConvOptions<2>,
-    ) -> Conv2dBackward<B> {
-        let x_grad = Self::conv2d_x_backward(
-            x.clone(),
-            weight.clone(),
-            output_grad.clone(),
-            options.clone(),
-        );
-        let weights_grad =
-            Self::conv2d_weight_backward(x.clone(), weight, output_grad.clone(), options);
-        let bias_grad = bias.map(|bias| Self::conv2d_bias_backward(x, bias, output_grad));
-        Conv2dBackward::new(x_grad, weights_grad, bias_grad)
-    }
     /// Backward pass for the [conv2d](ModuleOps::conv2d) operation, returning the gradient for `x`.
     fn conv2d_x_backward(
         x: FloatTensor<B>,
@@ -630,7 +674,7 @@ pub trait ModuleOps<B: Backend> {
 
     /// Four dimensional fold (`col2im`), the adjoint of [unfold4d](ModuleOps::unfold4d).
     ///
-    /// Composes [conv_transpose2d](ModuleOps::conv_transpose2d) with the same one-hot weight
+    /// Composes [conv_transpose2d](ModuleOps::conv_transpose2d) with the same one-hot channel mapping
     /// [unfold4d](ModuleOps::unfold4d) uses, so backends inherit a correct (and differentiable)
     /// implementation for free and may override it with a custom one.
     ///
@@ -674,8 +718,11 @@ pub trait ModuleOps<B: Backend> {
             "fold4d: number of blocks ({num_blocks}) does not match the expected grid ({blocks_height} x {blocks_width}) for the given output size and options"
         );
 
-        // The fold weight is identical to the one `unfold4d` builds for its `conv2d` — fold is its adjoint.
-        let weight = create_unfolding_weight::<B>(channels, kernel_size, &x.device(), x.dtype());
+        // Fold is the adjoint of unfold and uses the same one-hot channel mapping. Grouping by
+        // channel removes the otherwise unused cross-channel weights.
+        let groups = channels.max(1);
+        let weight =
+            create_unfolding_weight::<B>(channels, kernel_size, groups, &x.device(), x.dtype());
 
         // Reshape the columns into the spatial grid of blocks, then scatter-add them back.
         let x = B::float_reshape(
@@ -700,7 +747,7 @@ pub trait ModuleOps<B: Backend> {
                 options.padding,
                 padding_out,
                 options.dilation,
-                1,
+                groups,
             ),
         )
     }
@@ -715,6 +762,7 @@ pub trait ModuleOps<B: Backend> {
         kernel_size: usize,
         stride: usize,
         padding: usize,
+        dilation: usize,
         count_include_pad: bool,
         ceil_mode: bool,
     ) -> FloatTensor<B> {
@@ -723,17 +771,20 @@ pub trait ModuleOps<B: Backend> {
             kernel_size,
             stride,
             padding,
+            dilation,
             count_include_pad,
             ceil_mode,
         )
     }
     /// Backward pass for the [avg pooling 1d](ModuleOps::avg_pool1d) operation.
+    #[allow(clippy::too_many_arguments)]
     fn avg_pool1d_backward(
         x: FloatTensor<B>,
         grad: FloatTensor<B>,
         kernel_size: usize,
         stride: usize,
         padding: usize,
+        dilation: usize,
         count_include_pad: bool,
         ceil_mode: bool,
     ) -> FloatTensor<B> {
@@ -743,6 +794,7 @@ pub trait ModuleOps<B: Backend> {
             kernel_size,
             stride,
             padding,
+            dilation,
             count_include_pad,
             ceil_mode,
         )
@@ -757,16 +809,45 @@ pub trait ModuleOps<B: Backend> {
         kernel_size: [usize; 2],
         stride: [usize; 2],
         padding: [usize; 2],
+        dilation: [usize; 2],
         count_include_pad: bool,
         ceil_mode: bool,
     ) -> FloatTensor<B>;
     /// Backward pass for the [avg pooling 2d](ModuleOps::avg_pool2d) operation.
+    #[allow(clippy::too_many_arguments)]
     fn avg_pool2d_backward(
         x: FloatTensor<B>,
         grad: FloatTensor<B>,
         kernel_size: [usize; 2],
         stride: [usize; 2],
         padding: [usize; 2],
+        dilation: [usize; 2],
+        count_include_pad: bool,
+        ceil_mode: bool,
+    ) -> FloatTensor<B>;
+    /// Three dimensional avg pooling.
+    ///
+    /// # Shapes
+    ///
+    /// x: [batch_size, channels, depth, height, width],
+    fn avg_pool3d(
+        x: FloatTensor<B>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        count_include_pad: bool,
+        ceil_mode: bool,
+    ) -> FloatTensor<B>;
+    /// Backward pass for the [avg pooling 3d](ModuleOps::avg_pool3d) operation.
+    #[allow(clippy::too_many_arguments)]
+    fn avg_pool3d_backward(
+        x: FloatTensor<B>,
+        grad: FloatTensor<B>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
         count_include_pad: bool,
         ceil_mode: bool,
     ) -> FloatTensor<B>;
@@ -903,6 +984,47 @@ pub trait ModuleOps<B: Backend> {
         indices: IntTensor<B>,
     ) -> MaxPool2dBackward<B>;
 
+    /// Three dimensional max pooling.
+    ///
+    /// # Shapes
+    ///
+    /// x: [batch_size, channels, depth, height, width],
+    fn max_pool3d(
+        x: FloatTensor<B>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        ceil_mode: bool,
+    ) -> FloatTensor<B>;
+
+    /// Three dimensional max pooling with indices.
+    ///
+    /// # Shapes
+    ///
+    /// x: [batch_size, channels, depth, height, width],
+    fn max_pool3d_with_indices(
+        x: FloatTensor<B>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        ceil_mode: bool,
+        indices_dtype: IntDType,
+    ) -> MaxPool3dWithIndices<B>;
+    /// Backward pass for the [max pooling 3d](ModuleOps::max_pool3d_with_indices) operation.
+    #[allow(clippy::too_many_arguments)]
+    fn max_pool3d_with_indices_backward(
+        x: FloatTensor<B>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        ceil_mode: bool,
+        output_grad: FloatTensor<B>,
+        indices: IntTensor<B>,
+    ) -> MaxPool3dBackward<B>;
+
     /// Down/up samples the input.
     ///
     /// # Shapes
@@ -924,17 +1046,39 @@ pub trait ModuleOps<B: Backend> {
 
     /// Computes scaled dot-product attention: softmax(QKᵗ * scale) · V,
     /// where scale defaults to 1/sqrt(head_dim). Optionally applies masking,
-    /// additive bias, causal masking, and softcap to the attention scores.
+    /// additive bias, causal and sliding-window masking, and softcap to the attention scores.
+    ///
+    /// The scores are computed in this order, which every backend must follow:
+    /// 1. `s = Q·Kᵗ · scale`
+    /// 2. `s = softcap · tanh(s / softcap)` if `options.softcap` is set
+    /// 3. `s = -inf` where `mask` is `true` or the causal or sliding-window mask hides the key
+    /// 4. `s = s + attn_bias`
+    /// 5. `p = softmax(s)` over keys; a row with every key hidden yields `p = 0`
+    /// 6. `out = p · V`
+    ///
+    /// Softcap comes before the masks so that hidden keys stay at `-inf`.
     ///
     /// # Arguments
     /// - `query`: Query tensor of shape `[batch_size, num_heads, seq_len_q, head_dim]`
-    /// - `key`: Key tensor of shape `[batch_size, num_heads, seq_len_k, head_dim]`
-    /// - `value`: Value tensor of shape `[batch_size, num_heads, seq_len_k, val_dim]`
+    /// - `key`: Key tensor of shape `[batch_size, num_kv_heads, seq_len_k, head_dim]`
+    /// - `value`: Value tensor of shape `[batch_size, num_kv_heads, seq_len_k, val_dim]`
+    ///
+    ///   `num_heads` must be a multiple of `num_kv_heads` (grouped-query attention;
+    ///   `num_kv_heads == 1` is multi-query attention). Query head `h` attends with K/V
+    ///   head `h / (num_heads / num_kv_heads)`, the PyTorch and ONNX convention.
     /// - `mask`: Optional boolean mask of shape `[batch_size, num_heads, seq_len_q, seq_len_k]`,
     ///   where `true` indicates positions to mask (i.e. set to -inf before softmax).
     /// - `attn_bias`: Optional float tensor of shape `[batch_size, num_heads, seq_len_q, seq_len_k]`
     ///   added to the attention scores before softmax (e.g. ALiBi, relative position biases).
-    /// - `options`: Additional attention options (custom scale, softcap, causal masking).
+    /// - `cache`: Optional key/value [cache](AttentionCache) that `key` and `value` hold: each
+    ///   sequence then attends only its first `lengths[b]` positions, and, with `pages`, `key` and
+    ///   `value` are pools of pages. `seq_len_k` is then the cache's capacity, which `mask` and
+    ///   `attn_bias` span, and `causal_alignment` must be
+    ///   [`BottomRight`](crate::ops::CausalAlignment::BottomRight): the queries are the last
+    ///   attended positions of their sequence, the causal edge and the window at each one's own.
+    /// - `options`: Additional attention options (custom scale, softcap, causal masking
+    ///   and its [alignment](crate::ops::CausalAlignment), and sliding-window masking). A
+    ///   sliding window must span at least one key when set.
     ///
     /// # Returns
     /// A tensor of shape `[batch_size, num_heads, seq_len_q, val_dim]`
@@ -949,8 +1093,66 @@ pub trait ModuleOps<B: Backend> {
         value: FloatTensor<B>,
         mask: Option<BoolTensor<B>>,
         attn_bias: Option<FloatTensor<B>>,
+        cache: Option<AttentionCache<B>>,
         options: AttentionModuleOptions,
     ) -> FloatTensor<B>;
+
+    /// Static preference for using [attention_backward](ModuleOps::attention_backward).
+    ///
+    /// Autodiff queries this flag, for an attention with no mask and no additive bias, to decide
+    /// between two paths:
+    /// - `true`: the forward pass is [attention_with_logsumexp](ModuleOps::attention_with_logsumexp)
+    ///   and the backward pass `attention_backward`, which reads the probabilities back from the
+    ///   logsumexp instead of keeping the scores.
+    /// - `false`: autodiff differentiates the decomposed
+    ///   [attention_fallback](attention::attention_fallback).
+    ///
+    /// Backends with a native `attention_backward` return `true`.
+    fn has_attention_backward() -> bool {
+        false
+    }
+
+    /// Whether autodiff should use the explicit backward for this input.
+    fn has_attention_backward_for(_query: &FloatTensor<B>) -> bool {
+        Self::has_attention_backward()
+    }
+
+    /// [attention](ModuleOps::attention) with no mask and no additive bias, and each query's
+    /// logsumexp of its scores, `[batch_size, num_heads, seq_len_q]` in `f32` whatever the
+    /// operands' dtype: the forward pass [attention_backward](ModuleOps::attention_backward) reads
+    /// back, where `exp(score − logsumexp)` is where its precision is lost.
+    ///
+    /// The default composes it from tensor operations
+    /// ([attention::attention_with_logsumexp_default]).
+    fn attention_with_logsumexp(
+        query: FloatTensor<B>,
+        key: FloatTensor<B>,
+        value: FloatTensor<B>,
+        options: AttentionModuleOptions,
+    ) -> (FloatTensor<B>, FloatTensor<B>) {
+        attention::attention_with_logsumexp_default::<B>(query, key, value, options)
+    }
+
+    /// Backward pass for [attention_with_logsumexp](ModuleOps::attention_with_logsumexp): the
+    /// gradients against the query, the key and the value, from `out_grad`, the loss's gradient
+    /// against the output, and the forward's `out` and `logsumexp`.
+    ///
+    /// Autodiff only calls it when [has_attention_backward_for](ModuleOps::has_attention_backward_for)
+    /// returns `true`. The default composes the gradients from tensor operations
+    /// ([attention::attention_backward_default]).
+    fn attention_backward(
+        query: FloatTensor<B>,
+        key: FloatTensor<B>,
+        value: FloatTensor<B>,
+        out: FloatTensor<B>,
+        logsumexp: FloatTensor<B>,
+        out_grad: FloatTensor<B>,
+        options: AttentionModuleOptions,
+    ) -> AttentionBackward<B> {
+        attention::attention_backward_default::<B>(
+            query, key, value, out, logsumexp, out_grad, options,
+        )
+    }
 
     /// Applies Layer Normalization over the last dimension of the input tensor.
     ///
@@ -1025,8 +1227,7 @@ pub trait ModuleOps<B: Backend> {
         ctc::ctc_loss_default::<B>(log_probs, targets, input_lengths, target_lengths, blank)
     }
 
-    /// Returns `true` if this backend implements [ctc_loss_backward](ModuleOps::ctc_loss_backward)
-    /// natively.
+    /// Static preference for using [ctc_loss_backward](ModuleOps::ctc_loss_backward).
     ///
     /// Autodiff queries this flag to decide between two paths:
     /// - `true`: use the backend's [ctc_loss](ModuleOps::ctc_loss) and
@@ -1034,18 +1235,28 @@ pub trait ModuleOps<B: Backend> {
     /// - `false`: call [ctc::ctc_loss_default] for the forward pass; autodiff
     ///   then differentiates through the decomposed tensor ops.
     ///
-    /// Backends that override `ctc_loss_backward` must also override this to
-    /// return `true`.
+    /// Backends with a native `ctc_loss_backward` return `true`.
     fn has_ctc_loss_backward() -> bool {
         false
     }
 
+    /// Whether autodiff should use the explicit backward for this input.
+    fn has_ctc_loss_backward_for(_log_probs: &FloatTensor<B>) -> bool {
+        Self::has_ctc_loss_backward()
+    }
+
     /// Backward pass for [ctc_loss](ModuleOps::ctc_loss): gradient w.r.t. `log_probs`.
     ///
-    /// Only called when [has_ctc_loss_backward](ModuleOps::has_ctc_loss_backward)
-    /// returns `true`. Backends without a native implementation should leave
-    /// both methods at their defaults; the gradient is computed automatically by
-    /// autodiff against the decomposed [ctc::ctc_loss_default] forward.
+    /// Autodiff only calls it when [has_ctc_loss_backward_for](ModuleOps::has_ctc_loss_backward_for)
+    /// returns `true`. Backends without a native implementation can leave
+    /// both methods at their defaults; the default below still gives a valid
+    /// gradient, though such backends normally return `false` so autodiff
+    /// differentiates the decomposed [ctc::ctc_loss_default] forward instead.
+    ///
+    /// The default composes the gradient from tensor operations
+    /// ([ctc::ctc_loss_backward_default]). It serves callers that hold no autodiff
+    /// graph for this backend, such as the interpreter behind a router, whose
+    /// client asked for the gradient as one operation.
     ///
     /// # Arguments
     ///
@@ -1060,46 +1271,20 @@ pub trait ModuleOps<B: Backend> {
     ///
     /// Gradient w.r.t. `log_probs` of shape `[T, N, C]`
     fn ctc_loss_backward(
-        _log_probs: FloatTensor<B>,
-        _targets: IntTensor<B>,
-        _input_lengths: IntTensor<B>,
-        _target_lengths: IntTensor<B>,
-        _grad_loss: FloatTensor<B>,
-        _blank: usize,
+        log_probs: FloatTensor<B>,
+        targets: IntTensor<B>,
+        input_lengths: IntTensor<B>,
+        target_lengths: IntTensor<B>,
+        grad_loss: FloatTensor<B>,
+        blank: usize,
     ) -> FloatTensor<B> {
-        unreachable!(
-            "ctc_loss_backward called on a backend whose has_ctc_loss_backward() returns false"
+        ctc::ctc_loss_backward_default::<B>(
+            log_probs,
+            targets,
+            input_lengths,
+            target_lengths,
+            grad_loss,
+            blank,
         )
     }
-
-    /// Real-valued FFT with optional size parameter.
-    ///
-    /// When `n` is `None`, the signal must be a power of two along `dim`, and the output has
-    /// `signal_len / 2 + 1` frequency bins.
-    ///
-    /// When `n` is `Some(size)`, `size` must also be a power of two. The signal is truncated
-    /// or zero-padded to `size` and the output has `size / 2 + 1` frequency bins. Non-power-
-    /// of-two sizes are currently rejected at the public API boundary; true arbitrary-`n` DFT
-    /// support (Bluestein's algorithm) is tracked as a follow-up.
-    ///
-    /// Returns two tensors: the real part and the imaginary part.
-    fn rfft(
-        signal: FloatTensor<B>,
-        dim: usize,
-        n: Option<usize>,
-    ) -> (FloatTensor<B>, FloatTensor<B>);
-
-    /// Inverse real-valued FFT with optional output size.
-    ///
-    /// When `n` is `None`, the reconstructed signal length `2 * (spectrum_size - 1)` must be
-    /// a power of two.
-    ///
-    /// When `n` is `Some(size)`, `size` must also be a power of two. Output has exactly
-    /// `size` samples.
-    fn irfft(
-        spectrum_re: FloatTensor<B>,
-        spectrum_im: FloatTensor<B>,
-        dim: usize,
-        n: Option<usize>,
-    ) -> FloatTensor<B>;
 }

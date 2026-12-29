@@ -63,11 +63,11 @@ pub fn sum(tensor: FlexTensor) -> FlexTensor {
         DType::I8 => sum_impl_widening::<i8>(&tensor),
         DType::I16 => sum_impl_widening::<i16>(&tensor),
         DType::I32 => sum_impl_widening::<i32>(&tensor),
-        DType::I64 => sum_impl::<i64>(&tensor),
+        DType::I64 => fold_all::<i64>(&tensor, 0, i64::wrapping_add),
         DType::U8 => sum_impl_widening::<u8>(&tensor),
         DType::U16 => sum_impl_widening::<u16>(&tensor),
         DType::U32 => sum_impl_widening::<u32>(&tensor),
-        DType::U64 => sum_impl::<u64>(&tensor),
+        DType::U64 => fold_all::<u64>(&tensor, 0, u64::wrapping_add),
         _ => panic!("sum: unsupported dtype {:?}", tensor.dtype()),
     }
 }
@@ -82,16 +82,15 @@ fn sum_f32(tensor: &FlexTensor) -> FlexTensor {
         }
         None => {
             // Non-contiguous: check if we can sum the buffer directly.
-            // For transposed tensors that use all elements (no slicing),
-            // the sum is the same regardless of element order.
+            // For permuted or flipped tensors that visit every storage element
+            // exactly once, the sum is the same regardless of element order.
             let data: &[f32] = tensor.storage();
-            let elem_count = tensor.layout().num_elements();
 
-            if data.len() == elem_count {
-                // Tensor uses entire buffer - sum directly (order doesn't matter for sum)
+            if layout_covers_storage_once(tensor.layout(), data.len()) {
                 sum_f32_contiguous(data)
             } else {
-                // Sliced or partial view - must use strided iteration
+                // Partial, broadcast, overlapping or gapped view - must use
+                // strided iteration.
                 StridedIter::new(tensor.layout()).map(|idx| data[idx]).sum()
             }
         }
@@ -142,6 +141,27 @@ fn sum_f32_parallel(data: &[f32]) -> f32 {
             }
         })
         .sum()
+}
+
+/// Folds every element into one, for integer sums and products that wrap on overflow
+/// (two's complement), as release builds and the CubeCL backends do.
+fn fold_all<E: Element + bytemuck::Pod + Default>(
+    tensor: &FlexTensor,
+    init: E,
+    fold: impl Fn(E, E) -> E,
+) -> FlexTensor {
+    let data: &[E] = tensor.storage();
+    let result = match tensor.layout().contiguous_offsets() {
+        Some((start, end)) => data[start..end].iter().fold(init, |acc, &x| fold(acc, x)),
+        None => StridedIter::new(tensor.layout()).fold(init, |acc, idx| fold(acc, data[idx])),
+    };
+
+    let bytes = Bytes::from_elems(vec![result]);
+    FlexTensor::new(
+        bytes,
+        Layout::contiguous(Shape::from(vec![1])),
+        tensor.dtype(),
+    )
 }
 
 fn sum_impl<E: Element + bytemuck::Pod + Default + core::iter::Sum>(
@@ -266,11 +286,11 @@ pub fn sum_dim(tensor: FlexTensor, dim: usize) -> FlexTensor {
         DType::I8 => reduce_dim_widening::<i8, _>(&tensor, dim, 0, |acc, x| acc.wrapping_add(x)),
         DType::I16 => reduce_dim_widening::<i16, _>(&tensor, dim, 0, |acc, x| acc.wrapping_add(x)),
         DType::I32 => reduce_dim_widening::<i32, _>(&tensor, dim, 0, |acc, x| acc.wrapping_add(x)),
-        DType::I64 => reduce_dim_impl::<i64, _>(&tensor, dim, 0, |acc, x| acc + x),
+        DType::I64 => reduce_dim_impl::<i64, _>(&tensor, dim, 0, |acc, x| acc.wrapping_add(x)),
         DType::U8 => reduce_dim_widening::<u8, _>(&tensor, dim, 0, |acc, x| acc.wrapping_add(x)),
         DType::U16 => reduce_dim_widening::<u16, _>(&tensor, dim, 0, |acc, x| acc.wrapping_add(x)),
         DType::U32 => reduce_dim_widening::<u32, _>(&tensor, dim, 0, |acc, x| acc.wrapping_add(x)),
-        DType::U64 => reduce_dim_impl::<u64, _>(&tensor, dim, 0, |acc, x| acc + x),
+        DType::U64 => reduce_dim_impl::<u64, _>(&tensor, dim, 0, |acc, x| acc.wrapping_add(x)),
         _ => panic!("sum_dim: unsupported dtype {:?}", tensor.dtype()),
     }
 }
@@ -355,11 +375,11 @@ pub fn prod(tensor: FlexTensor) -> FlexTensor {
         DType::I8 => prod_impl_widening::<i8>(&tensor),
         DType::I16 => prod_impl_widening::<i16>(&tensor),
         DType::I32 => prod_impl_widening::<i32>(&tensor),
-        DType::I64 => prod_impl::<i64>(&tensor),
+        DType::I64 => fold_all::<i64>(&tensor, 1, i64::wrapping_mul),
         DType::U8 => prod_impl_widening::<u8>(&tensor),
         DType::U16 => prod_impl_widening::<u16>(&tensor),
         DType::U32 => prod_impl_widening::<u32>(&tensor),
-        DType::U64 => prod_impl::<u64>(&tensor),
+        DType::U64 => fold_all::<u64>(&tensor, 1, u64::wrapping_mul),
         _ => panic!("prod: unsupported dtype {:?}", tensor.dtype()),
     }
 }
@@ -412,11 +432,11 @@ pub fn prod_dim(tensor: FlexTensor, dim: usize) -> FlexTensor {
         DType::I8 => reduce_dim_widening::<i8, _>(&tensor, dim, 1, |acc, x| acc.wrapping_mul(x)),
         DType::I16 => reduce_dim_widening::<i16, _>(&tensor, dim, 1, |acc, x| acc.wrapping_mul(x)),
         DType::I32 => reduce_dim_widening::<i32, _>(&tensor, dim, 1, |acc, x| acc.wrapping_mul(x)),
-        DType::I64 => reduce_dim_impl::<i64, _>(&tensor, dim, 1, |acc, x| acc * x),
+        DType::I64 => reduce_dim_impl::<i64, _>(&tensor, dim, 1, |acc, x| acc.wrapping_mul(x)),
         DType::U8 => reduce_dim_widening::<u8, _>(&tensor, dim, 1, |acc, x| acc.wrapping_mul(x)),
         DType::U16 => reduce_dim_widening::<u16, _>(&tensor, dim, 1, |acc, x| acc.wrapping_mul(x)),
         DType::U32 => reduce_dim_widening::<u32, _>(&tensor, dim, 1, |acc, x| acc.wrapping_mul(x)),
-        DType::U64 => reduce_dim_impl::<u64, _>(&tensor, dim, 1, |acc, x| acc * x),
+        DType::U64 => reduce_dim_impl::<u64, _>(&tensor, dim, 1, |acc, x| acc.wrapping_mul(x)),
         _ => panic!("prod_dim: unsupported dtype {:?}", tensor.dtype()),
     }
 }
@@ -527,8 +547,9 @@ fn float_extremum_contiguous<E: Float, const MAX: bool>(data: &[E]) -> E {
 /// Returns whether the layout visits every storage element exactly once.
 ///
 /// Dense permutations and flips can reduce the raw storage directly because
-/// extrema are independent of traversal order. Partial, broadcast, overlapping,
-/// or gapped views must preserve their logical indexing through `StridedIter`.
+/// sums and extrema are independent of traversal order. Partial, broadcast,
+/// overlapping, or gapped views must preserve their logical indexing through
+/// `StridedIter`.
 fn layout_covers_storage_once(layout: &Layout, storage_len: usize) -> bool {
     if storage_len == 0 || layout.num_elements() != storage_len {
         return false;
@@ -776,6 +797,10 @@ pub fn argmax(tensor: FlexTensor, dim: usize) -> FlexTensor {
         DType::I16 => extremum_dim_with_indices::<i16, _>(&tensor, dim, |a, b| a > b).1,
         DType::I32 => extremum_dim_with_indices::<i32, _>(&tensor, dim, |a, b| a > b).1,
         DType::I64 => extremum_dim_with_indices::<i64, _>(&tensor, dim, |a, b| a > b).1,
+        DType::U8 => extremum_dim_with_indices::<u8, _>(&tensor, dim, |a, b| a > b).1,
+        DType::U16 => extremum_dim_with_indices::<u16, _>(&tensor, dim, |a, b| a > b).1,
+        DType::U32 => extremum_dim_with_indices::<u32, _>(&tensor, dim, |a, b| a > b).1,
+        DType::U64 => extremum_dim_with_indices::<u64, _>(&tensor, dim, |a, b| a > b).1,
         _ => panic!("argmax: unsupported dtype {:?}", tensor.dtype()),
     }
 }
@@ -832,6 +857,10 @@ pub fn argmin(tensor: FlexTensor, dim: usize) -> FlexTensor {
         DType::I16 => extremum_dim_with_indices::<i16, _>(&tensor, dim, |a, b| a < b).1,
         DType::I32 => extremum_dim_with_indices::<i32, _>(&tensor, dim, |a, b| a < b).1,
         DType::I64 => extremum_dim_with_indices::<i64, _>(&tensor, dim, |a, b| a < b).1,
+        DType::U8 => extremum_dim_with_indices::<u8, _>(&tensor, dim, |a, b| a < b).1,
+        DType::U16 => extremum_dim_with_indices::<u16, _>(&tensor, dim, |a, b| a < b).1,
+        DType::U32 => extremum_dim_with_indices::<u32, _>(&tensor, dim, |a, b| a < b).1,
+        DType::U64 => extremum_dim_with_indices::<u64, _>(&tensor, dim, |a, b| a < b).1,
         _ => panic!("argmin: unsupported dtype {:?}", tensor.dtype()),
     }
 }
@@ -910,13 +939,30 @@ fn reduce_dim_f32(tensor: &FlexTensor, dim: usize, op: ReduceOp) -> FlexTensor {
         // which only matches the logical row when the reduce dim itself has
         // stride 1. Transposed views (e.g. shape [3,2] strides [1,3]) would
         // otherwise read contiguous storage and return wrong sums.
-        reduce_last_dim_f32(data, start_offset, outer_size, dim_size, strides, dim, op)
+        let outer_stride: isize = if tensor.is_contiguous() {
+            dim_size as isize
+        } else if dim > 0 {
+            strides[dim - 1]
+        } else {
+            dim_size as isize
+        };
+        if tensor.is_contiguous() {
+            debug_assert_eq!(outer_stride, dim_size as isize);
+        }
+        reduce_last_dim_f32(data, start_offset, outer_size, dim_size, outer_stride, op)
     } else if dim == 0 && inner_contiguous && matches!(op, ReduceOp::Sum) {
         // First-dim reduction with contiguous inner: use cache-friendly accumulation
         reduce_first_dim_f32(data, start_offset, dim_size, inner_size, dim_stride)
     } else if dim > 0 && dim < ndims - 1 && inner_contiguous && matches!(op, ReduceOp::Sum) {
         // Middle-dim reduction (e.g., [B, M, K] reducing dim=1): cache-friendly accumulation
-        let outer_stride = strides[dim - 1];
+        let outer_stride = if tensor.is_contiguous() {
+            (dim_size * inner_size) as isize
+        } else {
+            strides[dim - 1]
+        };
+        if tensor.is_contiguous() {
+            debug_assert_eq!(outer_stride, (dim_size * inner_size) as isize);
+        }
         reduce_middle_dim_f32(
             data,
             start_offset,
@@ -926,9 +972,14 @@ fn reduce_dim_f32(tensor: &FlexTensor, dim: usize, op: ReduceOp) -> FlexTensor {
             outer_stride,
             dim_stride,
         )
-    } else if dim_stride == 1 && matches!(op, ReduceOp::Sum) && outer_size == 1 {
+    } else if dim_stride == 1
+        && matches!(op, ReduceOp::Sum)
+        && outer_size == 1
+        && (inner_size == 1 || strides[dim + 1] == dim_size as isize)
+    {
         // Reduction dimension is contiguous, no outer batch (e.g., transposed 2D reducing dim=0)
-        // Storage is [inner_size rows of dim_size elements each] - use sum_rows_f32
+        // Rows must also be packed in forward order; reversed or stepped rows
+        // use the stride-aware branch below.
         #[cfg(feature = "simd")]
         {
             let mut result = vec![0.0f32; inner_size];
@@ -953,24 +1004,37 @@ fn reduce_dim_f32(tensor: &FlexTensor, dim: usize, op: ReduceOp) -> FlexTensor {
         }
     } else if dim_stride == 1 && matches!(op, ReduceOp::Sum) {
         // Reduction dimension is contiguous but with outer batches
-        let outer_stride: isize = if dim > 0 { strides[dim - 1] } else { 0 };
-        let inner_stride: isize = if dim + 1 < ndims { strides[dim + 1] } else { 1 };
-
-        let mut result = Vec::with_capacity(out_size);
-        for outer in 0..outer_size {
-            for inner in 0..inner_size {
-                let base = (start_offset as isize
-                    + outer as isize * outer_stride
-                    + inner as isize * inner_stride) as usize;
-                let slice = &data[base..base + dim_size];
-                #[cfg(feature = "simd")]
-                let acc = kernels::sum_f32(slice);
-                #[cfg(not(feature = "simd"))]
-                let acc = slice.iter().copied().sum();
-                result.push(acc);
-            }
+        let outer_stride: isize = if tensor.is_contiguous() {
+            (dim_size * inner_size) as isize
+        } else if dim > 0 {
+            strides[dim - 1]
+        } else {
+            0
+        };
+        if tensor.is_contiguous() {
+            debug_assert_eq!(outer_stride, (dim_size * inner_size) as isize);
         }
-        result
+        let inner_stride: isize = if dim + 1 < ndims { strides[dim + 1] } else { 1 };
+        let starts = (0..outer_size).flat_map(move |outer| {
+            (0..inner_size).map(move |inner| {
+                (start_offset as isize
+                    + outer as isize * outer_stride
+                    + inner as isize * inner_stride) as usize
+            })
+        });
+
+        #[cfg(feature = "simd")]
+        {
+            let mut result = vec![0.0f32; out_size];
+            kernels::sum_rows_at_f32(data, starts, dim_size, &mut result);
+            result
+        }
+        #[cfg(not(feature = "simd"))]
+        {
+            starts
+                .map(|base| data[base..base + dim_size].iter().copied().sum())
+                .collect()
+        }
     } else if tensor.is_contiguous() {
         // Contiguous: use flat index arithmetic (safe for any ndims).
         // outer_size and inner_size are guaranteed positive by the out_size == 0
@@ -1107,24 +1171,17 @@ fn reduce_first_dim_f32(
 
 /// Reduce last dimension with SIMD.
 ///
-/// For contiguous Sum: batches all rows in a single kernel call using
-/// 4-accumulator SIMD to hide add latency.
+/// Sum batches all rows into a single SIMD kernel call, contiguous or strided.
+/// Prod uses a scalar loop.
 #[inline]
 fn reduce_last_dim_f32(
     data: &[f32],
     start_offset: usize,
     outer_size: usize,
     dim_size: usize,
-    strides: &[isize],
-    dim: usize,
+    outer_stride: isize,
     op: ReduceOp,
 ) -> Vec<f32> {
-    let outer_stride: isize = if dim > 0 {
-        strides[dim - 1]
-    } else {
-        dim_size as isize
-    };
-
     // `outer_size > 0` is guaranteed by the out_size == 0 early return in
     // `reduce_dim_f32`.
     let rows = outer_size;
@@ -1138,27 +1195,25 @@ fn reduce_last_dim_f32(
     }
 
     // Fallback: non-contiguous strides or Prod.
-    let mut result = Vec::with_capacity(rows);
-    for outer in 0..rows {
-        let row_start = (start_offset as isize + outer as isize * outer_stride) as usize;
-        let row = &data[row_start..row_start + dim_size];
+    let starts =
+        (0..rows).map(|outer| (start_offset as isize + outer as isize * outer_stride) as usize);
 
-        let val = match op {
-            ReduceOp::Sum => {
-                #[cfg(feature = "simd")]
-                {
-                    kernels::sum_f32(row)
-                }
-                #[cfg(not(feature = "simd"))]
-                {
-                    row.iter().copied().sum()
-                }
-            }
-            ReduceOp::Prod => row.iter().copied().product(),
-        };
-        result.push(val);
+    #[cfg(feature = "simd")]
+    if matches!(op, ReduceOp::Sum) {
+        let mut result = vec![0.0f32; rows];
+        kernels::sum_rows_at_f32(data, starts, dim_size, &mut result);
+        return result;
     }
-    result
+
+    starts
+        .map(|row_start| {
+            let row = &data[row_start..row_start + dim_size];
+            match op {
+                ReduceOp::Sum => row.iter().copied().sum(),
+                ReduceOp::Prod => row.iter().copied().product(),
+            }
+        })
+        .collect()
 }
 
 /// Generic dimension reduction implementation.
@@ -2360,7 +2415,7 @@ mod tests {
     use alloc::vec;
     use burn_backend::TensorData;
     use burn_backend::ops::{FloatTensorOps, IntTensorOps};
-    use burn_std::{Shape, bf16, f16};
+    use burn_std::{IntDType, Shape, bf16, f16};
 
     use crate::strided_index::StridedIter;
     use crate::{Flex, FlexTensor, Layout};
@@ -2431,7 +2486,7 @@ mod tests {
 
         let result = Flex::float_mean(tensor);
         let result_data = result.into_data();
-        let values: &[f16] = bytemuck::cast_slice(&result_data.bytes);
+        let values: &[f16] = bytemuck::cast_slice(result_data.as_bytes());
 
         assert_eq!(values.len(), 1);
         let mean = values[0].to_f32();
@@ -2452,7 +2507,7 @@ mod tests {
 
         assert_eq!(result.layout().shape().to_vec(), vec![0, 1]);
         let result_data = result.into_data();
-        let values: &[f16] = bytemuck::cast_slice(&result_data.bytes);
+        let values: &[f16] = bytemuck::cast_slice(result_data.as_bytes());
         assert!(values.is_empty());
     }
 
@@ -2467,7 +2522,7 @@ mod tests {
         let result = Flex::float_sum_dim(tensor, 1);
 
         assert_eq!(result.layout().shape().to_vec(), vec![0, 1]);
-        assert!(result.into_data().bytes.is_empty());
+        assert!(result.into_data().bytes().is_empty());
     }
 
     #[test]
@@ -2479,7 +2534,7 @@ mod tests {
         let result = Flex::float_sum_dim(tensor, 0);
 
         assert_eq!(result.layout().shape().to_vec(), vec![1, 0]);
-        assert!(result.into_data().bytes.is_empty());
+        assert!(result.into_data().bytes().is_empty());
     }
 
     #[test]
@@ -2491,7 +2546,7 @@ mod tests {
         let result = Flex::float_sum_dim(tensor, 1);
 
         assert_eq!(result.layout().shape().to_vec(), vec![0, 1]);
-        assert!(result.into_data().bytes.is_empty());
+        assert!(result.into_data().bytes().is_empty());
     }
 
     #[test]
@@ -2503,7 +2558,7 @@ mod tests {
         let result = Flex::int_sum_dim(tensor, 1);
 
         assert_eq!(result.layout().shape().to_vec(), vec![0, 1]);
-        assert!(result.into_data().bytes.is_empty());
+        assert!(result.into_data().bytes().is_empty());
     }
 
     #[test]
@@ -2515,7 +2570,7 @@ mod tests {
         let result = Flex::float_sum_dim(tensor, 1);
 
         assert_eq!(result.layout().shape().to_vec(), vec![0, 1]);
-        assert!(result.into_data().bytes.is_empty());
+        assert!(result.into_data().bytes().is_empty());
     }
 
     #[test]
@@ -2528,7 +2583,7 @@ mod tests {
         let result = Flex::int_mean_dim(tensor, 1);
 
         let result_data = result.into_data();
-        let values: Vec<i8> = bytemuck::cast_slice(&result_data.bytes).to_vec();
+        let values: Vec<i8> = bytemuck::cast_slice(result_data.as_bytes()).to_vec();
         // integer division: 100 / 200 = 0
         assert_eq!(values, vec![0]);
     }
@@ -2542,7 +2597,7 @@ mod tests {
         let result = Flex::int_mean_dim(tensor, 1);
 
         let result_data = result.into_data();
-        let values: Vec<i16> = bytemuck::cast_slice(&result_data.bytes).to_vec();
+        let values: Vec<i16> = bytemuck::cast_slice(result_data.as_bytes()).to_vec();
         assert_eq!(values, vec![0]);
     }
 
@@ -2554,7 +2609,7 @@ mod tests {
 
         assert_eq!(result.layout().shape().to_vec(), vec![1]);
         let result_data = result.into_data();
-        let values: Vec<i32> = bytemuck::cast_slice(&result_data.bytes).to_vec();
+        let values: Vec<i32> = bytemuck::cast_slice(result_data.as_bytes()).to_vec();
         assert_eq!(values, vec![15]);
     }
 
@@ -2566,7 +2621,7 @@ mod tests {
 
         assert_eq!(result.layout().shape().to_vec(), vec![2, 1]);
         let result_data = result.into_data();
-        let values: Vec<i32> = bytemuck::cast_slice(&result_data.bytes).to_vec();
+        let values: Vec<i32> = bytemuck::cast_slice(result_data.as_bytes()).to_vec();
         assert_eq!(values, vec![6, 15]);
     }
 
@@ -2574,18 +2629,90 @@ mod tests {
     fn test_argmax_i32() {
         let data: Vec<i32> = vec![1, 5, 3, 2, 4];
         let tensor = FlexTensor::from_data(TensorData::new(data, [5]));
-        let result = Flex::int_argmax(tensor, 0);
+        let result = Flex::int_argmax(tensor, 0, IntDType::I32);
 
         assert_eq!(result.layout().shape().to_vec(), vec![1]);
-        let result_data = result.into_data();
-        #[cfg(target_pointer_width = "64")]
-        let values: Vec<i64> = bytemuck::cast_slice(&result_data.bytes).to_vec();
-        #[cfg(target_pointer_width = "32")]
-        let values: Vec<i64> = bytemuck::cast_slice::<u8, i32>(&result_data.bytes)
-            .iter()
-            .map(|&v| v as i64)
-            .collect();
+        let values: Vec<i32> = result.into_data().try_into_vec().unwrap();
         assert_eq!(values, vec![1]);
+    }
+
+    // Regression tests for https://github.com/tracel-ai/burn/issues/5608:
+    // `int_argmax`/`int_argmin` panicked on unsigned dtypes.
+    fn arg_indices(result: FlexTensor) -> Vec<i32> {
+        assert_eq!(result.layout().shape().to_vec(), vec![1]);
+        result.into_data().try_into_vec().unwrap()
+    }
+
+    #[test]
+    fn test_argmax_u8() {
+        let tensor = FlexTensor::from_data(TensorData::new(vec![1u8, 5, 3], [3]));
+        assert_eq!(
+            arg_indices(Flex::int_argmax(tensor, 0, IntDType::I32)),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn test_argmax_u16() {
+        let tensor = FlexTensor::from_data(TensorData::new(vec![1u16, 5, 3], [3]));
+        assert_eq!(
+            arg_indices(Flex::int_argmax(tensor, 0, IntDType::I32)),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn test_argmax_u32() {
+        let tensor = FlexTensor::from_data(TensorData::new(vec![1u32, 5, 3], [3]));
+        assert_eq!(
+            arg_indices(Flex::int_argmax(tensor, 0, IntDType::I32)),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn test_argmax_u64() {
+        let tensor = FlexTensor::from_data(TensorData::new(vec![1u64, 5, 3], [3]));
+        assert_eq!(
+            arg_indices(Flex::int_argmax(tensor, 0, IntDType::I32)),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn test_argmin_u8() {
+        let tensor = FlexTensor::from_data(TensorData::new(vec![3u8, 1, 2], [3]));
+        assert_eq!(
+            arg_indices(Flex::int_argmin(tensor, 0, IntDType::I32)),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn test_argmin_u16() {
+        let tensor = FlexTensor::from_data(TensorData::new(vec![3u16, 1, 2], [3]));
+        assert_eq!(
+            arg_indices(Flex::int_argmin(tensor, 0, IntDType::I32)),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn test_argmin_u32() {
+        let tensor = FlexTensor::from_data(TensorData::new(vec![3u32, 1, 2], [3]));
+        assert_eq!(
+            arg_indices(Flex::int_argmin(tensor, 0, IntDType::I32)),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn test_argmin_u64() {
+        let tensor = FlexTensor::from_data(TensorData::new(vec![3u64, 1, 2], [3]));
+        assert_eq!(
+            arg_indices(Flex::int_argmin(tensor, 0, IntDType::I32)),
+            vec![1]
+        );
     }
 
     #[test]
@@ -2679,9 +2806,9 @@ mod tests {
     #[test]
     fn test_max_dim_with_indices_u32() {
         let tensor = FlexTensor::from_data(TensorData::new(vec![5u32, 10, 3, 8], [2, 2]));
-        let (values, indices) = Flex::int_max_dim_with_indices(tensor, 1);
+        let (values, indices) = Flex::int_max_dim_with_indices(tensor, 1, IntDType::I32);
         let vals: Vec<u32> = values.into_data().try_into_vec().unwrap();
-        let idxs: Vec<isize> = bytemuck::cast_slice(&indices.into_data().bytes).to_vec();
+        let idxs: Vec<i32> = indices.into_data().try_into_vec().unwrap();
         assert_eq!(vals, vec![10, 8]);
         assert_eq!(idxs, vec![1, 1]);
     }
@@ -2697,7 +2824,7 @@ mod tests {
         let short =
             FlexTensor::from_data(TensorData::new(vec![f32::NAN, f32::NAN, f32::NAN], [1, 3]));
         let short_idxs: Vec<isize> =
-            bytemuck::cast_slice(&super::argmax(short, 1).into_data().bytes).to_vec();
+            bytemuck::cast_slice(super::argmax(short, 1).into_data().as_bytes()).to_vec();
 
         let mut long_data = alloc::vec![1.0f32; 600];
         long_data[0] = f32::NAN;
@@ -2705,9 +2832,67 @@ mod tests {
         long_data[300] = 5.0;
         let long = FlexTensor::from_data(TensorData::new(long_data, [1, 600]));
         let long_idxs: Vec<isize> =
-            bytemuck::cast_slice(&super::argmax(long, 1).into_data().bytes).to_vec();
+            bytemuck::cast_slice(super::argmax(long, 1).into_data().as_bytes()).to_vec();
 
         assert_eq!(short_idxs, vec![0], "scalar path");
         assert_eq!(long_idxs, vec![0], "SIMD path");
+    }
+
+    #[test]
+    fn test_sum_dim_swap_dims_size_one() {
+        // Regression test for non-canonical strides on contiguous layout after swap_dims
+        // [3, 4, 1] swapped at (1, 2) becomes [3, 1, 4] with strides [4, 1, 1].
+        let data: Vec<f32> = (1..=12).map(|x| x as f32).collect();
+        let tensor = FlexTensor::from_data(TensorData::new(data, [3, 4, 1]));
+        let swapped = Flex::float_swap_dims(tensor, 1, 2);
+        let result = Flex::float_sum_dim(swapped, 2);
+
+        assert_eq!(result.layout().shape().to_vec(), vec![3, 1, 1]);
+        let out: Vec<f32> = result.into_data().try_into_vec().unwrap();
+        assert_eq!(out, vec![10.0, 26.0, 42.0]);
+    }
+
+    #[test]
+    fn test_sum_mean_dim_strided_transposed_rows() {
+        use burn_std::Slice;
+
+        // Reverse two packed rows, reverse a prefix with extra backing storage,
+        // and skip a row. Each case has contiguous reduction runs but a
+        // different stride between output positions.
+        for (rows, end, step, expected) in [
+            (2, None, -1, vec![15.0f32, 6.0]),
+            (3, Some(2), -1, vec![15.0, 6.0]),
+            (3, None, 2, vec![6.0, 24.0]),
+        ] {
+            let data: Vec<f32> = (1..=rows * 3).map(|v| v as f32).collect();
+            let tensor = FlexTensor::from_data(TensorData::new(data, [rows, 3]));
+            let view = crate::ops::slice::slice(
+                tensor.transpose(0, 1),
+                &[Slice::new(0, None, 1), Slice::new(0, end, step)],
+            );
+            let sum = Flex::float_sum_dim(view.clone(), 0);
+            assert_eq!(sum.layout().shape().to_vec(), vec![1, 2]);
+            assert_eq!(sum.into_data().try_into_vec::<f32>().unwrap(), expected);
+            let mean = Flex::float_mean_dim(view, 0);
+            let expected_mean: Vec<f32> = expected.iter().map(|v| v / 3.0).collect();
+            assert_eq!(
+                mean.into_data().try_into_vec::<f32>().unwrap(),
+                expected_mean
+            );
+        }
+    }
+
+    #[test]
+    fn test_sum_dim_permute_size_one() {
+        // Regression test for non-canonical strides on contiguous layout after permute
+        // [1, 3, 4] permuted with [1, 0, 2] becomes [3, 1, 4] with strides [4, 12, 1].
+        let data: Vec<f32> = (1..=12).map(|x| x as f32).collect();
+        let tensor = FlexTensor::from_data(TensorData::new(data, [1, 3, 4]));
+        let permuted = Flex::float_permute(tensor, &[1, 0, 2]);
+        let result = Flex::float_sum_dim(permuted, 2);
+
+        assert_eq!(result.layout().shape().to_vec(), vec![3, 1, 1]);
+        let out: Vec<f32> = result.into_data().try_into_vec().unwrap();
+        assert_eq!(out, vec![10.0, 26.0, 42.0]);
     }
 }

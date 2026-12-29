@@ -2,25 +2,19 @@ pub use burn_std::device::*;
 use burn_std::{BoolDType, DType, FloatDType, IntDType};
 pub use burn_std::{DeviceError, DeviceSettings};
 
-use burn_std::sync::RwLock;
-
-#[cfg(target_has_atomic = "ptr")]
-use alloc::sync::Arc;
-
-#[cfg(not(target_has_atomic = "ptr"))]
-use portable_atomic_util::Arc;
+use burn_std::sync::{Arc, LazyLock, RwLock};
 
 use core::any::TypeId;
 
 #[cfg(feature = "std")]
 pub use std::collections::HashMap;
 #[cfg(feature = "std")]
-use std::sync::{LazyLock, OnceLock};
+use std::sync::OnceLock;
 
 #[cfg(not(feature = "std"))]
 pub use hashbrown::HashMap;
 #[cfg(not(feature = "std"))]
-use spin::{Lazy as LazyLock, Once as OnceLock};
+use spin::Once as OnceLock;
 
 use crate::Backend;
 
@@ -29,6 +23,11 @@ pub trait DeviceOps: Clone + Default + PartialEq + Send + Sync + core::fmt::Debu
     /// Returns the [device id](DeviceId).
     fn id(&self) -> DeviceId {
         self.to_id()
+    }
+
+    /// Identity used to share configured settings between views of the same device.
+    fn settings_key(&self) -> (DeviceId, TypeId) {
+        (self.to_id(), TypeId::of::<Self>())
     }
 
     /// Returns the default [settings](DeviceSettings) for this device.
@@ -48,12 +47,20 @@ static REGISTRY: LazyLock<RwLock<HashMap<RegistryKey, Arc<OnceLock<DeviceSetting
 struct DeviceSettingsRegistry;
 
 impl DeviceSettingsRegistry {
+    /// Returns initialized settings without committing defaults or populating the cache.
+    fn get<D: DeviceOps>(device: &D) -> Option<DeviceSettings> {
+        REGISTRY
+            .read()
+            .get(&device.settings_key())
+            .and_then(|settings| settings.get().copied())
+    }
+
     /// Returns the settings for the given device, inserting the default if absent.
     fn get_or_insert<D: DeviceOps>(
         device: &D,
         default_fn: impl FnOnce() -> DeviceSettings,
     ) -> DeviceSettings {
-        let key = Self::key(device);
+        let key = device.settings_key();
         #[cfg(feature = "std")]
         {
             let cached = LOCAL_CACHE.with(|cache| cache.borrow().get(&key).copied());
@@ -99,7 +106,7 @@ impl DeviceSettingsRegistry {
     ///
     /// Returns `Err` with the existing settings if already initialized.
     fn init<D: DeviceOps>(device: &D, settings: DeviceSettings) -> Result<(), DeviceError> {
-        let key = Self::key(device);
+        let key = device.settings_key();
         let mut map = REGISTRY.write();
         let cell = map.entry(key).or_insert_with(|| Arc::new(OnceLock::new()));
 
@@ -116,11 +123,6 @@ impl DeviceSettingsRegistry {
             Ok(())
         }
     }
-
-    /// Returns the device registry key.
-    fn key<D: Device>(device: &D) -> RegistryKey {
-        (device.to_id(), TypeId::of::<D>())
-    }
 }
 
 #[cfg(feature = "std")]
@@ -130,9 +132,44 @@ thread_local! {
         core::cell::RefCell::new(HashMap::new());
 }
 
-/// Get the [`device`'s settings](DeviceSettings).
-pub fn get_device_settings<B: Backend>(device: &B::Device) -> DeviceSettings {
+/// Get the [`device`'s settings](DeviceSettings), initializing them to defaults if unset.
+pub fn get_or_init_device_settings<B: Backend>(device: &B::Device) -> DeviceSettings {
     DeviceSettingsRegistry::get_or_insert(device, || device.defaults())
+}
+
+/// Returns a supported integer dtype for indices used internally along an axis.
+/// Prefers the configured dtype when it can represent every position.
+///
+/// # Panics
+///
+/// Panics if no supported integer dtype can represent every position.
+pub(crate) fn internal_index_dtype<B: Backend>(device: &B::Device, axis_len: usize) -> IntDType {
+    let configured = get_or_init_device_settings::<B>(device).int_dtype;
+    let max_index = axis_len.saturating_sub(1) as u64;
+    if max_index <= configured.max_value() {
+        return configured;
+    }
+    [
+        IntDType::I32,
+        IntDType::U32,
+        IntDType::I64,
+        IntDType::U64,
+        IntDType::I16,
+        IntDType::U16,
+        IntDType::U8,
+    ]
+    .into_iter()
+    .find(|&dtype| max_index <= dtype.max_value() && B::supports_dtype(device, dtype.into()))
+    .unwrap_or_else(|| panic!("No supported integer dtype can index an axis of length {axis_len}"))
+}
+
+/// Returns the configured settings, or backend defaults without initializing them.
+///
+/// Before initialization, this is a snapshot: subsequent configuration may change the settings.
+/// Use [`get_or_init_device_settings`] when the returned settings must remain fixed for subsequent
+/// operations.
+pub fn get_device_settings<B: Backend>(device: &B::Device) -> DeviceSettings {
+    DeviceSettingsRegistry::get(device).unwrap_or_else(|| device.defaults())
 }
 
 fn check_dtype_support<B: Backend>(
@@ -301,6 +338,22 @@ mod tests {
         assert_eq!(s1, s2);
         assert_eq!(s1, settings);
         assert_eq!(s2, settings);
+    }
+
+    #[test]
+    #[serial]
+    fn querying_settings_leaves_initialization_open() {
+        clear_registry();
+
+        let device = TestDeviceA::new(2);
+        assert_eq!(DeviceSettingsRegistry::get(&device), None);
+
+        let settings =
+            DeviceSettings::with_dtypes(FloatDType::F16, IntDType::I64, BoolDType::Native);
+        initialize_unchecked(&device, settings).unwrap();
+
+        assert_eq!(DeviceSettingsRegistry::get(&device), Some(settings));
+        assert_eq!(get_test_device_settings(&device), settings);
     }
 
     #[test]

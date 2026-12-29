@@ -1,6 +1,5 @@
 use burn_backend::cubecl::dtype_to_storage_type;
 use burn_backend::ops::ConvOptions;
-use burn_std::Shape;
 use cubek::{
     convolution::{
         AcceleratedTileKind, ConvAlgorithm, ConvolutionArgs, ConvolutionInputs, Strategy,
@@ -10,69 +9,69 @@ use cubek::{
     std::InputBinding,
 };
 
-use crate::{CubeRuntime, ops::numeric::empty_device_dtype, tensor::CubeTensor};
+use crate::tensor::CubeTensor;
 
-pub(crate) fn wgrad_gemm_simple_sync<R: CubeRuntime, const N: usize>(
-    input: CubeTensor<R>,
-    out_grad: CubeTensor<R>,
-    weight_shape: Shape,
+pub(crate) fn wgrad_gemm_simple_sync<const N: usize>(
+    input: CubeTensor,
+    out_grad: CubeTensor,
+    weight_grad: CubeTensor,
     options: ConvOptions<N>,
     tile_kind: AcceleratedTileKind,
-) -> Result<CubeTensor<R>, ConvSetupError> {
+) -> Result<(), ConvSetupError> {
     let algorithm = match tile_kind {
         AcceleratedTileKind::Cmma => ConvAlgorithm::SimpleSyncCyclic,
         AcceleratedTileKind::Mma => ConvAlgorithm::SimpleSyncStrided,
     };
-    launch_backwards_weight::<R, N>(
+    launch_backwards_weight::<N>(
         &Strategy::Inferred {
             algorithm,
             tile_kind,
         },
         input,
         out_grad,
-        weight_shape,
+        weight_grad,
         options,
     )
 }
 
-pub(crate) fn wgrad_gemm_simple_async<R: CubeRuntime, const N: usize>(
-    input: CubeTensor<R>,
-    out_grad: CubeTensor<R>,
-    weight_shape: Shape,
+pub(crate) fn wgrad_gemm_simple_async<const N: usize>(
+    input: CubeTensor,
+    out_grad: CubeTensor,
+    weight_grad: CubeTensor,
     options: ConvOptions<N>,
     tile_kind: AcceleratedTileKind,
-) -> Result<CubeTensor<R>, ConvSetupError> {
+) -> Result<(), ConvSetupError> {
     let algorithm = match tile_kind {
         AcceleratedTileKind::Cmma => ConvAlgorithm::SimpleAsyncCyclic,
         AcceleratedTileKind::Mma => ConvAlgorithm::SimpleAsyncStrided,
     };
-    launch_backwards_weight::<R, N>(
+    launch_backwards_weight::<N>(
         &Strategy::Inferred {
             algorithm,
             tile_kind,
         },
         input,
         out_grad,
-        weight_shape,
+        weight_grad,
         options,
     )
 }
 
-pub(crate) fn wgrad_gemm_simple_tma<R: CubeRuntime, const N: usize>(
-    input: CubeTensor<R>,
-    out_grad: CubeTensor<R>,
-    weight_shape: Shape,
+pub(crate) fn wgrad_gemm_simple_tma<const N: usize>(
+    input: CubeTensor,
+    out_grad: CubeTensor,
+    weight_grad: CubeTensor,
     options: ConvOptions<N>,
     tile_kind: AcceleratedTileKind,
-) -> Result<CubeTensor<R>, ConvSetupError> {
-    launch_backwards_weight::<R, N>(
+) -> Result<(), ConvSetupError> {
+    launch_backwards_weight::<N>(
         &Strategy::Inferred {
             algorithm: ConvAlgorithm::SimpleAsyncTma,
             tile_kind,
         },
         input,
         out_grad,
-        weight_shape,
+        weight_grad,
         options,
     )
 }
@@ -82,27 +81,20 @@ pub(crate) fn wgrad_gemm_simple_tma<R: CubeRuntime, const N: usize>(
 ///
 /// * `input` - The input feature map
 /// * `out_grad` - The output gradients
-/// * `weight_shape` - The shape of the weights/weight gradients
+/// * `weight_grad` - The dense weight gradient the result is written into
 /// * `options` - The options to use for the convolution
-pub fn launch_backwards_weight<R: CubeRuntime, const N: usize>(
+pub(crate) fn launch_backwards_weight<const N: usize>(
     strategy: &Strategy,
-    input: CubeTensor<R>,
-    out_grad: CubeTensor<R>,
-    weight_shape: Shape,
+    input: CubeTensor,
+    out_grad: CubeTensor,
+    weight_grad: CubeTensor,
     options: ConvOptions<N>,
-) -> Result<CubeTensor<R>, ConvSetupError> {
+) -> Result<(), ConvSetupError> {
     if options.groups != 1 {
         return Err(ConvSetupError::Groups(options.groups));
     }
 
-    let out_dtype = out_grad.dtype;
-
-    let weight_grad = empty_device_dtype(
-        input.client.clone(),
-        input.device.clone(),
-        weight_shape,
-        out_dtype,
-    );
+    let out_dtype = weight_grad.dtype;
 
     let client = input.client.clone();
     let dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
@@ -115,21 +107,21 @@ pub fn launch_backwards_weight<R: CubeRuntime, const N: usize>(
     let input = InputBinding::new(input.binding(), dtype_to_storage_type(input_dtype));
     let out_grad = InputBinding::new(out_grad.binding(), dtype_to_storage_type(out_grad_dtype));
 
-    launch_ref::<R, N>(
+    launch_ref::<N>(
         strategy,
         &client,
         ConvolutionInputs::BackwardWeight {
             input,
             out_grad,
-            weight_grad: weight_grad.clone().binding(),
+            weight_grad: weight_grad.binding(),
         },
         ConvolutionArgs {
             stride: options.stride,
-            padding: options.padding,
+            padding: options.padding_begin(),
             dilation: options.dilation,
         },
         dtypes,
     )?;
 
-    Ok(weight_grad)
+    Ok(())
 }

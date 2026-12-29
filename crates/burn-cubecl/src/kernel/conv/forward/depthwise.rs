@@ -1,0 +1,76 @@
+//! The burn side of the depthwise convolution routine, which the implicit gemm launch cannot
+//! reach since it rejects `groups != 1`.
+
+use crate::tensor::CubeTensor;
+use burn_backend::cubecl::dtype_to_storage_type;
+use burn_backend::ops::ConvOptions;
+use cubek::convolution::{
+    ConvolutionArgs, DepthwiseStrategy, DepthwiseTensors, components::ConvSetupError,
+    launch_depthwise,
+};
+
+pub(crate) fn skips_filter(filter_shape: &[usize]) -> bool {
+    // The tile routine expands the filter taps into IR. Weight-gradient fallback
+    // uses the output-gradient map as its filter, so even a 3x3 layer can arrive
+    // here with a 160x160 window. More channels do not bound that expansion:
+    // reject large windows for every channel count and let conv_direct handle
+    // them with runtime loops. The kernel dimensions are exact in the tune key.
+    filter_shape.iter().product::<usize>() > 256
+}
+
+/// Perform a depthwise 2D convolution, one filter per channel, under the stated
+/// [`DepthwiseStrategy`], writing into `out`.
+///
+/// The strategy is a parameter because the tiling is what the tuner has to choose, and only timing
+/// says which fits a shape. A bias is declined: the convolutions this targets carry none.
+///
+/// # Assumptions
+///
+/// What `ConvForwardCall` states of its operands and `out`.
+pub fn conv_depthwise<const N: usize>(
+    input: CubeTensor,
+    weight: CubeTensor,
+    bias: Option<CubeTensor>,
+    options: ConvOptions<N>,
+    out: CubeTensor,
+    strategy: DepthwiseStrategy,
+) -> Result<(), ConvSetupError> {
+    if N != 2 {
+        return Err(ConvSetupError::Unknown);
+    }
+    if bias.is_some() {
+        return Err(ConvSetupError::Unknown);
+    }
+
+    let out_dtype = input.dtype;
+    let rank = input.meta.shape().num_dims();
+    let dim_c = rank - 1;
+    let weight_shape = &weight.meta.shape()[1..dim_c];
+
+    // Reject before launching any of the depthwise tilings.
+    if skips_filter(weight_shape) {
+        return Err(ConvSetupError::Unknown);
+    }
+
+    let padding = options.padding_begin();
+    let args = ConvolutionArgs::<2> {
+        stride: [options.stride[0], options.stride[1]],
+        padding: [padding[0], padding[1]],
+        dilation: [options.dilation[0], options.dilation[1]],
+    };
+
+    let client = input.client.clone();
+    let dtype = dtype_to_storage_type(out_dtype);
+
+    // The routine reads the problem off the bindings themselves, so the shapes it builds its
+    // space from are the shapes the kernel addresses.
+    let tensors = DepthwiseTensors {
+        input: input.binding(),
+        weight: weight.binding(),
+        out: out.binding(),
+    };
+
+    launch_depthwise(&client, tensors, args, options.groups, dtype, strategy)?;
+
+    Ok(())
+}

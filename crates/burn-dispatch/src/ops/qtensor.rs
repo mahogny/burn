@@ -1,16 +1,132 @@
 use burn_backend::{
-    DeviceOps, ExecutionError, FloatDType, Shape, Slice, TensorData, TensorMetadata,
-    TensorPrimitive,
+    DType, FloatDType, IntDType, Shape, Slice, TensorData, TensorPrimitive,
     ops::QTensorOps,
-    quantization::{QuantPropagation, QuantScheme, QuantizationParametersPrimitive},
+    quantization::{QuantScheme, QuantizationParametersPrimitive},
     tensor::{FloatTensor, IntTensor, QuantizedTensor},
 };
+use burn_backend_extension::backend_dispatch;
 
-use crate::{Dispatch, DispatchDevice};
+use crate::{
+    BackendTensor, Dispatch, DispatchAutodiffContext, DispatchDevice, DispatchTensor,
+    DispatchTensorKind,
+};
 
+/// Wraps a concrete backend's `q_matmul` output.
+macro_rules! wrap_q_matmul_concrete {
+    ($Backend:ident, $output:expr, $autodiff:expr) => {{
+        match $output {
+            TensorPrimitive::QFloat(output) => TensorPrimitive::QFloat(DispatchTensor {
+                kind: DispatchTensorKind::$Backend(BackendTensor::Quantized(output)),
+                autodiff: $autodiff,
+            }),
+            TensorPrimitive::Float(output) => {
+                let tensor = DispatchTensor {
+                    kind: DispatchTensorKind::$Backend(BackendTensor::Float(output)),
+                    autodiff: DispatchAutodiffContext::Disabled,
+                };
+                #[cfg(feature = "autodiff")]
+                let tensor = match $autodiff {
+                    DispatchAutodiffContext::Enabled(strategy) => {
+                        with_autodiff_backend!(strategy, |AD| {
+                            <DispatchTensor as crate::DispatchKindConversion<AD>>::from_backend(
+                                BackendTensor::Float(
+                                    <AD as burn_backend::AutodiffBackend>::from_inner(tensor),
+                                ),
+                            )
+                        })
+                    }
+                    DispatchAutodiffContext::Disabled => tensor,
+                };
+                TensorPrimitive::Float(tensor)
+            }
+        }
+    }};
+}
+
+#[cfg(feature = "autodiff")]
+/// Wraps an `Autodiff<Dispatch>` `q_matmul` output.
+macro_rules! wrap_q_matmul_autodiff {
+    ($output:expr, $strategy:expr) => {{
+        match $output {
+            TensorPrimitive::QFloat(output) => TensorPrimitive::QFloat(DispatchTensor {
+                kind: output.kind,
+                autodiff: DispatchAutodiffContext::Enabled($strategy),
+            }),
+            TensorPrimitive::Float(output) => TensorPrimitive::Float(DispatchTensor {
+                kind: DispatchTensorKind::autodiff(output),
+                autodiff: DispatchAutodiffContext::Enabled($strategy),
+            }),
+        }
+    }};
+}
+
+macro_rules! q_matmul_qq_arms {
+    ($lhs:expr, $rhs:expr, $autodiff:expr, $out_dtype:expr; $([$Backend:ident, $cfg:meta]),*) => {{
+        match ($lhs.kind, $rhs.kind) {
+            $(
+                #[cfg($cfg)]
+                (DispatchTensorKind::$Backend(lhs), DispatchTensorKind::$Backend(rhs)) => {
+                    type B = crate::backends::$Backend;
+                    let output = B::q_matmul(
+                        TensorPrimitive::QFloat(lhs.quantized()),
+                        TensorPrimitive::QFloat(rhs.quantized()),
+                        $out_dtype,
+                    );
+                    wrap_q_matmul_concrete!($Backend, output, $autodiff)
+                }
+            )*
+            #[allow(unreachable_patterns)]
+            _ => panic!("q_matmul inputs are on different backends"),
+        }
+    }};
+}
+
+macro_rules! q_matmul_fq_arms {
+    ($lhs:expr, $rhs:expr, $out_dtype:expr; $([$Backend:ident, $cfg:meta]),*) => {{
+        match ($lhs.kind, $rhs.kind) {
+            $(
+                #[cfg($cfg)]
+                (DispatchTensorKind::$Backend(lhs), DispatchTensorKind::$Backend(rhs)) => {
+                    type B = crate::backends::$Backend;
+                    let output = B::q_matmul(
+                        TensorPrimitive::Float(lhs.float()),
+                        TensorPrimitive::QFloat(rhs.quantized()),
+                        $out_dtype,
+                    );
+                    wrap_q_matmul_concrete!($Backend, output, DispatchAutodiffContext::Disabled)
+                }
+            )*
+            #[allow(unreachable_patterns)]
+            _ => panic!("q_matmul inputs are on different backends"),
+        }
+    }};
+}
+
+macro_rules! q_matmul_qf_arms {
+    ($lhs:expr, $rhs:expr, $out_dtype:expr; $([$Backend:ident, $cfg:meta]),*) => {{
+        match ($lhs.kind, $rhs.kind) {
+            $(
+                #[cfg($cfg)]
+                (DispatchTensorKind::$Backend(lhs), DispatchTensorKind::$Backend(rhs)) => {
+                    type B = crate::backends::$Backend;
+                    let output = B::q_matmul(
+                        TensorPrimitive::QFloat(lhs.quantized()),
+                        TensorPrimitive::Float(rhs.float()),
+                        $out_dtype,
+                    );
+                    wrap_q_matmul_concrete!($Backend, output, DispatchAutodiffContext::Disabled)
+                }
+            )*
+            #[allow(unreachable_patterns)]
+            _ => panic!("q_matmul inputs are on different backends"),
+        }
+    }};
+}
+
+#[backend_dispatch]
 impl QTensorOps<Self> for Dispatch {
     fn q_from_data(data: TensorData, device: &DispatchDevice) -> QuantizedTensor<Self> {
-        creation_op!(Quantized, device, |device| B::q_from_data(data, device))
+        B::q_from_data(data, device)
     }
 
     fn quantize(
@@ -18,21 +134,18 @@ impl QTensorOps<Self> for Dispatch {
         scheme: &QuantScheme,
         qparams: QuantizationParametersPrimitive<Self>,
     ) -> QuantizedTensor<Self> {
-        let QuantizationParametersPrimitive { scales, global } = qparams;
-        // On an autodiff device the tensor and its scales arrive autodiff-wrapped, and
-        // quantization detaches them: the packed result carries no graph.
-        multi_op!(
-            inputs[(tensor, float), (scales, float)],
-            opt_inputs[(global, float)],
-            => Quantized,
-            B::quantize(tensor, scheme, QuantizationParametersPrimitive { scales, global })
-        )
+        B::quantize(tensor, scheme, qparams)
+    }
+
+    fn quantize_dynamic(tensor: FloatTensor<Self>, scheme: &QuantScheme) -> QuantizedTensor<Self> {
+        B::quantize_dynamic(tensor, scheme)
     }
 
     fn dequantize(tensor: QuantizedTensor<Self>, dtype: FloatDType) -> FloatTensor<Self> {
-        unary_op!(tensor, quantized, |tensor| B::dequantize(tensor, dtype) => Float)
+        B::dequantize(tensor, dtype)
     }
 
+    #[backend_dispatch(skip)]
     fn q_to_device(
         tensor: QuantizedTensor<Self>,
         device: &DispatchDevice,
@@ -42,7 +155,7 @@ impl QTensorOps<Self> for Dispatch {
             quantized,
             tensor,
             device,
-            q_to_device,
+            q_to_device(),
             |inner, device| {
                 let data =
                     burn_backend::read_sync(B1::q_into_data(inner)).expect("Should read data");
@@ -52,15 +165,17 @@ impl QTensorOps<Self> for Dispatch {
     }
 
     fn q_reshape(tensor: QuantizedTensor<Self>, shape: Shape) -> QuantizedTensor<Self> {
-        unary_op!(tensor, quantized, |tensor| B::q_reshape(tensor, shape) => Quantized)
+        B::q_reshape(tensor, shape)
     }
 
-    async fn q_into_data(tensor: QuantizedTensor<Self>) -> Result<TensorData, ExecutionError> {
-        unary_op!(tensor, quantized, |tensor| B::q_into_data(tensor).await)
+    // A concrete type, so that a build with no backend, whose body is never reached, still has one.
+    #[allow(refining_impl_trait)]
+    fn q_into_data(tensor: QuantizedTensor<Self>) -> crate::backend::BoxedRead<TensorData> {
+        alloc::boxed::Box::pin(B::q_into_data(tensor))
     }
 
     fn q_expand(tensor: QuantizedTensor<Self>, shape: Shape) -> QuantizedTensor<Self> {
-        unary_op!(tensor, quantized, |tensor| B::q_expand(tensor, shape) => Quantized)
+        B::q_expand(tensor, shape)
     }
 
     fn q_swap_dims(
@@ -68,15 +183,15 @@ impl QTensorOps<Self> for Dispatch {
         dim1: usize,
         dim2: usize,
     ) -> QuantizedTensor<Self> {
-        unary_op!(tensor, quantized, |tensor| B::q_swap_dims(tensor, dim1, dim2) => Quantized)
+        B::q_swap_dims(tensor, dim1, dim2)
     }
 
     fn q_permute(tensor: QuantizedTensor<Self>, axes: &[usize]) -> QuantizedTensor<Self> {
-        unary_op!(tensor, quantized, |tensor| B::q_permute(tensor, axes) => Quantized)
+        B::q_permute(tensor, axes)
     }
 
     fn q_flip(tensor: QuantizedTensor<Self>, axes: &[usize]) -> QuantizedTensor<Self> {
-        unary_op!(tensor, quantized, |tensor| B::q_flip(tensor, axes) => Quantized)
+        B::q_flip(tensor, axes)
     }
 
     fn q_select(
@@ -84,129 +199,87 @@ impl QTensorOps<Self> for Dispatch {
         dim: usize,
         indices: IntTensor<Self>,
     ) -> QuantizedTensor<Self> {
-        binary_op!(
-            (tensor, quantized),
-            (indices, int),
-            |tensor, indices| B::q_select(tensor, dim, indices) => Quantized
-        )
+        B::q_select(tensor, dim, indices)
     }
 
     fn q_slice(tensor: QuantizedTensor<Self>, slices: &[Slice]) -> QuantizedTensor<Self> {
-        unary_op!(tensor, quantized, |tensor| B::q_slice(tensor, slices) => Quantized)
+        B::q_slice(tensor, slices)
     }
 
-    fn q_matmul(lhs: TensorPrimitive<Self>, rhs: TensorPrimitive<Self>) -> TensorPrimitive<Self> {
-        // TODO: this would be much cleaner if we consolidated tensor primitive types
+    fn q_gather(
+        dim: usize,
+        tensor: QuantizedTensor<Self>,
+        indices: IntTensor<Self>,
+    ) -> QuantizedTensor<Self> {
+        B::q_gather(dim, tensor, indices)
+    }
+
+    fn q_argmax(tensor: QuantizedTensor<Self>, dim: usize, out_dtype: IntDType) -> IntTensor<Self> {
+        B::q_argmax(tensor, dim, out_dtype)
+    }
+
+    fn q_argmin(tensor: QuantizedTensor<Self>, dim: usize, out_dtype: IntDType) -> IntTensor<Self> {
+        B::q_argmin(tensor, dim, out_dtype)
+    }
+
+    #[backend_dispatch(skip)]
+    fn q_matmul(
+        lhs: TensorPrimitive<Self>,
+        rhs: TensorPrimitive<Self>,
+        out_dtype: DType,
+    ) -> TensorPrimitive<Self> {
         match (lhs, rhs) {
             (TensorPrimitive::QFloat(lhs), TensorPrimitive::QFloat(rhs)) => {
-                let propagation = lhs.device().defaults().quantization.propagation;
-                if matches!(propagation, QuantPropagation::Propagate) {
-                    let out = binary_op!(
-                        (lhs, quantized),
-                        (rhs, quantized),
-                        |lhs, rhs| {
-                            if let TensorPrimitive::QFloat(out) = B::q_matmul(
-                                TensorPrimitive::QFloat(lhs),
-                                TensorPrimitive::QFloat(rhs),
-                            ) {
-                                out
-                            } else {
-                                unreachable!()
-                            }
-                        } => Quantized
-                    );
-                    TensorPrimitive::QFloat(out)
-                } else {
-                    let out = binary_op!(
-                        (lhs, quantized),
-                        (rhs, quantized),
-                        |lhs, rhs| {
-                            if let TensorPrimitive::Float(out) = B::q_matmul(
-                                TensorPrimitive::QFloat(lhs),
-                                TensorPrimitive::QFloat(rhs),
-                            ) {
-                                out
-                            } else {
-                                unreachable!()
-                            }
-                        } => Float
-                    );
-                    TensorPrimitive::Float(out)
-                }
+                let autodiff = lhs.autodiff.merge(rhs.autodiff);
+                // With no float input, the first tensor is the routing tensor.
+                backend_list!(q_matmul_qq_arms, lhs, rhs, autodiff, out_dtype)
             }
             (TensorPrimitive::Float(lhs), TensorPrimitive::QFloat(rhs)) => {
-                let propagation = rhs.device().defaults().quantization.propagation;
-                // `binary_float` on the mixed cases: the float side may arrive
-                // autodiff-wrapped, in which case the op runs on the autodiff
-                // backend so gradients flow through the float operand.
-                if matches!(propagation, QuantPropagation::Propagate) {
-                    let out = binary_float!(
-                        (lhs, float),
-                        (rhs, quantized),
-                        |lhs, rhs| {
-                            if let TensorPrimitive::QFloat(out) = B::q_matmul(
+                match lhs.autodiff.merge(rhs.autodiff) {
+                    DispatchAutodiffContext::Disabled => {
+                        backend_list!(q_matmul_fq_arms, lhs, rhs, out_dtype)
+                    }
+                    #[cfg(feature = "autodiff")]
+                    DispatchAutodiffContext::Enabled(strategy) => {
+                        with_autodiff_backend!(strategy, |AD| {
+                            let lhs = lhs.into_autodiff_backend::<AD>().float();
+                            let rhs = rhs.into_autodiff_backend::<AD>().quantized();
+                            let output = AD::q_matmul(
                                 TensorPrimitive::Float(lhs),
                                 TensorPrimitive::QFloat(rhs),
-                            ) {
-                                out
-                            } else {
-                                unreachable!()
-                            }
-                        } => Quantized
-                    );
-                    TensorPrimitive::QFloat(out)
-                } else {
-                    let out = binary_float!(
-                        (lhs, float),
-                        (rhs, quantized),
-                        |lhs, rhs| {
-                            if let TensorPrimitive::Float(out) = B::q_matmul(
-                                TensorPrimitive::Float(lhs),
-                                TensorPrimitive::QFloat(rhs),
-                            ) {
-                                out
-                            } else {
-                                unreachable!()
-                            }
-                        } => Float
-                    );
-                    TensorPrimitive::Float(out)
+                                out_dtype,
+                            );
+                            wrap_q_matmul_autodiff!(output, strategy)
+                        })
+                    }
+                    #[cfg(not(feature = "autodiff"))]
+                    DispatchAutodiffContext::Enabled(_) => {
+                        panic!("autodiff context requires the `autodiff` feature")
+                    }
                 }
             }
             (TensorPrimitive::QFloat(lhs), TensorPrimitive::Float(rhs)) => {
-                let propagation = lhs.device().defaults().quantization.propagation;
-                if matches!(propagation, QuantPropagation::Propagate) {
-                    let out = binary_float!(
-                        (lhs, quantized),
-                        (rhs, float),
-                        |lhs, rhs| {
-                            if let TensorPrimitive::QFloat(out) = B::q_matmul(
+                match lhs.autodiff.merge(rhs.autodiff) {
+                    DispatchAutodiffContext::Disabled => {
+                        backend_list!(q_matmul_qf_arms, lhs, rhs, out_dtype)
+                    }
+                    #[cfg(feature = "autodiff")]
+                    DispatchAutodiffContext::Enabled(strategy) => {
+                        with_autodiff_backend!(strategy, |AD| {
+                            let rhs = rhs.into_autodiff_backend::<AD>().float();
+                            let lhs = lhs.into_autodiff_backend::<AD>().quantized();
+                            let output = AD::q_matmul(
                                 TensorPrimitive::QFloat(lhs),
                                 TensorPrimitive::Float(rhs),
-                            ) {
-                                out
-                            } else {
-                                unreachable!()
-                            }
-                        } => Quantized
-                    );
-                    TensorPrimitive::QFloat(out)
-                } else {
-                    let out = binary_float!(
-                        (lhs, quantized),
-                        (rhs, float),
-                        |lhs, rhs| {
-                            if let TensorPrimitive::Float(out) = B::q_matmul(
-                                TensorPrimitive::QFloat(lhs),
-                                TensorPrimitive::Float(rhs),
-                            ) {
-                                out
-                            } else {
-                                unreachable!()
-                            }
-                        } => Float
-                    );
-                    TensorPrimitive::Float(out)
+                                out_dtype,
+                            );
+                            wrap_q_matmul_autodiff!(output, strategy)
+                        })
+                    }
+                    #[cfg(not(feature = "autodiff"))]
+                    DispatchAutodiffContext::Enabled(_) => {
+                        panic!("autodiff context requires the `autodiff` feature")
+                    }
                 }
             }
             _ => unreachable!(),

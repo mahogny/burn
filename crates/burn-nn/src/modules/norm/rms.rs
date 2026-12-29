@@ -1,9 +1,11 @@
+use crate::Initializer;
 use burn::tensor::DType;
 
+use burn::tensor::assert_shape;
 use burn_core as burn;
 
 use burn::config::Config;
-use burn::module::Initializer;
+use burn::instrument::{self, Bounds, compute};
 use burn::module::Module;
 use burn::module::Param;
 use burn::module::{Content, DisplaySettings, ModuleDisplay};
@@ -60,6 +62,17 @@ pub struct RmsNorm {
 }
 
 impl RmsNorm {
+    /// The floor for a normalization alone: read the input and the parameters once, write the
+    /// output once. The statistics are a pass over the same bytes, so no arithmetic is declared.
+    fn bounds<const D: usize>(&self, x: &Tensor<D>) -> Bounds {
+        Bounds {
+            read: instrument::tensor_bytes(x) + instrument::tensor_bytes(&self.gamma.val()),
+            write: instrument::tensor_bytes(x),
+            flops: 0,
+            fp4_flops: 0,
+        }
+    }
+
     /// Applies the forward pass on the input tensor.
     ///
     /// See the [RmsNorm](RmsNorm) documentation for more information.
@@ -68,7 +81,15 @@ impl RmsNorm {
     ///
     /// - input: `[..., any, d_model]`
     /// - output: `[..., any, d_model]`
+    ///
+    /// # Panics
+    ///
+    /// Panics if the last axis of `x` is not `d_model`.
+    #[compute(bounds = Self::bounds)]
     pub fn forward<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
+        let [d_model] = self.gamma.shape().dims();
+        assert_shape!(x, [.., d_model]);
+
         // Calculate the root-mean-square norm of the input tensor along the last dimension
         let dtype = x.dtype();
         let rms = (x.clone().cast(DType::F32).square().mean_dim(D - 1) + self.epsilon).sqrt();
@@ -99,6 +120,14 @@ mod tests {
     use burn::tensor::TensorData;
     use burn::tensor::Tolerance;
     type FT = f32;
+
+    #[test]
+    #[should_panic(expected = "assert_shape!(x, [.., d_model]): axis 1 expected 3, got 4")]
+    fn input_d_model_must_match() {
+        let device = Default::default();
+        let module = RmsNormConfig::new(3).init(&device);
+        let _ = module.forward(Tensor::<2>::zeros([2, 4], &device));
+    }
 
     #[test]
     fn rms_norm_forward() {

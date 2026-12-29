@@ -1,3 +1,5 @@
+#[cfg(feature = "autodiff")]
+use crate::Dispatch;
 use crate::{DispatchDevice, backends::*};
 
 #[cfg(feature = "autodiff")]
@@ -10,7 +12,7 @@ use crate::GradientCheckpointingStrategy;
 #[cfg(feature = "autodiff")]
 use alloc::boxed::Box;
 #[cfg(feature = "autodiff")]
-use burn_backend::tensor::FloatTensor;
+use burn_backend::{AutodiffBackend, tensor::FloatTensor};
 
 use alloc::{format, string::String};
 
@@ -28,9 +30,6 @@ pub enum BackendTensor<B: BackendTypes> {
     Bool(B::BoolTensorPrimitive),
     /// Quantized tensor handle.
     Quantized(B::QuantizedTensorPrimitive),
-    #[cfg(feature = "autodiff")]
-    /// Autodiff float tensor handle.
-    Autodiff(FloatTensor<Autodiff<B>>),
 }
 
 impl<B: Backend> BackendTensor<B> {
@@ -41,8 +40,6 @@ impl<B: Backend> BackendTensor<B> {
             BackendTensor::Int(_) => panic!("Should be float, got int"),
             BackendTensor::Bool(_) => panic!("Should be float, got bool"),
             BackendTensor::Quantized(_) => panic!("Should be float, got quantized"),
-            #[cfg(feature = "autodiff")]
-            BackendTensor::Autodiff(_) => panic!("Should be float, got autodiff"),
         }
     }
     /// Returns the inner float tensor primitive.
@@ -52,8 +49,6 @@ impl<B: Backend> BackendTensor<B> {
             BackendTensor::Int(_) => panic!("Should be float, got int"),
             BackendTensor::Bool(_) => panic!("Should be float, got bool"),
             BackendTensor::Quantized(_) => panic!("Should be float, got quantized"),
-            #[cfg(feature = "autodiff")]
-            BackendTensor::Autodiff(_) => panic!("Should be float, got autodiff"),
         }
     }
 
@@ -64,8 +59,6 @@ impl<B: Backend> BackendTensor<B> {
             BackendTensor::Float(_) => panic!("Should be int, got float"),
             BackendTensor::Bool(_) => panic!("Should be int, got bool"),
             BackendTensor::Quantized(_) => panic!("Should be int, got quantized"),
-            #[cfg(feature = "autodiff")]
-            BackendTensor::Autodiff(_) => panic!("Should be int, got autodiff"),
         }
     }
 
@@ -76,8 +69,6 @@ impl<B: Backend> BackendTensor<B> {
             BackendTensor::Float(_) => panic!("Should be bool, got float"),
             BackendTensor::Int(_) => panic!("Should be bool, got int"),
             BackendTensor::Quantized(_) => panic!("Should be bool, got quantized"),
-            #[cfg(feature = "autodiff")]
-            BackendTensor::Autodiff(_) => panic!("Should be bool, got autodiff"),
         }
     }
 
@@ -89,53 +80,6 @@ impl<B: Backend> BackendTensor<B> {
         }
     }
 
-    #[cfg(feature = "autodiff")]
-    /// Returns the inner autodiff tensor primitive.
-    pub fn autodiff(self) -> FloatTensor<Autodiff<B>> {
-        match self {
-            BackendTensor::Autodiff(tensor) => tensor,
-            // NOTE: this is the panicking code reached in tensor.rs:74:18:
-            _ => unreachable!(),
-        }
-    }
-
-    #[cfg(feature = "autodiff")]
-    /// Returns the inner autodiff tensor primitive.
-    pub fn as_autodiff(&self) -> &FloatTensor<Autodiff<B>> {
-        match self {
-            BackendTensor::Autodiff(tensor) => tensor,
-            _ => unreachable!(),
-        }
-    }
-
-    #[cfg(feature = "autodiff")]
-    /// Returns the inner autodiff tensor primitive.
-    pub fn autodiff_inner(self) -> B::FloatTensorPrimitive {
-        match self {
-            BackendTensor::Autodiff(tensor) => tensor.primitive,
-            _ => unreachable!(),
-        }
-    }
-
-    /// Lift a handle for backend `B` into the equivalent handle for `Autodiff<B>`.
-    ///
-    /// An already-tracked float (`Autodiff`) becomes the `Float` handle of `Autodiff<B>`; int/bool/
-    /// quantized handles are re-tagged unchanged (those primitives are shared between `B` and
-    /// `Autodiff<B>`). An untracked `Float` handle is invalid here (under autodiff, float tensors
-    /// arrive tracked), so it panics.
-    #[cfg(feature = "autodiff")]
-    pub fn into_autodiff(self) -> BackendTensor<Autodiff<B>> {
-        match self {
-            BackendTensor::Autodiff(tensor) => BackendTensor::Float(tensor),
-            BackendTensor::Int(tensor) => BackendTensor::Int(tensor),
-            BackendTensor::Bool(tensor) => BackendTensor::Bool(tensor),
-            BackendTensor::Quantized(tensor) => BackendTensor::Quantized(tensor),
-            BackendTensor::Float(_) => {
-                unreachable!("an untracked float handle can't be lifted to Autodiff<B>")
-            }
-        }
-    }
-
     /// Returns the tensor primitive kind name.
     pub fn name(&self) -> &'static str {
         match self {
@@ -143,8 +87,6 @@ impl<B: Backend> BackendTensor<B> {
             BackendTensor::Int(_) => "Int",
             BackendTensor::Bool(_) => "Bool",
             BackendTensor::Quantized(_) => "Quantized",
-            #[cfg(feature = "autodiff")]
-            BackendTensor::Autodiff(_) => "Autodiff",
         }
     }
 }
@@ -157,8 +99,6 @@ impl<B: BackendTypes> TensorMetadata for BackendTensor<B> {
             BackendTensor::Int(tensor) => tensor.device(),
             BackendTensor::Bool(tensor) => tensor.device(),
             BackendTensor::Quantized(tensor) => tensor.device(),
-            #[cfg(feature = "autodiff")]
-            BackendTensor::Autodiff(tensor) => tensor.device(),
         }
     }
     fn dtype(&self) -> DType {
@@ -167,8 +107,6 @@ impl<B: BackendTypes> TensorMetadata for BackendTensor<B> {
             BackendTensor::Int(tensor) => tensor.dtype(),
             BackendTensor::Bool(tensor) => tensor.dtype(),
             BackendTensor::Quantized(tensor) => tensor.dtype(),
-            #[cfg(feature = "autodiff")]
-            BackendTensor::Autodiff(tensor) => tensor.dtype(),
         }
     }
 
@@ -178,8 +116,6 @@ impl<B: BackendTypes> TensorMetadata for BackendTensor<B> {
             BackendTensor::Int(tensor) => tensor.shape(),
             BackendTensor::Bool(tensor) => tensor.shape(),
             BackendTensor::Quantized(tensor) => tensor.shape(),
-            #[cfg(feature = "autodiff")]
-            BackendTensor::Autodiff(tensor) => tensor.shape(),
         }
     }
 
@@ -189,29 +125,59 @@ impl<B: BackendTypes> TensorMetadata for BackendTensor<B> {
             BackendTensor::Int(tensor) => tensor.can_mut(),
             BackendTensor::Bool(tensor) => tensor.can_mut(),
             BackendTensor::Quantized(tensor) => tensor.can_mut(),
-            #[cfg(feature = "autodiff")]
-            BackendTensor::Autodiff(tensor) => tensor.can_mut(),
+        }
+    }
+}
+
+/// The autodiff backend associated with a dispatch tensor.
+///
+/// This is backend metadata, not a statement that a float tensor requires
+/// gradients. Enabled float tensors may be tracked or untracked by autodiff.
+///
+/// Tensor inputs to one backend operation merge their autodiff contexts. A disabled context is
+/// compatible with an enabled one and is treated as a constant for that operation. Two enabled
+/// contexts must use the same gradient-checkpointing strategy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DispatchAutodiffContext {
+    /// Route the tensor through its concrete backend.
+    #[default]
+    Disabled,
+    /// Associate the tensor with an autodiff backend using the given strategy.
+    Enabled(GradientCheckpointingStrategy),
+}
+
+impl DispatchAutodiffContext {
+    /// Merge two tensor contexts into the context used to execute an operation and wrap its output.
+    ///
+    /// Disabled tensors don't acquire a new context themselves. When combined with an enabled
+    /// tensor, they are treated as constants while the operation and its output use the enabled
+    /// context.
+    ///
+    /// # Panics
+    ///
+    /// Panics when both contexts are enabled with different gradient-checkpointing strategies.
+    #[doc(hidden)]
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Disabled, context) | (context, Self::Disabled) => context,
+            (Self::Enabled(lhs), Self::Enabled(rhs)) => {
+                assert_eq!(
+                    lhs, rhs,
+                    "Gradient checkpointing strategy mismatch: {lhs:?} vs {rhs:?}. Tensors in the same operation must share a strategy."
+                );
+                Self::Enabled(lhs)
+            }
         }
     }
 }
 
 /// A tensor that can dispatch operations to any enabled backend at runtime.
-///
-/// When the `autodiff` feature is enabled, tensors may carry a checkpointing
-/// strategy used to control gradient computation. This is derived from the
-/// device used to create the tensor.
 #[derive(Clone, Debug)]
 pub struct DispatchTensor {
     /// Tensor kind primitive.
     pub kind: DispatchTensorKind,
-    // Technically more of a device property, but device is not a dispatch tensor field.
-    // Right now this is the easiest way to preserve the checkpointing strategy because primitives are not consolidated.
-    // Once float/int/bool primitives are consolidated into a single associative type, we could hold that
-    // property for all autodiff tensors.
-    /// Holds the autodiff checkpointing strategy.
-    /// - `None`: tensor is not tracked by autodiff
-    /// - `Some(strategy)`: tensor is tracked by autodiff, and uses the checkpointing `strategy`
-    pub checkpointing: Option<GradientCheckpointingStrategy>,
+    /// Autodiff backend association for this tensor.
+    pub autodiff: DispatchAutodiffContext,
 }
 
 /// Internal representation of a [`DispatchTensor`].
@@ -222,46 +188,24 @@ pub struct DispatchTensor {
 ///
 /// Each variant corresponds to a specific backend implementation.
 #[derive(Clone, Debug)]
+// With autodiff and a lone Cube or Remote backend, the only other variant is Autodiff's 8-byte
+// box, so the lint fires. Boxing backend tensors would cost every tensor an allocation.
+#[allow(clippy::large_enum_variant)]
 pub enum DispatchTensorKind {
-    /// The [CPU backend](Cpu) tensor.
-    #[cfg(feature = "cpu")]
-    Cpu(BackendTensor<Cpu>),
-
-    /// The [CUDA backend](Cuda) tensor.
-    #[cfg(feature = "cuda")]
-    Cuda(BackendTensor<Cuda>),
-
-    /// The [Metal backend](Metal) tensor.
-    #[cfg(feature = "metal")]
-    Metal(BackendTensor<Metal>),
-
-    /// The [ROCm backend](Rocm) tensor.
-    #[cfg(feature = "rocm")]
-    Rocm(BackendTensor<Rocm>),
-
-    /// The [Vulkan backend](Vulkan) tensor.
-    #[cfg(feature = "vulkan")]
-    Vulkan(BackendTensor<Vulkan>),
-
-    /// The [Wgpu backend](Wgpu) tensor.
-    #[cfg(feature = "wgpu")]
-    Wgpu(BackendTensor<Wgpu>),
-
-    /// The [WebGPU backend](Wgpu) tensor.
-    #[cfg(feature = "webgpu")]
-    WebGpu(BackendTensor<WebGpu>),
+    #[cfg(not(backend_enabled))]
+    #[doc(hidden)]
+    Unavailable(crate::NoBackend),
+    /// A tensor on the [cubecl backend](Cube) — its device says which runtime.
+    #[cfg(cube_backend)]
+    Cube(BackendTensor<Cube>),
 
     /// The [Flex backend](Flex) tensor.
-    #[cfg(any(feature = "flex", default_backend))]
+    #[cfg(feature = "flex")]
     Flex(BackendTensor<Flex>),
 
-    /// The [NdArray backend](NdArray) tensor.
-    #[cfg(feature = "ndarray")]
-    NdArray(BackendTensor<NdArray>),
-
-    /// The [LibTorch backend](LibTorch) tensor.
-    #[cfg(feature = "tch")]
-    LibTorch(BackendTensor<LibTorch>),
+    /// The application's external backend tensor.
+    #[cfg(feature = "external")]
+    External(BackendTensor<External>),
 
     /// The [Remote backend](Remote) tensor (lives on a remote server).
     #[cfg(feature = "remote")]
@@ -269,10 +213,16 @@ pub enum DispatchTensorKind {
     /// A tensor recorded by the capture backend.
     #[cfg(feature = "capture")]
     Capture(BackendTensor<Capture>),
+    /// A tensor split over a [sharded compute device](ShardedCompute).
+    #[cfg(feature = "shard")]
+    ShardedCompute(BackendTensor<ShardedCompute>),
 
     /// The [autodiff enabled backend](Autodiff) tensor.
+    ///
+    /// The primitive is itself a [`DispatchTensor`], so levels nest in the data: a tracked
+    /// tensor's primitive may be another tracked tensor.
     #[cfg(feature = "autodiff")]
-    Autodiff(Box<DispatchTensorKind>),
+    Autodiff(Box<FloatTensor<Autodiff<Dispatch>>>),
 }
 
 impl TensorMetadata for DispatchTensorKind {
@@ -280,28 +230,18 @@ impl TensorMetadata for DispatchTensorKind {
 
     fn dtype(&self) -> DType {
         match self {
-            #[cfg(feature = "cpu")]
-            Self::Cpu(tensor) => tensor.dtype(),
-            #[cfg(feature = "cuda")]
-            Self::Cuda(tensor) => tensor.dtype(),
-            #[cfg(feature = "metal")]
-            Self::Metal(tensor) => tensor.dtype(),
-            #[cfg(feature = "rocm")]
-            Self::Rocm(tensor) => tensor.dtype(),
-            #[cfg(feature = "vulkan")]
-            Self::Vulkan(tensor) => tensor.dtype(),
-            #[cfg(feature = "wgpu")]
-            Self::Wgpu(tensor) => tensor.dtype(),
-            #[cfg(feature = "webgpu")]
-            Self::WebGpu(tensor) => tensor.dtype(),
-            #[cfg(any(feature = "flex", default_backend))]
+            #[cfg(not(backend_enabled))]
+            Self::Unavailable(never) => never.unreachable(),
+            #[cfg(cube_backend)]
+            Self::Cube(tensor) => tensor.dtype(),
+            #[cfg(feature = "flex")]
             Self::Flex(tensor) => tensor.dtype(),
-            #[cfg(feature = "ndarray")]
-            Self::NdArray(tensor) => tensor.dtype(),
-            #[cfg(feature = "tch")]
-            Self::LibTorch(tensor) => tensor.dtype(),
+            #[cfg(feature = "external")]
+            Self::External(tensor) => tensor.dtype(),
             #[cfg(feature = "remote")]
             Self::Remote(tensor) => tensor.dtype(),
+            #[cfg(feature = "shard")]
+            Self::ShardedCompute(tensor) => tensor.dtype(),
             #[cfg(feature = "capture")]
             Self::Capture(tensor) => tensor.dtype(),
             #[cfg(feature = "autodiff")]
@@ -311,28 +251,18 @@ impl TensorMetadata for DispatchTensorKind {
 
     fn shape(&self) -> Shape {
         match self {
-            #[cfg(feature = "cpu")]
-            Self::Cpu(tensor) => tensor.shape(),
-            #[cfg(feature = "cuda")]
-            Self::Cuda(tensor) => tensor.shape(),
-            #[cfg(feature = "metal")]
-            Self::Metal(tensor) => tensor.shape(),
-            #[cfg(feature = "rocm")]
-            Self::Rocm(tensor) => tensor.shape(),
-            #[cfg(feature = "vulkan")]
-            Self::Vulkan(tensor) => tensor.shape(),
-            #[cfg(feature = "wgpu")]
-            Self::Wgpu(tensor) => tensor.shape(),
-            #[cfg(feature = "webgpu")]
-            Self::WebGpu(tensor) => tensor.shape(),
-            #[cfg(any(feature = "flex", default_backend))]
+            #[cfg(not(backend_enabled))]
+            Self::Unavailable(never) => never.unreachable(),
+            #[cfg(cube_backend)]
+            Self::Cube(tensor) => tensor.shape(),
+            #[cfg(feature = "flex")]
             Self::Flex(tensor) => tensor.shape(),
-            #[cfg(feature = "ndarray")]
-            Self::NdArray(tensor) => tensor.shape(),
-            #[cfg(feature = "tch")]
-            Self::LibTorch(tensor) => tensor.shape(),
+            #[cfg(feature = "external")]
+            Self::External(tensor) => tensor.shape(),
             #[cfg(feature = "remote")]
             Self::Remote(tensor) => tensor.shape(),
+            #[cfg(feature = "shard")]
+            Self::ShardedCompute(tensor) => tensor.shape(),
             #[cfg(feature = "capture")]
             Self::Capture(tensor) => tensor.shape(),
             #[cfg(feature = "autodiff")]
@@ -342,28 +272,20 @@ impl TensorMetadata for DispatchTensorKind {
 
     fn device(&self) -> DispatchDevice {
         match self {
-            #[cfg(feature = "cpu")]
-            DispatchTensorKind::Cpu(tensor) => DispatchDevice::Cpu(tensor.device()),
-            #[cfg(feature = "cuda")]
-            DispatchTensorKind::Cuda(tensor) => DispatchDevice::Cuda(tensor.device()),
-            #[cfg(feature = "metal")]
-            DispatchTensorKind::Metal(tensor) => DispatchDevice::Metal(tensor.device()),
-            #[cfg(feature = "rocm")]
-            DispatchTensorKind::Rocm(tensor) => DispatchDevice::Rocm(tensor.device()),
-            #[cfg(feature = "vulkan")]
-            DispatchTensorKind::Vulkan(tensor) => DispatchDevice::Vulkan(tensor.device()),
-            #[cfg(feature = "wgpu")]
-            DispatchTensorKind::Wgpu(tensor) => DispatchDevice::Wgpu(tensor.device()),
-            #[cfg(feature = "webgpu")]
-            DispatchTensorKind::WebGpu(tensor) => DispatchDevice::WebGpu(tensor.device()),
-            #[cfg(any(feature = "flex", default_backend))]
+            #[cfg(not(backend_enabled))]
+            Self::Unavailable(never) => never.unreachable(),
+            #[cfg(cube_backend)]
+            DispatchTensorKind::Cube(tensor) => DispatchDevice::Cube(tensor.device()),
+            #[cfg(feature = "flex")]
             DispatchTensorKind::Flex(tensor) => DispatchDevice::Flex(tensor.device()),
-            #[cfg(feature = "ndarray")]
-            DispatchTensorKind::NdArray(tensor) => DispatchDevice::NdArray(tensor.device()),
-            #[cfg(feature = "tch")]
-            DispatchTensorKind::LibTorch(tensor) => DispatchDevice::LibTorch(tensor.device()),
+            #[cfg(feature = "external")]
+            DispatchTensorKind::External(tensor) => DispatchDevice::External(tensor.device()),
             #[cfg(feature = "remote")]
             DispatchTensorKind::Remote(tensor) => DispatchDevice::Remote(tensor.device()),
+            #[cfg(feature = "shard")]
+            DispatchTensorKind::ShardedCompute(tensor) => {
+                DispatchDevice::ShardedCompute(tensor.device())
+            }
             #[cfg(feature = "capture")]
             DispatchTensorKind::Capture(tensor) => DispatchDevice::Capture(tensor.device()),
             #[cfg(feature = "autodiff")]
@@ -373,28 +295,18 @@ impl TensorMetadata for DispatchTensorKind {
 
     fn can_mut(&self) -> bool {
         match self {
-            #[cfg(feature = "cpu")]
-            Self::Cpu(tensor) => tensor.can_mut(),
-            #[cfg(feature = "cuda")]
-            Self::Cuda(tensor) => tensor.can_mut(),
-            #[cfg(feature = "metal")]
-            Self::Metal(tensor) => tensor.can_mut(),
-            #[cfg(feature = "rocm")]
-            Self::Rocm(tensor) => tensor.can_mut(),
-            #[cfg(feature = "vulkan")]
-            Self::Vulkan(tensor) => tensor.can_mut(),
-            #[cfg(feature = "wgpu")]
-            Self::Wgpu(tensor) => tensor.can_mut(),
-            #[cfg(feature = "webgpu")]
-            Self::WebGpu(tensor) => tensor.can_mut(),
-            #[cfg(any(feature = "flex", default_backend))]
+            #[cfg(not(backend_enabled))]
+            Self::Unavailable(never) => never.unreachable(),
+            #[cfg(cube_backend)]
+            Self::Cube(tensor) => tensor.can_mut(),
+            #[cfg(feature = "flex")]
             Self::Flex(tensor) => tensor.can_mut(),
-            #[cfg(feature = "ndarray")]
-            Self::NdArray(tensor) => tensor.can_mut(),
-            #[cfg(feature = "tch")]
-            Self::LibTorch(tensor) => tensor.can_mut(),
+            #[cfg(feature = "external")]
+            Self::External(tensor) => tensor.can_mut(),
             #[cfg(feature = "remote")]
             Self::Remote(tensor) => tensor.can_mut(),
+            #[cfg(feature = "shard")]
+            Self::ShardedCompute(tensor) => tensor.can_mut(),
             #[cfg(feature = "capture")]
             Self::Capture(tensor) => tensor.can_mut(),
             #[cfg(feature = "autodiff")]
@@ -423,19 +335,27 @@ impl TensorMetadata for DispatchTensor {
         let mut device = self.kind.device();
 
         #[cfg(feature = "autodiff")]
-        if let Some(checkpointing) = &self.checkpointing {
-            // Int, bool, and quantized tensors travel beside the tape untracked, but
-            // their device must retain the autodiff capability so tensors derived
-            // from them can join the graph (for example, an integer one-hot tensor
-            // cast to float). Plain float gradients can also carry checkpointing
-            // metadata copied from their source tensor, but remain on the inner
-            // backend and must continue to report that device.
-            if !self.dtype().is_float() && !matches!(device, DispatchDevice::Autodiff(_)) {
+        match (&self.kind, self.autodiff) {
+            (DispatchTensorKind::Autodiff(_), DispatchAutodiffContext::Disabled) => {
+                panic!("an autodiff float primitive must have an enabled autodiff context")
+            }
+            (DispatchTensorKind::Autodiff(_), DispatchAutodiffContext::Enabled(strategy)) => {
+                let DispatchDevice::Autodiff(device) = &mut device else {
+                    unreachable!("autodiff primitive must report an autodiff device")
+                };
+                device.checkpointing = strategy;
+            }
+            (_, DispatchAutodiffContext::Enabled(strategy)) => {
+                if self.dtype().is_float() {
+                    panic!("an enabled float tensor must use an autodiff primitive")
+                }
                 device = DispatchDevice::autodiff(device);
+                let DispatchDevice::Autodiff(device) = &mut device else {
+                    unreachable!()
+                };
+                device.checkpointing = strategy;
             }
-            if let DispatchDevice::Autodiff(device) = &mut device {
-                device.checkpointing = *checkpointing;
-            }
+            (_, DispatchAutodiffContext::Disabled) => {}
         }
 
         device
@@ -443,31 +363,132 @@ impl TensorMetadata for DispatchTensor {
 }
 
 impl DispatchTensorKind {
+    /// Borrows the concrete kind for extension backend selection.
+    #[doc(hidden)]
+    pub fn concrete(&self) -> &Self {
+        match self {
+            #[cfg(feature = "autodiff")]
+            Self::Autodiff(tensor) => tensor.primitive().kind.concrete(),
+            kind => kind,
+        }
+    }
+}
+
+#[cfg(feature = "autodiff")]
+impl DispatchTensor {
+    /// Checks whether a replacement gradient belongs to the same inner backend.
+    pub(crate) fn same_backend(&self, other: &Self) -> bool {
+        self.autodiff == other.autodiff
+            && match (&self.kind, &other.kind) {
+                (DispatchTensorKind::Autodiff(lhs), DispatchTensorKind::Autodiff(rhs)) => {
+                    lhs.primitive().same_backend(rhs.primitive())
+                }
+                (lhs, rhs) => core::mem::discriminant(lhs) == core::mem::discriminant(rhs),
+            }
+    }
+
+    /// Converts an extension field into the backend tensor of its autodiff level.
+    ///
+    /// A tracked float is unwrapped, a concrete float starts a new leaf on `AD`, and int, bool and
+    /// quantized tensors pass through with a disabled context: `Autodiff<Dispatch>` has no level for
+    /// them. Extension fields carry their own contexts, so the conversion is per field rather than
+    /// per tensor.
+    #[doc(hidden)]
+    pub fn into_autodiff_backend<AD>(self) -> BackendTensor<AD>
+    where
+        AD: AutodiffBackend<
+                InnerBackend = Dispatch,
+                FloatTensorPrimitive = FloatTensor<Autodiff<Dispatch>>,
+                IntTensorPrimitive = DispatchTensor,
+                BoolTensorPrimitive = DispatchTensor,
+                QuantizedTensorPrimitive = DispatchTensor,
+            >,
+    {
+        let context = self.autodiff;
+        match self.kind {
+            DispatchTensorKind::Autodiff(tensor) => {
+                assert!(
+                    matches!(context, DispatchAutodiffContext::Enabled(_)),
+                    "an autodiff float primitive must have an enabled autodiff context"
+                );
+                BackendTensor::Float(*tensor)
+            }
+            kind => {
+                let tensor = DispatchTensor {
+                    kind,
+                    autodiff: DispatchAutodiffContext::Disabled,
+                };
+                match tensor.dtype() {
+                    DType::Bool(_) => BackendTensor::Bool(tensor),
+                    DType::QFloat(_) => BackendTensor::Quantized(tensor),
+                    dtype if dtype.is_float() => {
+                        assert_eq!(
+                            context,
+                            DispatchAutodiffContext::Disabled,
+                            "an enabled float tensor must use an autodiff primitive"
+                        );
+                        BackendTensor::Float(<AD as AutodiffBackend>::from_inner(tensor))
+                    }
+                    _ => BackendTensor::Int(tensor),
+                }
+            }
+        }
+    }
+}
+
+impl DispatchTensor {
+    /// Consumes the tensor and strips every autodiff level, returning its value.
+    pub(crate) fn into_concrete(self) -> Self {
+        let DispatchTensor { kind, .. } = self;
+        match kind {
+            #[cfg(feature = "autodiff")]
+            DispatchTensorKind::Autodiff(tensor) => tensor.into_primitive().into_concrete(),
+            kind => DispatchTensor {
+                kind,
+                autodiff: DispatchAutodiffContext::Disabled,
+            },
+        }
+    }
+}
+
+#[cfg(feature = "autodiff")]
+impl DispatchTensorKind {
+    #[cfg(feature = "capture")]
+    pub(crate) fn assert_autodiff_supported(&self) {
+        assert!(
+            !matches!(self, Self::Capture(_)),
+            "Capture does not support autodiff"
+        );
+    }
+
+    /// Wraps a tracked tensor as a dispatch kind.
+    ///
+    /// # Panics
+    ///
+    /// Capture tensors do not support autodiff.
+    pub fn autodiff(tensor: FloatTensor<Autodiff<Dispatch>>) -> Self {
+        #[cfg(feature = "capture")]
+        tensor.primitive().kind.assert_autodiff_supported();
+        Self::Autodiff(Box::new(tensor))
+    }
+}
+
+impl DispatchTensorKind {
     /// Returns the backend tensor kind name.
     pub(crate) fn name(&self) -> &'static str {
         match self {
-            #[cfg(feature = "cpu")]
-            DispatchTensorKind::Cpu(_) => "Cpu",
-            #[cfg(feature = "cuda")]
-            DispatchTensorKind::Cuda(_) => "Cuda",
-            #[cfg(feature = "metal")]
-            DispatchTensorKind::Metal(_) => "Metal",
-            #[cfg(feature = "rocm")]
-            DispatchTensorKind::Rocm(_) => "Rocm",
-            #[cfg(feature = "vulkan")]
-            DispatchTensorKind::Vulkan(_) => "Vulkan",
-            #[cfg(feature = "wgpu")]
-            DispatchTensorKind::Wgpu(_) => "Wgpu",
-            #[cfg(feature = "webgpu")]
-            DispatchTensorKind::WebGpu(_) => "WebGpu",
-            #[cfg(any(feature = "flex", default_backend))]
+            #[cfg(not(backend_enabled))]
+            Self::Unavailable(never) => never.unreachable(),
+            #[cfg(cube_backend)]
+            DispatchTensorKind::Cube(_) => "Cube",
+            #[cfg(feature = "flex")]
             DispatchTensorKind::Flex(_) => "Flex",
-            #[cfg(feature = "ndarray")]
-            DispatchTensorKind::NdArray(_) => "NdArray",
-            #[cfg(feature = "tch")]
-            DispatchTensorKind::LibTorch(_) => "LibTorch",
+            #[cfg(feature = "external")]
+            DispatchTensorKind::External(_) => "External",
             #[cfg(feature = "remote")]
             DispatchTensorKind::Remote(_) => "Remote",
+            #[cfg(feature = "shard")]
+            DispatchTensorKind::ShardedCompute(_) => "ShardedCompute",
             #[cfg(feature = "capture")]
             DispatchTensorKind::Capture(_) => "Capture",
             #[cfg(feature = "autodiff")]
@@ -509,6 +530,13 @@ macro_rules! impl_dispatch_conversion {
         #[cfg($cfg)]
         impl DispatchKindConversion<$backend> for DispatchTensor {
             fn try_into_backend(tensor: DispatchTensor) -> Result<BackendTensor<$backend>, String> {
+                if tensor.autodiff != DispatchAutodiffContext::Disabled {
+                    return Err(format!(
+                        "Expected concrete {} backend with disabled autodiff context, got {:?}",
+                        stringify!($backend),
+                        tensor.autodiff,
+                    ));
+                }
                 // The catch-all is unreachable in single-backend builds (the enum then has one
                 // variant), but required when several backend features are enabled.
                 #[allow(unreachable_patterns)]
@@ -525,84 +553,74 @@ macro_rules! impl_dispatch_conversion {
             fn from_backend(tensor: BackendTensor<$backend>) -> DispatchTensor {
                 DispatchTensor {
                     kind: DispatchTensorKind::$backend(tensor),
-                    checkpointing: None,
-                }
-            }
-        }
-
-        #[cfg(all($cfg, feature = "autodiff"))]
-        impl<C: CheckpointStrategy + IntoGradientCheckpointingStrategy>
-            DispatchKindConversion<Autodiff<$backend, C>> for DispatchTensor
-        {
-            fn try_into_backend(
-                tensor: DispatchTensor,
-            ) -> Result<BackendTensor<Autodiff<$backend, C>>, String> {
-                match tensor.kind {
-                    DispatchTensorKind::Autodiff(t) => match *t {
-                        DispatchTensorKind::$backend(t) => match t {
-                            // Encode as `BackendTensor::Float` for `Autodiff<B, C>`
-                            BackendTensor::Autodiff(t) => Ok(BackendTensor::Float(t)),
-                            other => Err(format!(
-                                "Expected Autodiff {} float tensor, got Autodiff variant: {}",
-                                stringify!($backend),
-                                other.name()
-                            )),
-                        },
-                        other => Err(format!(
-                            "Expected Autodiff {} tensor, got Autodiff variant: {}",
-                            stringify!($backend),
-                            other.name()
-                        )),
-                    },
-                    other => Err(format!(
-                        "Expected Autodiff tensor, got backend: {}",
-                        other.name()
-                    )),
-                }
-            }
-
-            fn from_backend(tensor: BackendTensor<Autodiff<$backend, C>>) -> DispatchTensor {
-                // Unwrap the Autodiff backend representation back into the inner hardware representation
-                let kind = match tensor {
-                    // Inverse: Wrap the `Float` variant back into the backend's `Autodiff` primitive variant
-                    BackendTensor::Float(t) => {
-                        let ad_tensor = BackendTensor::Autodiff(t);
-                        // Wrap in the concrete backend's dispatch container
-                        let inner_dispatch = DispatchTensorKind::$backend(ad_tensor);
-                        // Re-apply the outer Autodiff dispatch wrapper
-                        DispatchTensorKind::Autodiff(Box::new(inner_dispatch))
-                    }
-
-                    // Pass-throughs for non-differentiable types
-                    BackendTensor::Int(t) => DispatchTensorKind::$backend(BackendTensor::Int(t)),
-                    BackendTensor::Bool(t) => DispatchTensorKind::$backend(BackendTensor::Bool(t)),
-                    BackendTensor::Quantized(t) => {
-                        DispatchTensorKind::$backend(BackendTensor::Quantized(t))
-                    }
-
-                    BackendTensor::Autodiff(_) => {
-                        panic!("Unexpected Autodiff variant provided to `from_backend`",)
-                    }
-                };
-
-                DispatchTensor {
-                    kind,
-                    checkpointing: Some(C::STRATEGY),
+                    autodiff: DispatchAutodiffContext::Disabled,
                 }
             }
         }
     };
 }
 
-impl_dispatch_conversion!(Flex, any(feature = "flex", default_backend));
-impl_dispatch_conversion!(Cpu, feature = "cpu");
-impl_dispatch_conversion!(Cuda, feature = "cuda");
-impl_dispatch_conversion!(Rocm, feature = "rocm");
+#[cfg(feature = "autodiff")]
+impl<C: CheckpointStrategy + IntoGradientCheckpointingStrategy>
+    DispatchKindConversion<Autodiff<Dispatch, C>> for DispatchTensor
+{
+    fn try_into_backend(
+        tensor: DispatchTensor,
+    ) -> Result<BackendTensor<Autodiff<Dispatch, C>>, String> {
+        if tensor.autodiff != DispatchAutodiffContext::Enabled(C::STRATEGY) {
+            return Err(format!(
+                "Expected {:?} autodiff context, got {:?}",
+                C::STRATEGY,
+                tensor.autodiff
+            ));
+        }
+        let DispatchTensor { kind, .. } = tensor;
+        match kind {
+            DispatchTensorKind::Autodiff(tensor) => Ok(BackendTensor::Float(*tensor)),
+            other => {
+                let dtype = other.dtype();
+                let tensor = DispatchTensor {
+                    kind: other,
+                    autodiff: DispatchAutodiffContext::Disabled,
+                };
+                match dtype {
+                    DType::Bool(_) => Ok(BackendTensor::Bool(tensor)),
+                    DType::QFloat(_) => Ok(BackendTensor::Quantized(tensor)),
+                    dtype if dtype.is_float() => Err(format!(
+                        "Expected Autodiff float tensor, got an untracked {dtype:?} tensor"
+                    )),
+                    _ => Ok(BackendTensor::Int(tensor)),
+                }
+            }
+        }
+    }
+
+    fn from_backend(tensor: BackendTensor<Autodiff<Dispatch, C>>) -> DispatchTensor {
+        let DispatchTensor { kind, .. } = match tensor {
+            BackendTensor::Float(tensor) => DispatchTensor {
+                kind: DispatchTensorKind::autodiff(tensor),
+                autodiff: DispatchAutodiffContext::Disabled,
+            },
+            BackendTensor::Int(tensor)
+            | BackendTensor::Bool(tensor)
+            | BackendTensor::Quantized(tensor) => {
+                #[cfg(feature = "capture")]
+                tensor.kind.assert_autodiff_supported();
+                tensor
+            }
+        };
+        DispatchTensor {
+            kind,
+            autodiff: DispatchAutodiffContext::Enabled(C::STRATEGY),
+        }
+    }
+}
+
+// One invocation per dispatch variant. Every cubecl runtime is the same `Cube`
+// backend, so they share the one impl rather than getting seven identical ones.
+impl_dispatch_conversion!(Cube, cube_backend);
+impl_dispatch_conversion!(Flex, feature = "flex");
+impl_dispatch_conversion!(External, feature = "external");
 impl_dispatch_conversion!(Remote, feature = "remote");
+impl_dispatch_conversion!(ShardedCompute, feature = "shard");
 impl_dispatch_conversion!(Capture, feature = "capture");
-impl_dispatch_conversion!(Metal, feature = "metal");
-impl_dispatch_conversion!(Vulkan, feature = "vulkan");
-impl_dispatch_conversion!(Wgpu, feature = "wgpu");
-impl_dispatch_conversion!(WebGpu, feature = "webgpu");
-impl_dispatch_conversion!(NdArray, feature = "ndarray");
-impl_dispatch_conversion!(LibTorch, feature = "tch");

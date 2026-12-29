@@ -1,81 +1,107 @@
+use burn_backend::ops::ReadFuture;
 use burn_backend::{
-    Bytes, DType, ExecutionError, Shape, SplitPolicy, TensorData, TensorMetadata, TensorPrimitive,
-    get_device_settings,
-    ops::QTensorOps,
+    Bytes, DType, Shape, SplitPolicy, TensorData, TensorMetadata, TensorPrimitive,
+    ops::{FloatTensorOps, QTensorOps},
     quantization::{
-        QParamTensor, QuantMode, QuantPropagation, QuantScheme, QuantValue,
-        QuantizationParametersPrimitive, ScaleDtype, global_scale_dtype, params_shape,
+        QParamTensor, QuantScheme, QuantValue, QuantizationParametersPrimitive, ScaleDtype,
+        coarser_shape, params_shape,
     },
     tensor::{Device, FloatTensor, QuantizedTensor},
 };
-use burn_std::{FloatDType, Metadata, quantization::global_scale_size};
+use burn_std::quantization::inner_level;
+use burn_std::{FloatDType, Metadata, quantization::coarser_scales_size};
 use cubecl::server::{MemoryLayout, MemoryLayoutDescriptor, MemoryLayoutStrategy};
 use cubecl::{e2m1x2, quant::scheme::QuantStore};
 
 use crate::{
-    CubeBackend, CubeRuntime,
+    CubeBackend, CubeDevice,
     kernel::{self, matmul::MatmulStrategy},
     tensor::{CubeTensor, QParams},
 };
 
 use super::{into_data, permute, swap_dims};
 
-/// Length of the block-scales region within a combined scales+global byte buffer.
-fn scales_region_len(total: usize, scheme: &QuantScheme) -> usize {
+/// Length of the block-scales region within a combined block and coarser scales byte buffer.
+fn scales_region_len(total: usize, scheme: &QuantScheme, shape: &Shape) -> usize {
     total
-        .checked_sub(global_scale_size(scheme))
-        .expect("quantized tensor data is shorter than the scheme's global scale")
+        .checked_sub(coarser_scales_size(scheme, shape))
+        .expect("quantized tensor data is shorter than the scheme's coarser scales")
 }
 
 /// Create a quantized tensor with packed values (u32).
-fn new_qtensor_optimized<R: CubeRuntime>(
+fn new_qtensor_optimized(
     data: Bytes,
     shape: impl Into<Shape>,
     scheme: QuantScheme,
-    device: &R::Device,
-) -> CubeTensor<R> {
+    device: &CubeDevice,
+) -> CubeTensor {
     new_qtensor(data, shape, scheme, device, MemoryLayoutStrategy::Optimized)
 }
 
 /// Create a quantized tensor with packed values (u32).
-fn new_qtensor<R: CubeRuntime>(
+fn new_qtensor(
     data: Bytes,
     shape: impl Into<Shape>,
     scheme: QuantScheme,
-    device: &R::Device,
+    device: &CubeDevice,
     kind: MemoryLayoutStrategy,
-) -> CubeTensor<R> {
+) -> CubeTensor {
     new_quantized(shape, scheme, device, Some(data), kind)
 }
 
 /// Create an empty quantized tensor.
-pub fn empty_qtensor_optimized<R: CubeRuntime>(
+pub fn empty_qtensor_optimized(
     shape: impl Into<Shape>,
     scheme: QuantScheme,
-    device: &R::Device,
-) -> CubeTensor<R> {
+    device: &CubeDevice,
+) -> CubeTensor {
     empty_qtensor(shape, scheme, device, MemoryLayoutStrategy::Optimized)
 }
 
 /// Create an empty quantized tensor.
-pub fn empty_qtensor<R: CubeRuntime>(
+pub fn empty_qtensor(
     shape: impl Into<Shape>,
     scheme: QuantScheme,
-    device: &R::Device,
+    device: &CubeDevice,
     kind: MemoryLayoutStrategy,
-) -> CubeTensor<R> {
+) -> CubeTensor {
     new_quantized(shape, scheme, device, None, kind)
 }
 
-fn new_quantized<R: CubeRuntime>(
+/// The axis a packed `scheme` packs along on a tensor of `rank`, when it is not the innermost.
+///
+/// Such a tensor is stored with that axis swapped innermost, which is where packing puts its
+/// words, and presented with the two swapped back: its bytes are the stored tensor's, row-major,
+/// so a packed word never straddles two of the axes it does not pack.
+fn outer_packed_axis(scheme: &QuantScheme, rank: usize) -> Option<usize> {
+    match scheme.store {
+        QuantStore::PackedU32(packed) | QuantStore::PackedNative(packed) if packed != 0 => {
+            Some(rank - packed - 1)
+        }
+        _ => None,
+    }
+}
+
+fn new_quantized(
     shape: impl Into<Shape>,
     scheme: QuantScheme,
-    device: &R::Device,
+    device: &CubeDevice,
     data: Option<Bytes>,
     alloc_kind: MemoryLayoutStrategy,
-) -> CubeTensor<R> {
-    let client = R::client(device);
+) -> CubeTensor {
     let shape: Shape = shape.into();
+    if let Some(axis) = outer_packed_axis(&scheme, shape.rank()) {
+        let (rank, innermost) = (shape.rank(), shape.rank() - 1);
+        let stored_shape = shape
+            .swapped(axis, innermost)
+            .expect("the packed axis is one of the tensor's");
+        let mut stored_scheme = scheme;
+        stored_scheme.swap_dims(rank, axis, innermost);
+        let stored = new_quantized(stored_shape, stored_scheme, device, data, alloc_kind);
+        return swap_dims(stored, axis, innermost);
+    }
+
+    let client = device.client();
     let mut shape_value: Shape = shape.clone();
 
     let rank = shape.rank();
@@ -101,6 +127,7 @@ fn new_quantized<R: CubeRuntime>(
             | QuantValue::E2M1 => {
                 panic!("Can't store native sub-byte values")
             }
+            other => panic!("`quantizable` refuses {other:?}: a quantized tensor holds codes"),
         },
         QuantStore::PackedNative(_) => match scheme.value {
             QuantValue::E2M1 => size_of::<e2m1x2>(),
@@ -108,7 +135,7 @@ fn new_quantized<R: CubeRuntime>(
         },
     };
 
-    let scales_dtype = match scheme.scale_dtype() {
+    let scales_dtype = match inner_level(&scheme).dtype {
         ScaleDtype::F32 => DType::F32,
         ScaleDtype::F16 => DType::F16,
         ScaleDtype::BF16 => DType::BF16,
@@ -121,51 +148,52 @@ fn new_quantized<R: CubeRuntime>(
     let scales_desc =
         MemoryLayoutDescriptor::new(alloc_kind, scales_shape.clone(), scales_dtype.size());
 
-    let global_shape = Shape::new([1]);
-    let global_dtype = global_scale_dtype(&scheme).map(|dtype| {
+    let coarser_shape = coarser_shape(&shape, &scheme);
+    let coarser_dtype = scheme.levels().nth(1).map(|level| {
         // The region is f32-sized and the kernels bind it as f32.
         assert_eq!(
-            dtype,
+            level.dtype,
             ScaleDtype::F32,
-            "a two-level scheme binds its per-tensor scale as f32, got {scheme:?}"
+            "a two-level scheme binds its coarser scales as f32, got {scheme:?}"
         );
         DType::F32
     });
-    let global_desc = global_dtype
-        .map(|dtype| MemoryLayoutDescriptor::new(alloc_kind, global_shape.clone(), dtype.size()));
+    let coarser_desc = (coarser_shape.clone())
+        .zip(coarser_dtype)
+        .map(|(grid, dtype)| MemoryLayoutDescriptor::new(alloc_kind, grid, dtype.size()));
 
     let mut tensors = match data {
         Some(data) => {
             let num_bytes = shape_value.num_elements() * data_size;
             let split = data.split(num_bytes, SplitPolicy::Shared);
 
-            match (split, global_desc.clone()) {
+            match (split, coarser_desc.clone()) {
                 (Ok((bytes_data, bytes_params)), None) => client
                     .create_tensors(vec![(data_desc, bytes_data), (scales_desc, bytes_params)]),
-                (Ok((bytes_data, bytes_params)), Some(global_desc)) => {
-                    let scales_bytes = scales_region_len(bytes_params.len(), &scheme);
+                (Ok((bytes_data, bytes_params)), Some(coarser_desc)) => {
+                    let scales_bytes = scales_region_len(bytes_params.len(), &scheme, &shape);
                     match bytes_params.split(scales_bytes, SplitPolicy::Shared) {
-                        Ok((block, global)) => client.create_tensors(vec![
+                        Ok((block, coarser)) => client.create_tensors(vec![
                             (data_desc, bytes_data),
                             (scales_desc, block),
-                            (global_desc, global),
+                            (coarser_desc, coarser),
                         ]),
                         Err((params, _)) => client.create_tensors_from_slices(vec![
                             (data_desc, &bytes_data[..]),
                             (scales_desc, &params[..scales_bytes]),
-                            (global_desc, &params[scales_bytes..]),
+                            (coarser_desc, &params[scales_bytes..]),
                         ]),
                     }
                 }
-                (Err((data, _)), global_desc) => {
+                (Err((data, _)), coarser_desc) => {
                     let params = &data[num_bytes..];
-                    let scales_bytes = scales_region_len(params.len(), &scheme);
+                    let scales_bytes = scales_region_len(params.len(), &scheme, &shape);
                     let mut entries = vec![
                         (data_desc, &data[..num_bytes]),
                         (scales_desc, &params[..scales_bytes]),
                     ];
-                    if let Some(global_desc) = global_desc {
-                        entries.push((global_desc, &params[scales_bytes..]));
+                    if let Some(coarser_desc) = coarser_desc {
+                        entries.push((coarser_desc, &params[scales_bytes..]));
                     }
                     client.create_tensors_from_slices(entries)
                 }
@@ -173,12 +201,12 @@ fn new_quantized<R: CubeRuntime>(
         }
         None => {
             let mut descs = vec![data_desc, scales_desc];
-            descs.extend(global_desc);
+            descs.extend(coarser_desc);
             client.empty_tensors(descs)
         }
     };
 
-    let global = global_dtype.map(|dtype| {
+    let coarser = coarser_shape.zip(coarser_dtype).map(|(grid, dtype)| {
         let MemoryLayout {
             memory: handle,
             strides,
@@ -186,7 +214,7 @@ fn new_quantized<R: CubeRuntime>(
         QParamTensor {
             offset_start: handle.offset_start.unwrap_or(0) as usize,
             offset_end: handle.offset_end.unwrap_or(0) as usize,
-            metadata: Metadata::new(global_shape, strides),
+            metadata: Metadata::new(grid, strides),
             dtype,
         }
     });
@@ -202,7 +230,7 @@ fn new_quantized<R: CubeRuntime>(
         metadata: Metadata::new(scales_shape, scales_strides),
         dtype: scales_dtype,
     };
-    let qparams = QParams { scales, global };
+    let qparams = QParams { scales, coarser };
 
     CubeTensor::new_quantized(
         client,
@@ -215,12 +243,11 @@ fn new_quantized<R: CubeRuntime>(
     )
 }
 
-impl<R: CubeRuntime> QTensorOps<Self> for CubeBackend<R> {
+impl QTensorOps<Self> for CubeBackend {
     fn q_from_data(data: TensorData, device: &Device<Self>) -> QuantizedTensor<Self> {
-        match data.dtype {
+        match data.dtype() {
             DType::QFloat(scheme) => match scheme {
                 QuantScheme {
-                    mode: QuantMode::Symmetric,
                     value:
                         QuantValue::Q8F
                         | QuantValue::Q8S
@@ -235,16 +262,21 @@ impl<R: CubeRuntime> QTensorOps<Self> for CubeBackend<R> {
                 } => {
                     // TensorData quantized representation is the same, with multiple quantized values
                     // packed into u32 and quantization parameters appended to the bytes
-                    new_qtensor_optimized(data.bytes, data.shape.clone(), scheme, device)
+                    let (bytes, shape, _) = data.into_parts();
+                    new_qtensor_optimized(bytes, shape, scheme, device)
                 }
                 QuantScheme {
-                    mode: QuantMode::Lookup,
+                    value: QuantValue::Index8 | QuantValue::Index4 | QuantValue::Index2,
                     ..
                 } => unimplemented!("lookup quantization does not travel as a QFloat tensor"),
+                QuantScheme {
+                    value: QuantValue::F32 | QuantValue::F16 | QuantValue::BF16,
+                    ..
+                } => unimplemented!("a QFloat tensor's values are quantized, not plain floats"),
             },
             _ => panic!(
                 "Invalid dtype (expected DType::QFloat, got {:?})",
-                data.dtype
+                data.dtype()
             ),
         }
     }
@@ -257,15 +289,15 @@ impl<R: CubeRuntime> QTensorOps<Self> for CubeBackend<R> {
         qparams: QuantizationParametersPrimitive<Self>,
     ) -> QuantizedTensor<Self> {
         // The kernel reads this at the scheme's scale dtype, not the tensor's actual dtype.
-        if let Some(global) = &qparams.global {
+        if let Some(coarser) = &qparams.coarser {
             assert_eq!(
-                global.dtype,
+                coarser.dtype,
                 DType::F32,
-                "a two-level scheme's per-tensor scale must be an f32 tensor, got {:?}",
-                global.dtype
+                "a two-level scheme's coarser scales must be an f32 tensor, got {:?}",
+                coarser.dtype
             );
         }
-        kernel::quantization::quantize(tensor, scheme, qparams.scales, qparams.global)
+        kernel::quantization::quantize(tensor, scheme, qparams.scales, qparams.coarser)
     }
 
     fn dequantize(tensor: QuantizedTensor<Self>, dtype: FloatDType) -> FloatTensor<Self> {
@@ -280,30 +312,44 @@ impl<R: CubeRuntime> QTensorOps<Self> for CubeBackend<R> {
         super::q_reshape(tensor, shape)
     }
 
-    async fn q_into_data(tensor: QuantizedTensor<Self>) -> Result<TensorData, ExecutionError> {
-        if tensor.qparams.is_none() {
-            return into_data(tensor).await;
+    fn q_into_data(tensor: QuantizedTensor<Self>) -> impl ReadFuture<TensorData> {
+        let (values, rest) = if tensor.qparams.is_none() {
+            (into_data(tensor), None)
+        } else {
+            // Storage tiles are a layout for one machine's kernels, laid out at load; what is
+            // saved is the rows every machine reads.
+            assert!(
+                !tensor.meta.is_tiled(),
+                "q_into_data: a storage-tiled quantized tensor is not saved; save the weight it \
+                 was tiled from"
+            );
+
+            let (shape, dtype) = (tensor.shape(), tensor.dtype);
+            // Written as stored, packed axis innermost — the bytes `q_from_data` reads back.
+            let tensor = match outer_packed_axis(&tensor.scheme(), shape.rank()) {
+                Some(axis) => swap_dims(tensor, axis, shape.rank() - 1),
+                None => tensor,
+            };
+            let coarser = tensor.coarser().map(into_data);
+            let (values, params) = tensor.quantized_handles().unwrap();
+            (
+                into_data(values),
+                Some((into_data(params), coarser, shape, dtype)),
+            )
+        };
+
+        async move {
+            let values = values.await?;
+            let Some((params, coarser, shape, dtype)) = rest else {
+                return Ok(values);
+            };
+            let mut bytes = values.into_bytes();
+            bytes.extend_from_byte_slice(params.await?.as_bytes());
+            if let Some(coarser) = coarser {
+                bytes.extend_from_byte_slice(coarser.await?.as_bytes());
+            }
+            Ok(TensorData::from_bytes(bytes, shape, dtype))
         }
-
-        let (shape, dtype) = (tensor.shape(), tensor.dtype);
-        let global = tensor.global();
-        let (values, params) = tensor.quantized_handles().unwrap();
-
-        let mut data_values = into_data(values).await?;
-        let data_params = into_data(params).await?;
-
-        data_values.bytes.extend_from_byte_slice(&data_params.bytes);
-
-        if let Some(global) = global {
-            let data_global = into_data(global).await?;
-            data_values.bytes.extend_from_byte_slice(&data_global.bytes);
-        }
-
-        Ok(TensorData {
-            bytes: data_values.bytes,
-            shape,
-            dtype,
-        })
     }
 
     fn q_swap_dims(
@@ -322,41 +368,31 @@ impl<R: CubeRuntime> QTensorOps<Self> for CubeBackend<R> {
         unimplemented!()
     }
 
-    fn q_matmul(lhs: TensorPrimitive<Self>, rhs: TensorPrimitive<Self>) -> TensorPrimitive<Self> {
-        let (settings, scheme) = match (&lhs, &rhs) {
-            (TensorPrimitive::QFloat(lhs), _) => {
-                (get_device_settings::<Self>(&lhs.device), lhs.scheme())
+    fn q_matmul(
+        lhs: TensorPrimitive<Self>,
+        rhs: TensorPrimitive<Self>,
+        out_dtype: DType,
+    ) -> TensorPrimitive<Self> {
+        let dtype = lhs.matmul_float_dtype(&rhs, out_dtype);
+        let operand = |tensor: TensorPrimitive<Self>| match tensor {
+            TensorPrimitive::Float(t) if t.dtype != DType::from(dtype) => {
+                Self::float_cast(t, dtype)
             }
-            (_, TensorPrimitive::QFloat(rhs)) => {
-                (get_device_settings::<Self>(&rhs.device), rhs.scheme())
+            TensorPrimitive::Float(t) | TensorPrimitive::QFloat(t) => t,
+        };
+        let product = kernel::matmul::matmul(
+            operand(lhs),
+            operand(rhs),
+            None,
+            MatmulStrategy::default(),
+            dtype.into(),
+        )
+        .unwrap();
+        match out_dtype {
+            DType::QFloat(scheme) => {
+                TensorPrimitive::QFloat(Self::quantize_dynamic(product, &scheme))
             }
-            _ => unreachable!(),
-        };
-
-        // Inherit precision for mixed inputs, default to `FloatElem` for fully quantized.
-        let out_dtype = match (&lhs, &rhs) {
-            (TensorPrimitive::Float(lhs), _) => lhs.dtype,
-            (_, TensorPrimitive::Float(rhs)) => rhs.dtype,
-            _ => settings.float_dtype.into(),
-        };
-
-        let (_lhs_dtype, lhs) = match lhs {
-            TensorPrimitive::Float(lhs) => (lhs.dtype, lhs),
-            TensorPrimitive::QFloat(lhs) => (out_dtype, lhs),
-        };
-        let (_rhs_dtype, rhs) = match rhs {
-            TensorPrimitive::Float(rhs) => (rhs.dtype, rhs),
-            TensorPrimitive::QFloat(rhs) => (out_dtype, rhs),
-        };
-
-        let out =
-            kernel::matmul::matmul(lhs, rhs, None, MatmulStrategy::default(), out_dtype).unwrap();
-
-        match settings.quantization.propagation {
-            QuantPropagation::Propagate => {
-                TensorPrimitive::QFloat(Self::quantize_dynamic(out, &scheme))
-            }
-            QuantPropagation::Inhibit => TensorPrimitive::Float(out),
+            _ => TensorPrimitive::Float(product),
         }
     }
 }

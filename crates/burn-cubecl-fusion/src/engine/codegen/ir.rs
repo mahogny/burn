@@ -2,7 +2,7 @@ use super::tensor::GlobalTensor;
 use crate::engine::codegen::{DynElem, DynSize, DynVector};
 use burn_std::{
     BoolStore, DType, Shape, Strides, bf16, f16,
-    quantization::{QuantScheme, QuantStore, QuantValue, ScaleDtype, global_scale_dtype},
+    quantization::{QuantScheme, QuantStore, QuantValue, ScaleDtype},
     strides,
 };
 use core::fmt::Display;
@@ -124,8 +124,12 @@ impl AsMutExpand for FuseArg {
     }
 }
 
-impl IntoMut for FuseArg {
-    fn into_mut(self, _context: &Scope) -> Self {
+impl PlaceExpand for FuseArg {
+    fn create_mut_place(self, _context: &Scope) -> Self {
+        self
+    }
+
+    fn read_place(self, _context: &Scope) -> Self {
         self
     }
 }
@@ -151,6 +155,7 @@ pub enum FuseOp {
     Exp(UnaryFuseArgs),
     Log(UnaryFuseArgs),
     Log1p(UnaryFuseArgs),
+    Expm1(UnaryFuseArgs),
     Cos(UnaryFuseArgs),
     Sin(UnaryFuseArgs),
     Tanh(UnaryFuseArgs),
@@ -163,6 +168,7 @@ pub enum FuseOp {
     Greater(BinaryFuseArgs),
     LowerEqual(BinaryFuseArgs),
     Rem(BinaryFuseArgs),
+    Fmod(BinaryFuseArgs),
     GreaterEqual(BinaryFuseArgs),
     BitwiseAnd(BinaryFuseArgs),
     BitwiseOr(BinaryFuseArgs),
@@ -205,6 +211,16 @@ pub enum FuseOp {
         output: FuseArg,
         scheme: QuantSchemeFuse,
     },
+    /// Floating-point power with an i32 exponent.
+    Powi(BinaryFuseArgs),
+    IsNan(UnaryFuseArgs),
+    BoolOr(BinaryFuseArgs),
+    Arange {
+        start: FuseArg,
+        step: FuseArg,
+        out: FuseArg,
+    },
+    Sign(UnaryFuseArgs),
 }
 
 impl Display for FuseOp {
@@ -215,10 +231,16 @@ impl Display for FuseOp {
             FuseOp::Mul(args) => write!(f, "{} = {} * {}", args.out, args.lhs, args.rhs),
             FuseOp::Div(args) => write!(f, "{} = {} / {}", args.out, args.lhs, args.rhs),
             FuseOp::Powf(args) => write!(f, "{} = powf({}, {})", args.out, args.lhs, args.rhs),
+            FuseOp::Powi(args) => write!(f, "{} = powi({}, {})", args.out, args.lhs, args.rhs),
+            FuseOp::IsNan(args) => write!(f, "{} = is_nan({})", args.out, args.input),
+            FuseOp::BoolOr(args) => write!(f, "{} = {} || {}", args.out, args.lhs, args.rhs),
+            FuseOp::Arange { start, step, out } => write!(f, "{out} = arange({start}, {step})"),
+            FuseOp::Sign(args) => write!(f, "{} = sign({})", args.out, args.input),
             FuseOp::Abs(args) => write!(f, "{} = abs({})", args.out, args.input),
             FuseOp::Exp(args) => write!(f, "{} = exp({})", args.out, args.input),
             FuseOp::Log(args) => write!(f, "{} = log({})", args.out, args.input),
             FuseOp::Log1p(args) => write!(f, "{} = log1p({})", args.out, args.input),
+            FuseOp::Expm1(args) => write!(f, "{} = expm1({})", args.out, args.input),
             FuseOp::Cos(args) => write!(f, "{} = cos({})", args.out, args.input),
             FuseOp::Sin(args) => write!(f, "{} = sin({})", args.out, args.input),
             FuseOp::Tanh(args) => write!(f, "{} = tanh({})", args.out, args.input),
@@ -231,6 +253,9 @@ impl Display for FuseOp {
             FuseOp::Greater(args) => write!(f, "{} = {} > {}", args.out, args.lhs, args.rhs),
             FuseOp::LowerEqual(args) => write!(f, "{} = {} <= {}", args.out, args.lhs, args.rhs),
             FuseOp::Rem(args) => write!(f, "{} = {} % {}", args.out, args.lhs, args.rhs),
+            FuseOp::Fmod(args) => {
+                write!(f, "{} = fmod({}, {})", args.out, args.lhs, args.rhs)
+            }
             FuseOp::GreaterEqual(args) => write!(f, "{} = {} >= {}", args.out, args.lhs, args.rhs),
             FuseOp::BitwiseAnd(args) => write!(f, "{} = {} & {}", args.out, args.lhs, args.rhs),
             FuseOp::BitwiseOr(args) => write!(f, "{} = {} | {}", args.out, args.lhs, args.rhs),
@@ -323,10 +348,14 @@ impl FuseOp {
             FuseOp::Mul(op) => op.lhs.precision().into_elem(),
             FuseOp::Div(op) => op.lhs.precision().into_elem(),
             FuseOp::Powf(op) => op.lhs.precision().into_elem(),
-            FuseOp::Abs(op) => op.out.precision().into_elem(),
+            FuseOp::Powi(op) => op.lhs.precision().into_elem(),
+            FuseOp::IsNan(op) => op.input.precision().into_elem(),
+            FuseOp::BoolOr(_) => ElemType::Bool,
+            FuseOp::Sign(op) | FuseOp::Abs(op) => op.out.precision().into_elem(),
             FuseOp::Exp(op) => op.out.precision().into_elem(),
             FuseOp::Log(op) => op.out.precision().into_elem(),
             FuseOp::Log1p(op) => op.out.precision().into_elem(),
+            FuseOp::Expm1(op) => op.out.precision().into_elem(),
             FuseOp::Cos(op) => op.out.precision().into_elem(),
             FuseOp::Sin(op) => op.out.precision().into_elem(),
             FuseOp::Tanh(op) => op.out.precision().into_elem(),
@@ -345,12 +374,15 @@ impl FuseOp {
             FuseOp::BitwiseLeftShift(op) => op.lhs.precision().into_elem(),
             FuseOp::BitwiseRightShift(op) => op.lhs.precision().into_elem(),
             FuseOp::BitwiseNot(op) => op.out.precision().into_elem(),
-            FuseOp::ConditionalAssign { out, .. } => out.precision().into_elem(),
+            FuseOp::Arange { out, .. } | FuseOp::ConditionalAssign { out, .. } => {
+                out.precision().into_elem()
+            }
             FuseOp::Gather { output, .. } => output.precision().into_elem(),
             FuseOp::Select { output, .. } => output.precision().into_elem(),
             FuseOp::Cat { output, .. } => output.precision().into_elem(),
             FuseOp::Dequantize { output, .. } => output.precision().into_elem(),
             FuseOp::Rem(op) => op.out.precision().into_elem(),
+            FuseOp::Fmod(op) => op.out.precision().into_elem(),
             FuseOp::Clamp { out, .. } => out.precision().into_elem(),
         }
     }
@@ -362,7 +394,7 @@ impl FuseOp {
 
 #[derive(CubeType, CubeLaunch, Default, Clone)]
 #[expand(derive(Clone))]
-/// Global arguments that are used for fusing [element wise operations](ElemTypewiseOp).
+/// Global arguments that are used for fusing [fuse operations](FuseOp).
 pub struct GlobalArgs {
     /// Tensors that are stored in global memory.
     pub tensors: Sequence<GlobalTensor>,
@@ -373,11 +405,13 @@ pub struct GlobalArgs {
     /// When there are no metadata as a reference layout, we provide runtime shape/strides in this
     /// sequence instead.
     pub runtime_layouts: Sequence<usize>,
+    /// Segment boundaries and read layouts in block and operation order.
+    pub concats: Sequence<ConcatArgs>,
     /// Variables shared between blocks.
     pub variables: MultiBlockVariables,
 }
 
-impl<R: Runtime> GlobalArgsLaunch<R> {
+impl GlobalArgsLaunch {
     pub fn required_address_type(&self) -> AddressType {
         self.tensors
             .values
@@ -401,7 +435,7 @@ impl MultiBlockVariables {
     ///
     /// # Notes
     ///
-    /// The type of [`NumericExpand<DYN_ELEM_ID>`] must be set before calling this function.
+    /// The type of [`DynElem`] must be set before calling this function.
     pub fn init(&mut self, #[comptime] key: MultiBlockPos) {
         let mut registers =
             Registry::<usize, Registry<usize, RuntimeCell<DynVector>>>::find_or_default::<usize>(
@@ -441,10 +475,10 @@ unsafe impl Send for MultiBlockVariables {}
 unsafe impl Sync for MultiBlockVariables {}
 
 impl LaunchArg for MultiBlockVariables {
-    type RuntimeArg<R: Runtime> = ();
+    type RuntimeArg = ();
     type CompilationArg = ();
 
-    fn register<R: Runtime>(_arg: Self::RuntimeArg<R>, _launcher: &mut KernelLauncher<R>) {}
+    fn register(_arg: Self::RuntimeArg, _launcher: &mut KernelLauncher) {}
 
     fn expand(
         _arg: &Self::CompilationArg,
@@ -456,7 +490,10 @@ impl LaunchArg for MultiBlockVariables {
     }
 }
 
-impl<R: Runtime> Default for GlobalArgsLaunch<R> {
+// `GlobalArgsLaunch` is generated by `CubeLaunch`, so a `derive` cannot be
+// attached to it even though every field is now `Default`.
+#[allow(clippy::derivable_impls)]
+impl Default for GlobalArgsLaunch {
     fn default() -> Self {
         Self {
             tensors: Default::default(),
@@ -464,19 +501,19 @@ impl<R: Runtime> Default for GlobalArgsLaunch<R> {
             reshapes: Default::default(),
             variables: Default::default(),
             runtime_layouts: Default::default(),
-            _phantom_runtime: std::marker::PhantomData,
+            concats: Default::default(),
         }
     }
 }
 
-impl<R: Runtime> core::fmt::Debug for GlobalArgsLaunch<R> {
+impl core::fmt::Debug for GlobalArgsLaunch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "({:?})", self.tensors.values)
     }
 }
 
-impl<R: Runtime> GlobalArgsLaunch<R> {
-    /// Get the shape of the given [argument](Arg).
+impl GlobalArgsLaunch {
+    /// Get the shape of the given [argument](FuseArg).
     ///
     /// # Panics
     ///
@@ -498,12 +535,12 @@ impl<R: Runtime> GlobalArgsLaunch<R> {
                     shape.swap(dims.0, dims.1);
                     shape
                 }
-                VirtualLayout::Reshaped { reshape_pos, .. } => {
+                VirtualLayout::Reshaped { reshape_pos } => {
                     let start = *reshape_pos * rank;
                     let end = start + rank;
                     self.reshapes.values[start..end].iter().copied().collect()
                 }
-                VirtualLayout::Shape(original, _) => self.shape(original),
+                VirtualLayout::Shape(original) => self.shape(original),
                 VirtualLayout::Runtime { pos } => {
                     let start = (*pos * 2) * rank;
                     let end = start + rank;
@@ -516,7 +553,7 @@ impl<R: Runtime> GlobalArgsLaunch<R> {
         }
     }
 
-    /// Get the strides of the given [argument](Arg).
+    /// Get the strides of the given [argument](FuseArg).
     ///
     /// # Panics
     ///
@@ -547,7 +584,7 @@ impl<R: Runtime> GlobalArgsLaunch<R> {
         }
     }
 
-    /// Get the vector size of the given [argument](Arg).
+    /// Get the vector size of the given [argument](FuseArg).
     ///
     /// # Panics
     ///
@@ -560,12 +597,12 @@ impl<R: Runtime> GlobalArgsLaunch<R> {
         }
     }
 
-    /// Resolve the [argument](Arg) to a [tensor argument](TensorArg).
+    /// Resolve the [argument](FuseArg) to a [tensor argument](TensorArg).
     ///
     /// # Panics
     ///
     /// If the argument isn't a global input or output tensor.
-    pub fn resolve_arg(&self, arg: &FuseArg) -> &TensorArg<R> {
+    pub fn resolve_arg(&self, arg: &FuseArg) -> &TensorArg {
         match arg {
             FuseArg::Input(pos, _, _) => &self.tensors.values[*pos].tensor,
             FuseArg::Output(pos, _, _) => &self.tensors.values[*pos].tensor,
@@ -576,8 +613,8 @@ impl<R: Runtime> GlobalArgsLaunch<R> {
 
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-/// Keep track of all local variables that are used as argument in fused
-/// [element wise operations](ElemwiseOp).
+/// Keep track of all local variables that are used as arguments in fused
+/// [operations](FuseOp).
 pub struct LocalArgs {
     pub l_f64: Registry<usize, Vector<f64, DynSize>>,
     pub l_f32: Registry<usize, Vector<f32, DynSize>>,
@@ -626,14 +663,14 @@ impl LocalArgs {
 }
 
 #[derive(CubeType, Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
-/// Unary [element wise operation](ElemwiseOp) arguments.
+/// Unary [fuse operation](FuseOp) arguments.
 pub struct UnaryFuseArgs {
     pub input: FuseArg,
     pub out: FuseArg,
 }
 
 #[derive(CubeType, Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
-/// Binary [element wise operation](ElemwiseOp) arguments.
+/// Binary [fuse operation](FuseOp) arguments.
 pub struct BinaryFuseArgs {
     pub lhs: FuseArg,
     pub rhs: FuseArg,
@@ -643,7 +680,7 @@ pub struct BinaryFuseArgs {
 #[derive(
     CubeType, Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
 )]
-/// Precisions supported by [element wise operations](ElemwiseOp).
+/// Precisions supported by [fuse operations](FuseOp).
 ///
 /// This is a custom type instead of [ElemType] so it can implement [CubeType]
 /// and restricts the supported types for fusion.
@@ -663,12 +700,28 @@ pub enum FuseType {
     U8,
 }
 
+/// Runtime segment boundaries and compile-time layout decisions for one concat.
+#[derive(CubeType, CubeLaunch, Clone)]
+#[expand(derive(Clone))]
+pub struct ConcatArgs {
+    /// Exclusive ends of all but the last input along the concat axis.
+    pub boundaries: Sequence<usize>,
+    /// Each output vector lies wholly inside a segment.
+    #[cube(comptime)]
+    pub whole_vectors: bool,
+    /// Inputs and reference both follow contiguous logical dimension order.
+    #[cube(comptime)]
+    pub contiguous: bool,
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 /// Configuration that encapsulates all comptime information necessary for element wise fusion.
 pub struct FuseBlockConfig {
     pub rank: usize,
     pub ref_layout: RefLayout,
     pub ops: Vec<FuseOp>,
+    /// Number of entries in [`GlobalArgs::concats`] that precede this block.
+    pub concat_args_offset: usize,
     pub width: VectorSize,
     /// The axis a vector of [width](Self::width) elements runs along.
     ///
@@ -719,11 +772,14 @@ impl FuseOp {
             | FuseOp::Mul(binary_fuse_args)
             | FuseOp::Div(binary_fuse_args)
             | FuseOp::Powf(binary_fuse_args)
+            | FuseOp::Powi(binary_fuse_args)
+            | FuseOp::BoolOr(binary_fuse_args)
             | FuseOp::Equal(binary_fuse_args)
             | FuseOp::Lower(binary_fuse_args)
             | FuseOp::Greater(binary_fuse_args)
             | FuseOp::LowerEqual(binary_fuse_args)
             | FuseOp::Rem(binary_fuse_args)
+            | FuseOp::Fmod(binary_fuse_args)
             | FuseOp::GreaterEqual(binary_fuse_args)
             | FuseOp::BitwiseAnd(binary_fuse_args)
             | FuseOp::BitwiseOr(binary_fuse_args)
@@ -734,10 +790,14 @@ impl FuseOp {
                 binary_fuse_args.rhs.multi_block_variable(registers);
                 binary_fuse_args.out.multi_block_variable(registers);
             }
-            FuseOp::Abs(unary_fuse_args)
+            FuseOp::Arange { out, .. } => out.multi_block_variable(registers),
+            FuseOp::Sign(unary_fuse_args)
+            | FuseOp::Abs(unary_fuse_args)
+            | FuseOp::IsNan(unary_fuse_args)
             | FuseOp::Exp(unary_fuse_args)
             | FuseOp::Log(unary_fuse_args)
             | FuseOp::Log1p(unary_fuse_args)
+            | FuseOp::Expm1(unary_fuse_args)
             | FuseOp::Cos(unary_fuse_args)
             | FuseOp::Sin(unary_fuse_args)
             | FuseOp::Tanh(unary_fuse_args)
@@ -791,11 +851,7 @@ impl FuseOp {
                 indices.multi_block_variable(registers);
                 output.multi_block_variable(registers);
             }
-            FuseOp::Cat {
-                inputs,
-                output,
-                dim: _,
-            } => {
+            FuseOp::Cat { inputs, output, .. } => {
                 for input in inputs {
                     input.multi_block_variable(registers);
                 }
@@ -849,15 +905,12 @@ pub enum RefLayout {
 /// tensor with swap dimensions.
 pub enum VirtualLayout {
     /// Virtual tensor with the provided shape id and contiguous strides.
-    Reshaped {
-        reshape_pos: usize,
-        vector_size: VectorSize,
-    },
+    Reshaped { reshape_pos: usize },
     /// Virtual tensor with the same shape as the given input, but with swap dims and contiguous
     /// strides.
     SwapDims(FuseArg, (usize, usize)),
     /// Virtual tensor with the same shape as the given input, but with contiguous strides.
-    Shape(FuseArg, usize),
+    Shape(FuseArg),
     /// We don't have access to global metadata, they are passed as runtime values.
     Runtime { pos: usize },
 }
@@ -906,6 +959,7 @@ impl From<ElemType> for FuseType {
             },
             ElemType::Bool => Self::U32,
             ElemType::Index => Self::U32,
+            ElemType::Complex(_) => panic!("Unsupported type for fusion: {value}"),
         }
     }
 }
@@ -928,15 +982,22 @@ impl FuseType {
     ///
     /// Same contract as [Self::from_scale_dtype]: callers must decline to fuse on `None`.
     pub fn from_quant_scheme(scheme: QuantScheme) -> Option<Self> {
-        // No fused kernel applies a per-tensor scale.
-        if global_scale_dtype(&scheme).is_some() {
+        // No fused kernel applies a coarser level's scale.
+        if scheme.levels().count() > 1 {
             return None;
         }
 
         match scheme.store {
             QuantStore::Native => match scheme.value {
                 QuantValue::Q8F | QuantValue::Q8S => Some(Self::I8),
-                QuantValue::E4M3 | QuantValue::E5M2 => None,
+                QuantValue::E4M3
+                | QuantValue::E5M2
+                | QuantValue::F32
+                | QuantValue::F16
+                | QuantValue::BF16
+                | QuantValue::Index8
+                | QuantValue::Index4
+                | QuantValue::Index2 => None,
                 QuantValue::Q4F
                 | QuantValue::Q4S
                 | QuantValue::Q2F

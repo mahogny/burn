@@ -1,5 +1,3 @@
-use alloc::{vec, vec::Vec};
-
 use crate::Autodiff;
 use crate::checkpoint::base::Checkpointer;
 use crate::checkpoint::strategy::CheckpointStrategy;
@@ -9,42 +7,52 @@ use crate::ops::{Backward, Ops, unary};
 use crate::tensor::AutodiffTensor;
 
 use burn_backend::TensorMetadata;
-use burn_backend::ops::attention::attention_fallback;
+use burn_backend::ops::AttentionCache;
+use burn_backend::ops::attention::{attention_fallback, attention_fallback_over_cache};
 use burn_backend::ops::*;
 use burn_backend::tensor::{FloatTensor, IntTensor};
-use burn_backend::{Backend, get_device_settings};
-use burn_std::{IntDType, Slice};
+use burn_backend::{Backend, get_or_init_device_settings};
+use burn_std::IntDType;
 
 use super::OpsKind;
 
 impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B, C> {
-    fn batch_norm_training(
+    fn batch_norm_train(
         x: AutodiffTensor<B>,
         gamma: AutodiffTensor<B>,
         beta: AutodiffTensor<B>,
         epsilon: f64,
-    ) -> BatchNormTraining<Self> {
+    ) -> BatchNormTrain<Self> {
         #[derive(Debug)]
-        struct BatchNormTrain;
+        struct BatchNormTrainOps;
 
-        impl<B: Backend> Backward<B, 3> for BatchNormTrain {
+        impl<B: Backend> Backward<B, 3> for BatchNormTrainOps {
+            // The input and gamma are checkpointed; the batch statistics come
+            // along as the forward computed them.
             type State = (
+                NodeId,
+                NodeId,
                 B::FloatTensorPrimitive,
                 B::FloatTensorPrimitive,
-                B::FloatTensorPrimitive,
-                B::FloatTensorPrimitive,
+                f64,
             );
 
             fn backward(
                 self,
                 ops: Ops<Self::State, 3>,
                 grads: &mut Gradients,
-                _checkpointer: &mut Checkpointer,
+                checkpointer: &mut Checkpointer,
             ) {
                 let [node_x, node_gamma, node_beta] = ops.parents;
                 let grad = grads.consume::<B>(&ops.node);
-                let (x, gamma, mean, inv_std) = ops.state;
-                let backward = B::batch_norm_backward(x, gamma, grad, mean, inv_std);
+                let (x_state, gamma_state, mean, variance, epsilon) = ops.state;
+                let x = checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(x_state);
+                let gamma =
+                    checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(gamma_state);
+
+                let backward =
+                    B::batch_norm_train_backward(x, gamma, mean, variance, epsilon, grad);
+
                 if let Some(node) = node_x {
                     grads.register::<B>(node.id, backward.x_grad);
                 }
@@ -57,172 +65,55 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
             }
         }
 
-        let forward = B::batch_norm_training(
-            x.primitive.clone(),
-            gamma.primitive.clone(),
-            beta.primitive.clone(),
-            epsilon,
-        );
-        let mean = forward.mean.clone();
-        let inv_std = forward.inv_std.clone();
-        let output = match BatchNormTrain
-            .prepare::<C>([x.node.clone(), gamma.node.clone(), beta.node.clone()])
+        match BatchNormTrainOps
+            .prepare::<C>([x.node(), gamma.node(), beta.node()])
             .compute_bound()
             .stateful()
         {
-            OpsKind::Tracked(prep) => prep.finish(
-                (x.primitive, gamma.primitive, forward.mean, forward.inv_std),
-                forward.output,
-            ),
-            OpsKind::UnTracked(prep) => prep.finish(forward.output),
-        };
-        BatchNormTraining::new(
-            output,
-            AutodiffTensor::new(mean),
-            AutodiffTensor::new(inv_std),
-        )
-    }
-
-    fn batch_norm_backward(
-        _x: AutodiffTensor<B>,
-        _gamma: AutodiffTensor<B>,
-        _output_grad: AutodiffTensor<B>,
-        _mean: AutodiffTensor<B>,
-        _inv_std: AutodiffTensor<B>,
-    ) -> BatchNormBackward<Self> {
-        panic!("Can't differentiate batch normalization backward.");
-    }
-
-    fn batch_norm(
-        x: AutodiffTensor<B>,
-        gamma: AutodiffTensor<B>,
-        beta: AutodiffTensor<B>,
-        mean: AutodiffTensor<B>,
-        variance: AutodiffTensor<B>,
-        epsilon: f64,
-    ) -> AutodiffTensor<B> {
-        #[derive(Debug)]
-        struct BatchNorm;
-
-        impl<B: Backend> Backward<B, 5> for BatchNorm {
-            type State = (
-                B::FloatTensorPrimitive,
-                B::FloatTensorPrimitive,
-                B::FloatTensorPrimitive,
-                B::FloatTensorPrimitive,
-                f64,
-            );
-
-            fn backward(
-                self,
-                ops: Ops<Self::State, 5>,
-                grads: &mut Gradients,
-                _checkpointer: &mut Checkpointer,
-            ) {
-                let [node_x, node_gamma, node_beta, node_mean, node_variance] = ops.parents;
-                let grad = grads.consume::<B>(&ops.node);
-                let (x, gamma, mean, variance, epsilon) = ops.state;
-                let shape = x.shape();
-                let batch = shape[0];
-                let channels = shape[1];
-                let spatial = shape.num_elements() / (batch * channels);
-                let original_shape = shape.clone();
-                let shape_3d = burn_backend::Shape::new([batch, channels, spatial]);
-                let channel_shape = burn_backend::Shape::new([1, channels, 1]);
-                let x = B::float_reshape(x, shape_3d.clone());
-                let grad = B::float_reshape(grad, shape_3d);
-                let gamma = B::float_reshape(gamma, channel_shape.clone());
-                let mean = B::float_reshape(mean, channel_shape.clone());
-                let variance = B::float_reshape(variance, channel_shape);
-                let centered = B::float_sub(x, mean);
-                let inv_std = B::float_powf_scalar(
-                    B::float_add_scalar(variance, epsilon.into()),
-                    (-0.5).into(),
+            OpsKind::Tracked(mut prep) => {
+                let x_state = prep.checkpoint(&x);
+                let gamma_state = prep.checkpoint(&gamma);
+                let result =
+                    B::batch_norm_train(x.primitive, gamma.primitive, beta.primitive, epsilon);
+                let output = prep.finish(
+                    (
+                        x_state,
+                        gamma_state,
+                        result.mean.clone(),
+                        result.variance.clone(),
+                        epsilon,
+                    ),
+                    result.output,
                 );
-                let grad_scaled = B::float_mul(grad.clone(), gamma);
 
-                if let Some(node) = node_x {
-                    let value = B::float_mul(grad_scaled.clone(), inv_std.clone());
-                    grads.register::<B>(node.id, B::float_reshape(value, original_shape));
-                }
-                if let Some(node) = node_gamma {
-                    let value = B::float_mul(
-                        grad.clone(),
-                        B::float_mul(centered.clone(), inv_std.clone()),
-                    );
-                    let value = B::float_sum_dim(B::float_sum_dim(value, 0), 2);
-                    grads.register::<B>(
-                        node.id,
-                        B::float_reshape(value, burn_backend::Shape::new([channels])),
-                    );
-                }
-                if let Some(node) = node_beta {
-                    let value = B::float_sum_dim(B::float_sum_dim(grad, 0), 2);
-                    grads.register::<B>(
-                        node.id,
-                        B::float_reshape(value, burn_backend::Shape::new([channels])),
-                    );
-                }
-                if let Some(node) = node_mean {
-                    let value = B::float_neg(B::float_mul(grad_scaled.clone(), inv_std.clone()));
-                    let value = B::float_sum_dim(B::float_sum_dim(value, 0), 2);
-                    grads.register::<B>(
-                        node.id,
-                        B::float_reshape(value, burn_backend::Shape::new([channels])),
-                    );
-                }
-                if let Some(node) = node_variance {
-                    let inv_std_cubed = B::float_powf_scalar(inv_std, 3.0.into());
-                    let value = B::float_mul_scalar(
-                        B::float_mul(B::float_mul(grad_scaled, centered), inv_std_cubed),
-                        (-0.5).into(),
-                    );
-                    let value = B::float_sum_dim(B::float_sum_dim(value, 0), 2);
-                    grads.register::<B>(
-                        node.id,
-                        B::float_reshape(value, burn_backend::Shape::new([channels])),
-                    );
-                }
+                BatchNormTrain::new(
+                    output,
+                    AutodiffTensor::new(result.mean),
+                    AutodiffTensor::new(result.variance),
+                )
+            }
+            OpsKind::UnTracked(prep) => {
+                let result =
+                    B::batch_norm_train(x.primitive, gamma.primitive, beta.primitive, epsilon);
+
+                BatchNormTrain::new(
+                    prep.finish(result.output),
+                    AutodiffTensor::new(result.mean),
+                    AutodiffTensor::new(result.variance),
+                )
             }
         }
+    }
 
-        match BatchNorm
-            .prepare::<C>([
-                x.node.clone(),
-                gamma.node.clone(),
-                beta.node.clone(),
-                mean.node.clone(),
-                variance.node.clone(),
-            ])
-            .compute_bound()
-            .stateful()
-        {
-            OpsKind::Tracked(prep) => prep.finish(
-                (
-                    x.primitive.clone(),
-                    gamma.primitive.clone(),
-                    mean.primitive.clone(),
-                    variance.primitive.clone(),
-                    epsilon,
-                ),
-                B::batch_norm(
-                    x.primitive,
-                    gamma.primitive,
-                    beta.primitive,
-                    mean.primitive,
-                    variance.primitive,
-                    epsilon,
-                ),
-            ),
-            OpsKind::UnTracked(prep) => prep.finish(B::batch_norm(
-                x.primitive,
-                gamma.primitive,
-                beta.primitive,
-                mean.primitive,
-                variance.primitive,
-                epsilon,
-            )),
-        }
+    fn batch_norm_train_backward(
+        _x: AutodiffTensor<B>,
+        _gamma: AutodiffTensor<B>,
+        _mean: AutodiffTensor<B>,
+        _variance: AutodiffTensor<B>,
+        _epsilon: f64,
+        _output_grad: AutodiffTensor<B>,
+    ) -> BatchNormTrainBackward<Self> {
+        panic!("Can't differentiate batch norm train backward.");
     }
 
     fn embedding(weights: AutodiffTensor<B>, indices: IntTensor<B>) -> AutodiffTensor<B> {
@@ -247,7 +138,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         }
 
         match Embedding
-            .prepare::<C>([weights.node])
+            .prepare::<C>([weights.node()])
             .compute_bound()
             .stateful()
         {
@@ -344,7 +235,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
 
         match bias {
             Some(bias) => match LinearWithBias
-                .prepare::<C>([x.node.clone(), weight.node.clone(), bias.node.clone()])
+                .prepare::<C>([x.node(), weight.node(), bias.node()])
                 .compute_bound()
                 .stateful()
             {
@@ -364,7 +255,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                 )),
             },
             None => match LinearNoBias
-                .prepare::<C>([x.node.clone(), weight.node.clone()])
+                .prepare::<C>([x.node(), weight.node()])
                 .compute_bound()
                 .stateful()
             {
@@ -484,7 +375,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         }
         match bias {
             Some(bias) => match Conv1DWithBias
-                .prepare::<C>([x.node.clone(), weight.node.clone(), bias.node.clone()])
+                .prepare::<C>([x.node(), weight.node(), bias.node()])
                 .compute_bound()
                 .stateful()
             {
@@ -505,7 +396,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                 )),
             },
             None => match Conv1DNoBias
-                .prepare::<C>([x.node.clone(), weight.node.clone()])
+                .prepare::<C>([x.node(), weight.node()])
                 .compute_bound()
                 .stateful()
             {
@@ -611,7 +502,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
 
         match bias {
             Some(bias) => match ConvTranspose1DWithBias
-                .prepare::<C>([x.node.clone(), weight.node.clone(), bias.node.clone()])
+                .prepare::<C>([x.node(), weight.node(), bias.node()])
                 .compute_bound()
                 .stateful()
             {
@@ -637,7 +528,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                 )),
             },
             None => match ConvTranspose1DNoBias
-                .prepare::<C>([x.node.clone(), weight.node.clone()])
+                .prepare::<C>([x.node(), weight.node()])
                 .compute_bound()
                 .stateful()
             {
@@ -688,15 +579,23 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                     checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(weight_state);
                 let bias = checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(bias_state);
 
-                let backward = B::conv2d_backward(x, weight, Some(bias), grad, options);
                 if let Some(node) = node_x {
-                    grads.register::<B>(node.id, backward.x_grad)
+                    let grad = B::conv2d_x_backward(
+                        x.clone(),
+                        weight.clone(),
+                        grad.clone(),
+                        options.clone(),
+                    );
+                    grads.register::<B>(node.id, grad)
                 }
                 if let Some(node) = node_weight {
-                    grads.register::<B>(node.id, backward.weights_grad)
+                    let grad =
+                        B::conv2d_weight_backward(x.clone(), weight.clone(), grad.clone(), options);
+                    grads.register::<B>(node.id, grad)
                 }
                 if let Some(node) = node_bias {
-                    grads.register::<B>(node.id, backward.bias_grad.unwrap())
+                    let grad = B::conv2d_bias_backward(x, bias, grad);
+                    grads.register::<B>(node.id, grad)
                 }
             }
         }
@@ -718,19 +617,25 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                 let weight =
                     checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(weight_state);
 
-                let backward = B::conv2d_backward(x, weight, None, grad, options);
                 if let Some(node) = node_x {
-                    grads.register::<B>(node.id, backward.x_grad)
+                    let grad = B::conv2d_x_backward(
+                        x.clone(),
+                        weight.clone(),
+                        grad.clone(),
+                        options.clone(),
+                    );
+                    grads.register::<B>(node.id, grad)
                 }
                 if let Some(node) = node_weight {
-                    grads.register::<B>(node.id, backward.weights_grad)
+                    let grad = B::conv2d_weight_backward(x, weight, grad, options);
+                    grads.register::<B>(node.id, grad)
                 }
             }
         }
 
         match bias {
             Some(bias) => match Conv2DWithBias
-                .prepare::<C>([x.node.clone(), weight.node.clone(), bias.node.clone()])
+                .prepare::<C>([x.node(), weight.node(), bias.node()])
                 .compute_bound()
                 .stateful()
             {
@@ -751,7 +656,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                 )),
             },
             None => match Conv2DNoBias
-                .prepare::<C>([x.node.clone(), weight.node.clone()])
+                .prepare::<C>([x.node(), weight.node()])
                 .compute_bound()
                 .stateful()
             {
@@ -936,11 +841,11 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         match (mask, bias) {
             (Some(mask), Some(bias)) => match DeformConv2DWithMaskWithBias
                 .prepare::<C>([
-                    x.node.clone(),
-                    offset.node.clone(),
-                    weight.node.clone(),
-                    mask.node.clone(),
-                    bias.node.clone(),
+                    x.node(),
+                    offset.node(),
+                    weight.node(),
+                    mask.node(),
+                    bias.node(),
                 ])
                 .compute_bound()
                 .stateful()
@@ -980,12 +885,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                 )),
             },
             (Some(mask), None) => match DeformConv2DWithMaskNoBias
-                .prepare::<C>([
-                    x.node.clone(),
-                    offset.node.clone(),
-                    weight.node.clone(),
-                    mask.node.clone(),
-                ])
+                .prepare::<C>([x.node(), offset.node(), weight.node(), mask.node()])
                 .compute_bound()
                 .stateful()
             {
@@ -1022,12 +922,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                 )),
             },
             (None, Some(bias)) => match DeformConv2DNoMaskWithBias
-                .prepare::<C>([
-                    x.node.clone(),
-                    offset.node.clone(),
-                    weight.node.clone(),
-                    bias.node.clone(),
-                ])
+                .prepare::<C>([x.node(), offset.node(), weight.node(), bias.node()])
                 .compute_bound()
                 .stateful()
             {
@@ -1064,7 +959,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                 )),
             },
             (None, None) => match DeformConv2DNoMaskNoBias
-                .prepare::<C>([x.node.clone(), offset.node.clone(), weight.node.clone()])
+                .prepare::<C>([x.node(), offset.node(), weight.node()])
                 .compute_bound()
                 .stateful()
             {
@@ -1195,7 +1090,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
 
         match bias {
             Some(bias) => match ConvTranspose2DWithBias
-                .prepare::<C>([x.node.clone(), weight.node.clone(), bias.node.clone()])
+                .prepare::<C>([x.node(), weight.node(), bias.node()])
                 .compute_bound()
                 .stateful()
             {
@@ -1222,7 +1117,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                 )),
             },
             None => match ConvTranspose2DNoBias
-                .prepare::<C>([x.node.clone(), weight.node.clone()])
+                .prepare::<C>([x.node(), weight.node()])
                 .compute_bound()
                 .stateful()
             {
@@ -1330,7 +1225,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
 
         match bias {
             Some(bias) => match Conv3DWithBias
-                .prepare::<C>([x.node.clone(), weight.node.clone(), bias.node.clone()])
+                .prepare::<C>([x.node(), weight.node(), bias.node()])
                 .compute_bound()
                 .stateful()
             {
@@ -1351,7 +1246,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                 )),
             },
             None => match Conv3DNoBias
-                .prepare::<C>([x.node.clone(), weight.node.clone()])
+                .prepare::<C>([x.node(), weight.node()])
                 .compute_bound()
                 .stateful()
             {
@@ -1458,7 +1353,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
 
         match bias {
             Some(bias) => match ConvTranspose3DWithBias
-                .prepare::<C>([x.node.clone(), weight.node.clone(), bias.node.clone()])
+                .prepare::<C>([x.node(), weight.node(), bias.node()])
                 .compute_bound()
                 .stateful()
             {
@@ -1485,7 +1380,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                 )),
             },
             None => match ConvTranspose3DNoBias
-                .prepare::<C>([x.node.clone(), weight.node.clone()])
+                .prepare::<C>([x.node(), weight.node()])
                 .compute_bound()
                 .stateful()
             {
@@ -1528,6 +1423,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         kernel_size: usize,
         stride: usize,
         padding: usize,
+        dilation: usize,
         count_include_pad: bool,
         ceil_mode: bool,
     ) -> AutodiffTensor<B> {
@@ -1535,7 +1431,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         struct AvgPool1D;
 
         impl<B: Backend> Backward<B, 1> for AvgPool1D {
-            type State = (NodeId, usize, usize, usize, bool, bool);
+            type State = (NodeId, usize, usize, usize, usize, bool, bool);
 
             fn backward(
                 self,
@@ -1545,7 +1441,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
             ) {
                 let [node_parent] = ops.parents;
                 let grad = grads.consume::<B>(&ops.node);
-                let (x_state, kernel_size, stride, padding, count_include_pad, ceil_mode) =
+                let (x_state, kernel_size, stride, padding, dilation, count_include_pad, ceil_mode) =
                     ops.state;
                 let x = checkpointer.retrieve_node_output(x_state);
 
@@ -1556,6 +1452,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                         kernel_size,
                         stride,
                         padding,
+                        dilation,
                         count_include_pad,
                         ceil_mode,
                     );
@@ -1565,7 +1462,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         }
 
         match AvgPool1D
-            .prepare::<C>([x.node.clone()])
+            .prepare::<C>([x.node()])
             .compute_bound()
             .stateful()
         {
@@ -1577,6 +1474,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                         kernel_size,
                         stride,
                         padding,
+                        dilation,
                         count_include_pad,
                         ceil_mode,
                     ),
@@ -1585,6 +1483,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                         kernel_size,
                         stride,
                         padding,
+                        dilation,
                         count_include_pad,
                         ceil_mode,
                     ),
@@ -1595,6 +1494,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                 kernel_size,
                 stride,
                 padding,
+                dilation,
                 count_include_pad,
                 ceil_mode,
             )),
@@ -1606,6 +1506,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         kernel_size: [usize; 2],
         stride: [usize; 2],
         padding: [usize; 2],
+        dilation: [usize; 2],
         count_include_pad: bool,
         ceil_mode: bool,
     ) -> AutodiffTensor<B> {
@@ -1613,7 +1514,15 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         struct AvgPool2D;
 
         impl<B: Backend> Backward<B, 1> for AvgPool2D {
-            type State = (NodeId, [usize; 2], [usize; 2], [usize; 2], bool, bool);
+            type State = (
+                NodeId,
+                [usize; 2],
+                [usize; 2],
+                [usize; 2],
+                [usize; 2],
+                bool,
+                bool,
+            );
 
             fn backward(
                 self,
@@ -1623,7 +1532,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
             ) {
                 let [node_parent] = ops.parents;
                 let grad = grads.consume::<B>(&ops.node);
-                let (x_state, kernel_size, stride, padding, count_include_pad, ceil_mode) =
+                let (x_state, kernel_size, stride, padding, dilation, count_include_pad, ceil_mode) =
                     ops.state;
                 let x = checkpointer.retrieve_node_output(x_state);
 
@@ -1634,6 +1543,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                         kernel_size,
                         stride,
                         padding,
+                        dilation,
                         count_include_pad,
                         ceil_mode,
                     );
@@ -1643,7 +1553,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         }
 
         match AvgPool2D
-            .prepare::<C>([x.node.clone()])
+            .prepare::<C>([x.node()])
             .compute_bound()
             .stateful()
         {
@@ -1655,6 +1565,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                         kernel_size,
                         stride,
                         padding,
+                        dilation,
                         count_include_pad,
                         ceil_mode,
                     ),
@@ -1663,6 +1574,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                         kernel_size,
                         stride,
                         padding,
+                        dilation,
                         count_include_pad,
                         ceil_mode,
                     ),
@@ -1673,6 +1585,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
                 kernel_size,
                 stride,
                 padding,
+                dilation,
                 count_include_pad,
                 ceil_mode,
             )),
@@ -1685,10 +1598,115 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         _kernel_size: [usize; 2],
         _stride: [usize; 2],
         _padding: [usize; 2],
+        _dilation: [usize; 2],
         _count_include_pad: bool,
         _ceil_mode: bool,
     ) -> AutodiffTensor<B> {
         panic!("Can't differentiate avg pool 2d backward.");
+    }
+
+    fn avg_pool3d(
+        x: AutodiffTensor<B>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        count_include_pad: bool,
+        ceil_mode: bool,
+    ) -> AutodiffTensor<B> {
+        #[derive(Debug)]
+        struct AvgPool3D;
+
+        impl<B: Backend> Backward<B, 1> for AvgPool3D {
+            type State = (
+                NodeId,
+                [usize; 3],
+                [usize; 3],
+                [usize; 3],
+                [usize; 3],
+                bool,
+                bool,
+            );
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 1>,
+                grads: &mut Gradients,
+                checkpointer: &mut Checkpointer,
+            ) {
+                let [node_parent] = ops.parents;
+                let grad = grads.consume::<B>(&ops.node);
+                let (x_state, kernel_size, stride, padding, dilation, count_include_pad, ceil_mode) =
+                    ops.state;
+                let x = checkpointer.retrieve_node_output(x_state);
+
+                if let Some(node) = node_parent {
+                    let grad = B::avg_pool3d_backward(
+                        x,
+                        grad,
+                        kernel_size,
+                        stride,
+                        padding,
+                        dilation,
+                        count_include_pad,
+                        ceil_mode,
+                    );
+                    grads.register::<B>(node.id, grad);
+                }
+            }
+        }
+
+        match AvgPool3D
+            .prepare::<C>([x.node()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(mut prep) => {
+                let x_state = prep.checkpoint(&x);
+                prep.finish(
+                    (
+                        x_state,
+                        kernel_size,
+                        stride,
+                        padding,
+                        dilation,
+                        count_include_pad,
+                        ceil_mode,
+                    ),
+                    B::avg_pool3d(
+                        x.primitive.clone(),
+                        kernel_size,
+                        stride,
+                        padding,
+                        dilation,
+                        count_include_pad,
+                        ceil_mode,
+                    ),
+                )
+            }
+            OpsKind::UnTracked(prep) => prep.finish(B::avg_pool3d(
+                x.primitive,
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                count_include_pad,
+                ceil_mode,
+            )),
+        }
+    }
+
+    fn avg_pool3d_backward(
+        _x: AutodiffTensor<B>,
+        _grad: AutodiffTensor<B>,
+        _kernel_size: [usize; 3],
+        _stride: [usize; 3],
+        _padding: [usize; 3],
+        _dilation: [usize; 3],
+        _count_include_pad: bool,
+        _ceil_mode: bool,
+    ) -> AutodiffTensor<B> {
+        panic!("Can't differentiate avg pool 3d backward.");
     }
 
     fn max_pool1d(
@@ -1700,13 +1718,13 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         ceil_mode: bool,
     ) -> AutodiffTensor<B> {
         match MaxPool1D
-            .prepare::<C>([x.node.clone()])
+            .prepare::<C>([x.node()])
             .compute_bound()
             .stateful()
         {
             OpsKind::Tracked(mut prep) => {
                 let x_state = prep.checkpoint(&x);
-                let settings = get_device_settings::<B>(&x.primitive.device());
+                let settings = get_or_init_device_settings::<B>(&x.primitive.device());
                 let output = B::max_pool1d_with_indices(
                     x.primitive,
                     kernel_size,
@@ -1750,7 +1768,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         int_dtype: IntDType,
     ) -> MaxPool1dWithIndices<Self> {
         match MaxPool1D
-            .prepare::<C>([x.node.clone()])
+            .prepare::<C>([x.node()])
             .compute_bound()
             .stateful()
         {
@@ -1830,13 +1848,13 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         ceil_mode: bool,
     ) -> AutodiffTensor<B> {
         match MaxPool2D
-            .prepare::<C>([x.node.clone()])
+            .prepare::<C>([x.node()])
             .compute_bound()
             .stateful()
         {
             OpsKind::Tracked(mut prep) => {
                 let x_state = prep.checkpoint(&x);
-                let settings = get_device_settings::<B>(&x.primitive.device());
+                let settings = get_or_init_device_settings::<B>(&x.primitive.device());
                 let output = B::max_pool2d_with_indices(
                     x.primitive,
                     kernel_size,
@@ -1880,7 +1898,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         int_dtype: IntDType,
     ) -> MaxPool2dWithIndices<Self> {
         match MaxPool2D
-            .prepare::<C>([x.node.clone()])
+            .prepare::<C>([x.node()])
             .compute_bound()
             .stateful()
         {
@@ -1941,6 +1959,127 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
     ) -> MaxPool2dBackward<Self> {
         panic!("Can't differentiate max pool2d with indices backward.");
     }
+
+    fn max_pool3d(
+        x: AutodiffTensor<B>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        ceil_mode: bool,
+    ) -> AutodiffTensor<B> {
+        match MaxPool3D
+            .prepare::<C>([x.node()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(mut prep) => {
+                let x_state = prep.checkpoint(&x);
+                let settings = get_or_init_device_settings::<B>(&x.primitive.device());
+                let output = B::max_pool3d_with_indices(
+                    x.primitive,
+                    kernel_size,
+                    stride,
+                    padding,
+                    dilation,
+                    ceil_mode,
+                    settings.int_dtype,
+                );
+                prep.finish(
+                    (
+                        x_state,
+                        output.indices,
+                        kernel_size,
+                        stride,
+                        padding,
+                        dilation,
+                        ceil_mode,
+                    ),
+                    output.output,
+                )
+            }
+            OpsKind::UnTracked(prep) => prep.finish(B::max_pool3d(
+                x.primitive,
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                ceil_mode,
+            )),
+        }
+    }
+
+    fn max_pool3d_with_indices(
+        x: AutodiffTensor<B>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        ceil_mode: bool,
+        int_dtype: IntDType,
+    ) -> MaxPool3dWithIndices<Self> {
+        match MaxPool3D
+            .prepare::<C>([x.node()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(mut prep) => {
+                let x_state = prep.checkpoint(&x);
+
+                let output = B::max_pool3d_with_indices(
+                    x.primitive,
+                    kernel_size,
+                    stride,
+                    padding,
+                    dilation,
+                    ceil_mode,
+                    int_dtype,
+                );
+
+                let output_tensor = prep.finish(
+                    (
+                        x_state,
+                        output.indices.clone(),
+                        kernel_size,
+                        stride,
+                        padding,
+                        dilation,
+                        ceil_mode,
+                    ),
+                    output.output,
+                );
+
+                MaxPool3dWithIndices::new(output_tensor, output.indices)
+            }
+            OpsKind::UnTracked(prep) => {
+                let output = B::max_pool3d_with_indices(
+                    x.primitive,
+                    kernel_size,
+                    stride,
+                    padding,
+                    dilation,
+                    ceil_mode,
+                    int_dtype,
+                );
+                let output_tensor = prep.finish(output.output);
+
+                MaxPool3dWithIndices::new(output_tensor, output.indices)
+            }
+        }
+    }
+
+    fn max_pool3d_with_indices_backward(
+        _x: AutodiffTensor<B>,
+        _kernel_size: [usize; 3],
+        _stride: [usize; 3],
+        _padding: [usize; 3],
+        _dilation: [usize; 3],
+        _ceil_mode: bool,
+        _output_grad: AutodiffTensor<B>,
+        _indices: IntTensor<B>,
+    ) -> MaxPool3dBackward<Self> {
+        panic!("Can't differentiate max pool3d with indices backward.");
+    }
     fn adaptive_avg_pool1d(x: AutodiffTensor<B>, output_size: usize) -> AutodiffTensor<B> {
         #[derive(Debug)]
         struct AdaptiveAvgPool1D;
@@ -1966,7 +2105,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         }
 
         match AdaptiveAvgPool1D
-            .prepare::<C>([x.node.clone()])
+            .prepare::<C>([x.node()])
             .compute_bound()
             .stateful()
         {
@@ -2005,7 +2144,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         }
 
         match AdaptiveAvgPool2D
-            .prepare::<C>([x.node.clone()])
+            .prepare::<C>([x.node()])
             .compute_bound()
             .stateful()
         {
@@ -2051,7 +2190,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         }
 
         match AdaptiveAvgPool3D
-            .prepare::<C>([x.node.clone()])
+            .prepare::<C>([x.node()])
             .compute_bound()
             .stateful()
         {
@@ -2102,7 +2241,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         }
 
         match Interpolate
-            .prepare::<C>([x.node.clone()])
+            .prepare::<C>([x.node()])
             .compute_bound()
             .stateful()
         {
@@ -2132,9 +2271,104 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         value: FloatTensor<Autodiff<B, C>>,
         mask: Option<burn_backend::tensor::BoolTensor<Autodiff<B, C>>>,
         attn_bias: Option<FloatTensor<Autodiff<B, C>>>,
+        cache: Option<AttentionCache<Autodiff<B, C>>>,
         options: AttentionModuleOptions,
     ) -> FloatTensor<Autodiff<B, C>> {
-        attention_fallback::<Self>(query, key, value, mask, attn_bias, options)
+        // Backends without a native attention_backward, and attentions with a mask, an additive
+        // bias or a key/value cache, fall back to the decomposed attention, built from
+        // differentiable tensor ops so the autodiff layer derives the gradient automatically.
+        if let Some(cache) = cache {
+            return attention_fallback_over_cache::<Self>(
+                query, key, value, mask, attn_bias, cache, options,
+            );
+        }
+        if mask.is_some()
+            || attn_bias.is_some()
+            || ![&query, &key, &value]
+                .into_iter()
+                .all(|tensor| B::has_attention_backward_for(tensor.primitive()))
+        {
+            return attention_fallback::<Self>(query, key, value, mask, attn_bias, options);
+        }
+
+        #[derive(Debug)]
+        struct Attention;
+
+        impl<B: Backend> Backward<B, 3> for Attention {
+            type State = (
+                NodeId,
+                NodeId,
+                NodeId,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                AttentionModuleOptions,
+            );
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 3>,
+                grads: &mut Gradients,
+                checkpointer: &mut Checkpointer,
+            ) {
+                let [node_query, node_key, node_value] = ops.parents;
+                let out_grad = grads.consume::<B>(&ops.node);
+                let (query_state, key_state, value_state, out, logsumexp, options) = ops.state;
+                let query: B::FloatTensorPrimitive = checkpointer.retrieve_node_output(query_state);
+                let key: B::FloatTensorPrimitive = checkpointer.retrieve_node_output(key_state);
+                let value: B::FloatTensorPrimitive = checkpointer.retrieve_node_output(value_state);
+                let gradients =
+                    B::attention_backward(query, key, value, out, logsumexp, out_grad, options);
+                if let Some(node) = node_query {
+                    grads.register::<B>(node.id, gradients.query_grad);
+                }
+                if let Some(node) = node_key {
+                    grads.register::<B>(node.id, gradients.key_grad);
+                }
+                if let Some(node) = node_value {
+                    grads.register::<B>(node.id, gradients.value_grad);
+                }
+            }
+        }
+
+        match Attention
+            .prepare::<C>([query.node(), key.node(), value.node()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(mut prep) => {
+                let query_state = prep.checkpoint(&query);
+                let key_state = prep.checkpoint(&key);
+                let value_state = prep.checkpoint(&value);
+                // The output and the logsumexp are what the backward pass reads the
+                // probabilities back from: kept, rather than the scores.
+                let (out, logsumexp) = B::attention_with_logsumexp(
+                    query.primitive,
+                    key.primitive,
+                    value.primitive,
+                    options,
+                );
+                prep.finish(
+                    (
+                        query_state,
+                        key_state,
+                        value_state,
+                        out.clone(),
+                        logsumexp,
+                        options,
+                    ),
+                    out,
+                )
+            }
+            OpsKind::UnTracked(prep) => prep.finish(B::attention(
+                query.primitive,
+                key.primitive,
+                value.primitive,
+                None,
+                None,
+                None,
+                options,
+            )),
+        }
     }
 
     fn ctc_loss(
@@ -2147,7 +2381,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         // Backends without a native ctc_loss_backward fall back to the default
         // implementation, which is built from differentiable tensor ops so the
         // autodiff layer derives the gradient automatically.
-        if !B::has_ctc_loss_backward() {
+        if !B::has_ctc_loss_backward_for(log_probs.primitive()) {
             return burn_backend::ops::ctc::ctc_loss_default::<Self>(
                 log_probs,
                 targets,
@@ -2191,7 +2425,7 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
         }
 
         match CtcLoss
-            .prepare::<C>([log_probs.node.clone()])
+            .prepare::<C>([log_probs.node()])
             .compute_bound()
             .stateful()
         {
@@ -2224,190 +2458,6 @@ impl<B: Backend, C: CheckpointStrategy> ModuleOps<Autodiff<B, C>> for Autodiff<B
             )),
         }
     }
-
-    fn rfft(
-        signal: FloatTensor<Autodiff<B, C>>,
-        dim: usize,
-        n: Option<usize>,
-    ) -> (FloatTensor<Autodiff<B, C>>, FloatTensor<Autodiff<B, C>>) {
-        #[derive(Debug)]
-        struct Rfft;
-
-        impl<B: Backend> Backward<B, 1> for Rfft {
-            type State = (usize, Option<usize>, usize, usize, Vec<Slice>, Vec<Slice>);
-
-            fn backward(
-                self,
-                ops: Ops<Self::State, 1>,
-                grads: &mut Gradients,
-                _checkpointer: &mut Checkpointer,
-            ) {
-                unary::<B, _>(ops.parents, ops.node, grads, |grad| {
-                    let (dim, n, input_len, n_fft, slices_re, slices_im) = ops.state;
-
-                    let grad_re = B::float_slice(grad.clone(), &slices_re);
-                    let grad_im = B::float_slice(grad.clone(), &slices_im);
-
-                    let grad_re = mul_interior::<B>(grad_re, dim, n_fft, 0.5);
-                    let grad_im = mul_interior::<B>(grad_im, dim, n_fft, 0.5);
-
-                    let grad = B::irfft(grad_re, grad_im, dim, n);
-                    let grad = B::float_mul_scalar(grad, (n_fft as f64).into());
-
-                    pad_to_length::<B>(grad, dim, input_len)
-                });
-            }
-        }
-
-        let input_len = signal.shape()[dim];
-        let n_fft = n.unwrap_or(input_len);
-        let (re, im) = B::rfft(signal.primitive, dim, n);
-
-        // In order to perform only a single irfft in the backward pass, we have to temporarily
-        // bundle `re` and `im` into a single tensor. The following slice vecs are used to split
-        // them back up in both the forward and the backward pass.
-        let slices_re = re
-            .shape()
-            .iter()
-            .map(|&len| Slice::from(0..len))
-            .collect::<Vec<Slice>>();
-        let slices_im = {
-            let mut slices = slices_re.clone();
-            let len = slices[0].end.unwrap();
-            slices[0].start = len;
-            slices[0].end = Some(2 * len);
-            slices
-        };
-        let spectrum = B::float_cat(vec![re, im], 0);
-        let state = (
-            dim,
-            n,
-            input_len,
-            n_fft,
-            slices_re.clone(),
-            slices_im.clone(),
-        );
-
-        let spectrum = match Rfft
-            .prepare::<C>([signal.node.clone()])
-            .compute_bound()
-            .stateful()
-        {
-            OpsKind::Tracked(prep) => prep.finish(state, spectrum),
-            OpsKind::UnTracked(prep) => prep.finish(spectrum),
-        };
-
-        let re = Self::float_slice(spectrum.clone(), &slices_re);
-        let im = Self::float_slice(spectrum.clone(), &slices_im);
-
-        (re, im)
-    }
-
-    fn irfft(
-        spectrum_re: FloatTensor<Autodiff<B, C>>,
-        spectrum_im: FloatTensor<Autodiff<B, C>>,
-        dim: usize,
-        n: Option<usize>,
-    ) -> FloatTensor<Autodiff<B, C>> {
-        #[derive(Debug)]
-        struct Irfft;
-
-        impl<B: Backend> Backward<B, 2> for Irfft {
-            type State = (usize, Option<usize>, usize, usize);
-
-            fn backward(
-                self,
-                ops: Ops<Self::State, 2>,
-                grads: &mut Gradients,
-                _checkpointer: &mut Checkpointer,
-            ) {
-                let (dim, n, input_len, n_fft) = ops.state;
-                let [node_re, node_im] = ops.parents;
-                let grad = grads.consume::<B>(&ops.node);
-
-                let grad = B::float_div_scalar(grad, (n_fft as f64).into());
-
-                let (grad_re, grad_im) = B::rfft(grad, dim, n);
-
-                let grad_re = mul_interior::<B>(grad_re, dim, n_fft, 2.0);
-                let grad_im = mul_interior::<B>(grad_im, dim, n_fft, 2.0);
-
-                let grad_re = pad_to_length::<B>(grad_re, dim, input_len);
-                let grad_im = pad_to_length::<B>(grad_im, dim, input_len);
-
-                if let Some(node) = node_re {
-                    grads.register::<B>(node.id, grad_re);
-                }
-                if let Some(node) = node_im {
-                    grads.register::<B>(node.id, grad_im);
-                }
-            }
-        }
-
-        let input_len = spectrum_re.shape()[dim];
-        let signal = B::irfft(spectrum_re.primitive, spectrum_im.primitive, dim, n);
-        let n_fft = n.unwrap_or(signal.shape()[dim]);
-        let state = (dim, n, input_len, n_fft);
-
-        match Irfft
-            .prepare::<C>([spectrum_re.node.clone(), spectrum_im.node.clone()])
-            .compute_bound()
-            .stateful()
-        {
-            OpsKind::Tracked(prep) => prep.finish(state, signal),
-            OpsKind::UnTracked(prep) => prep.finish(signal),
-        }
-    }
-}
-
-// adapted from: burn_cubecl::kernel::fft::base::pad_to_length
-fn pad_to_length<B: Backend>(tensor: FloatTensor<B>, dim: usize, target: usize) -> FloatTensor<B> {
-    let shape = tensor.shape();
-    let current = shape[dim];
-    if current == target {
-        return tensor;
-    }
-    if current > target {
-        let slices: Vec<_> = shape
-            .iter()
-            .enumerate()
-            .map(|(i, &s)| Slice::from(if i == dim { 0..target } else { 0..s }))
-            .collect();
-        return B::float_slice(tensor, &slices);
-    }
-    let mut padded_shape = shape.clone();
-    padded_shape[dim] = target;
-    let padded = B::float_zeros(padded_shape, &tensor.device(), tensor.dtype().into());
-    let slices: Vec<Slice> = shape.iter().map(|&s| Slice::from(0..s)).collect();
-    B::float_slice_assign(padded, &slices, tensor)
-}
-
-fn mul_interior<B: Backend>(
-    bins: FloatTensor<B>,
-    dim: usize,
-    n_fft: usize,
-    factor: f64,
-) -> FloatTensor<B> {
-    // identify the interior bins (all bins except DC and Nyquist)
-    let slices_interior: Vec<Slice> = {
-        let mut ranges = bins.shape().into_ranges();
-
-        // skip the DC bin
-        ranges[dim].start += 1;
-
-        // if `n_fft` is even, we have a Nyquist bin to skip
-        if n_fft.is_multiple_of(2) {
-            ranges[dim].end -= 1;
-        }
-
-        ranges.into_iter().map(Slice::from).collect()
-    };
-
-    // multiply only the interior bins by `factor`
-    let interior = B::float_slice(bins.clone(), &slices_interior);
-    let interior = B::float_mul_scalar(interior, factor.into());
-
-    B::float_slice_assign(bins, &slices_interior, interior)
 }
 
 #[derive(Debug)]
@@ -2471,6 +2521,48 @@ impl<B: Backend> Backward<B, 1> for MaxPool2D {
 
         if let Some(node) = node_parent {
             let grad = B::max_pool2d_with_indices_backward(
+                x,
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                ceil_mode,
+                grad,
+                indices,
+            );
+
+            grads.register::<B>(node.id, grad.x_grad);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MaxPool3D;
+
+impl<B: Backend> Backward<B, 1> for MaxPool3D {
+    type State = (
+        NodeId,
+        IntTensor<B>,
+        [usize; 3],
+        [usize; 3],
+        [usize; 3],
+        [usize; 3],
+        bool,
+    );
+
+    fn backward(
+        self,
+        ops: Ops<Self::State, 1>,
+        grads: &mut Gradients,
+        checkpointer: &mut Checkpointer,
+    ) {
+        let [node_parent] = ops.parents;
+        let grad = grads.consume::<B>(&ops.node);
+        let (x_state, indices, kernel_size, stride, padding, dilation, ceil_mode) = ops.state;
+        let x = checkpointer.retrieve_node_output(x_state);
+
+        if let Some(node) = node_parent {
+            let grad = B::max_pool3d_with_indices_backward(
                 x,
                 kernel_size,
                 stride,

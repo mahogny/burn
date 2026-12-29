@@ -1,8 +1,7 @@
 mod fuser;
 mod optimization;
-
-pub(crate) mod args;
-pub(crate) mod tune;
+#[cfg(feature = "autotune")]
+mod tile;
 
 pub use fuser::*;
 pub use optimization::*;

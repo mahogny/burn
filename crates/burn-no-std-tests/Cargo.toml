@@ -6,7 +6,7 @@ authors = [
 edition.workspace = true
 license.workspace = true
 name = "burn-no-std-tests"
-readme.workspace = true
+readme = "README.md"
 repository = "https://github.com/tracel-ai/burn/tree/main/crates/burn-no-std-tests"
 version.workspace = true
 
@@ -20,7 +20,11 @@ default = []
 
 # ** Please make sure all dependencies support no_std **
 
-burn = { workspace = true }
+burn = { workspace = true, features = ["flex"] }
 burn-flex = { workspace = true }
 
-burn-store = { workspace = true, features = ["safetensors", "burnpack"] }
+burn-store = { workspace = true, features = ["safetensors"] }
+
+[dev-dependencies]
+# Only host tests need optimizer and autodiff support.
+burn = { workspace = true, features = ["flex", "optim"] }

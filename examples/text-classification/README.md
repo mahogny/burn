@@ -21,43 +21,6 @@ It also provides an example of finetuning using [LoRA](https://arxiv.org/pdf/210
 
 # Usage
 
-## Torch GPU backend
-
-```bash
-git clone https://github.com/tracel-ai/burn.git
-cd burn
-
-# Use the --release flag to really speed up training.
-# Use the f16 feature if your CUDA device supports FP16 (half precision) operations. May not work well on every device.
-
-export TORCH_CUDA_VERSION=cu128  # Set the cuda version (CUDA users)
-
-# AG News
-cargo run --example ag-news-train --release --features tch-gpu   # Train on the ag news dataset
-cargo run --example ag-news-infer --release --features tch-gpu   # Run inference on the ag news dataset
-
-# DbPedia
-cargo run --example db-pedia-train --release --features tch-gpu  # Train on the db pedia dataset
-cargo run --example db-pedia-infer --release --features tch-gpu  # Run inference db pedia dataset
-```
-
-## Torch CPU backend
-
-```bash
-git clone https://github.com/tracel-ai/burn.git
-cd burn
-
-# Use the --release flag to really speed up training.
-
-# AG News
-cargo run --example ag-news-train --release --features tch-cpu   # Train on the ag news dataset
-cargo run --example ag-news-infer --release --features tch-cpu   # Run inference on the ag news dataset
-
-# DbPedia
-cargo run --example db-pedia-train --release --features tch-cpu  # Train on the db pedia dataset
-cargo run --example db-pedia-infer --release --features tch-cpu  # Run inference db pedia dataset
-```
-
 ## Flex backend
 
 ```bash
@@ -67,13 +30,28 @@ cd burn
 # Use the --release flag to really speed up training.
 
 # AG News
-cargo run --example ag-news-train --release --features flex   # Train on the ag news dataset
-cargo run --example ag-news-infer --release --features flex   # Run inference on the ag news dataset
+cargo run -p text-classification --example ag-news-train --release --features flex   # Train on the ag news dataset
+cargo run -p text-classification --example ag-news-infer --release --features flex   # Run inference on the ag news dataset
 
 # DbPedia
-cargo run --example db-pedia-train --release --features flex  # Train on the db pedia dataset
-cargo run --example db-pedia-infer --release --features flex  # Run inference db pedia dataset
+cargo run -p text-classification --example db-pedia-train --release --features flex  # Train on the db pedia dataset
+cargo run -p text-classification --example db-pedia-infer --release --features flex  # Run inference db pedia dataset
 ```
+
+## Profiling
+
+The `profile` example measures where the AG News classifier's inference spends its device time,
+component by component, and prints the report. It needs a CubeCL backend:
+
+```bash
+cargo run -p text-classification --example profile --release --features cuda,profile
+# Also save the measurement, to hold a later run against with `burn-instrument-report --against`.
+cargo run -p text-classification --example profile --release --features cuda,profile -- now.json
+# In half precision, with `f16`, `bf16` or `flex32`.
+cargo run -p text-classification --example profile --release --features cuda,profile,f16
+```
+
+See [Profiling](../../burn-book/src/performance/profiling.md) in the Burn Book for how to read it.
 
 ## WGPU backend
 
@@ -84,12 +62,12 @@ cd burn
 # Use the --release flag to really speed up training.
 
 # AG News
-cargo run --example ag-news-train --release --features wgpu   # Train on the ag news dataset
-cargo run --example ag-news-infer --release --features wgpu   # Run inference on the ag news dataset
+cargo run -p text-classification --example ag-news-train --release --features wgpu   # Train on the ag news dataset
+cargo run -p text-classification --example ag-news-infer --release --features wgpu   # Run inference on the ag news dataset
 
 # DbPedia
-cargo run --example db-pedia-train --release --features wgpu  # Train on the db pedia dataset
-cargo run --example db-pedia-infer --release --features wgpu  # Run inference db pedia dataset
+cargo run -p text-classification --example db-pedia-train --release --features wgpu  # Train on the db pedia dataset
+cargo run -p text-classification --example db-pedia-infer --release --features wgpu  # Run inference db pedia dataset
 ```
 
 ## CUDA backend
@@ -102,9 +80,22 @@ cd burn
 # Add the f16 feature to run in f16. 
 
 # AG News
-cargo run --example ag-news-train --release --features cuda   # Train on the ag news dataset
-cargo run --example ag-news-infer --release --features cuda   # Run inference on the ag news dataset
+cargo run -p text-classification --example ag-news-train --release --features cuda   # Train on the ag news dataset
+cargo run -p text-classification --example ag-news-infer --release --features cuda   # Run inference on the ag news dataset
 ```
+
+### BF16 training on AG News
+
+On a CUDA device with BF16 support, run:
+
+```bash
+cargo run -p text-classification --example ag-news-train --release --features cuda,bf16
+```
+
+The transformer trains in BF16. Adam updates an F32 master copy of each weight so small updates
+accumulate at the same learning rate as the F32 run. It stores both moments in BF16 between steps
+and converts them to F32 for the update. The stored moments use half the memory of F32 moments.
+Peak training memory and throughput depend on the backend and how it executes the casts.
 
 ## Metal backend
 
@@ -116,8 +107,8 @@ cd burn
 # Add the f16 feature to run in f16. 
 
 # AG News
-cargo run --example ag-news-train --release --features metal   # Train on the ag news dataset
-cargo run --example ag-news-infer --release --features metal   # Run inference on the ag news dataset
+cargo run -p text-classification --example ag-news-train --release --features metal   # Train on the ag news dataset
+cargo run -p text-classification --example ag-news-infer --release --features metal   # Run inference on the ag news dataset
 ```
 
 # Finetuning Using LoRA
@@ -134,5 +125,5 @@ cd burn
 # Use the --release flag to really speed up training.
 
 # AG News
-cargo run --example ag-news-finetune --release --features wgpu   # Finetune pre-trained `model.bpk` weights on the ag news dataset
+cargo run -p text-classification --example ag-news-finetune --release --features wgpu   # Finetune pre-trained `model.bpk` weights on the ag news dataset
 ```

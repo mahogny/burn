@@ -445,6 +445,32 @@ fn test_matmul_batched_broadcast_transposed() {
 }
 
 #[test]
+fn test_matmul_broadcast_lhs_single_column() {
+    // One rotation [1, 3, 3] applied to a batch of points [4, 3, 1].
+    let device = Default::default();
+    let lhs = TestTensor::<3>::from_data(
+        [[[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]],
+        &device,
+    );
+    let rhs = TestTensor::<3>::from_data(
+        TensorData::new((0..12).map(|i| i as f32).collect(), [4, 3, 1]),
+        &device,
+    );
+
+    let output = lhs.matmul(rhs);
+
+    // (x, y, z) -> (-y, x, z)
+    let expected = TensorData::from([
+        [[-1.0], [0.0], [2.0]],
+        [[-4.0], [3.0], [5.0]],
+        [[-7.0], [6.0], [8.0]],
+        [[-10.0], [9.0], [11.0]],
+    ]);
+
+    output.into_data().assert_eq(&expected, false);
+}
+
+#[test]
 #[should_panic]
 fn float_should_panic_when_inner_dimensions_are_not_equal() {
     let device = Default::default();
@@ -463,4 +489,27 @@ fn float_should_panic_when_inner_dimensions_are_not_equal() {
     ]);
 
     tensor_3.into_data().assert_eq(&expected, false);
+}
+
+#[test]
+#[should_panic(expected = "Matmul requires tensors with at least 2 dimensions")]
+fn float_should_panic_when_rank_is_less_than_2() {
+    let device = Default::default();
+    let tensor_1 = TestTensor::<1>::from_data([1., 2., 3.], &device);
+    let tensor_2 = TestTensor::<1>::from_data([4., 5., 6.], &device);
+
+    let tensor_3 = tensor_1.matmul(tensor_2);
+    tensor_3.into_data();
+}
+
+#[test]
+#[should_panic(expected = "Tensors are not broadcastable along batch dimension")]
+fn float_should_panic_when_batch_dimensions_are_not_broadcastable() {
+    let device = Default::default();
+    // Inner dims match (3 == 3) but batch dims [4] vs [2] cannot broadcast.
+    let tensor_1 = TestTensor::<3>::zeros([4, 5, 3], &device);
+    let tensor_2 = TestTensor::<3>::zeros([2, 3, 7], &device);
+
+    let tensor_3 = tensor_1.matmul(tensor_2);
+    tensor_3.into_data();
 }

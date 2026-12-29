@@ -1,12 +1,12 @@
 use burn_core as burn;
 
-use crate::RecordState;
+use crate::{RecordState, StateMappable};
 use burn::config::Config;
 use burn::tensor::Device;
 use burn::tensor::Tensor;
 
 use super::{AdaptiveMomentumState, Optimizer, module_optimizer::ModuleOptimizer};
-use crate::{LearningRate, grad_clipping::GradientClippingConfig};
+use crate::LearningRate;
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -37,8 +37,6 @@ pub struct AdamWConfig {
     /// Whether to use AMSGrad algorithm
     #[config(default = false)]
     amsgrad: bool,
-    /// [Gradient Clipping](GradientClippingConfig) config.
-    grad_clipping: Option<GradientClippingConfig>,
 }
 
 /// AdamW optimizer.
@@ -56,11 +54,14 @@ pub struct AdamW {
     cautious_weight_decay: bool,
 }
 
-/// AdamW state.
-#[derive(RecordState, Clone, new)]
-pub struct AdamWState<const D: usize> {
-    /// Th current adaptive momentum state.
-    pub momentum: AdaptiveMomentumState<D>,
+/// AdamW state for a parameter of rank `D`.
+pub type AdamWState<const D: usize> = AdamWRecord<AdaptiveMomentumState<D>>;
+
+/// AdamW checkpoint containing its adaptive momentum component in the chosen representation.
+#[derive(RecordState, Clone, new, StateMappable)]
+pub struct AdamWRecord<Component: StateMappable> {
+    /// The adaptive momentum component.
+    pub momentum: Component,
 }
 
 impl Optimizer for AdamW {
@@ -106,19 +107,16 @@ impl Optimizer for AdamW {
         (tensor_updated, Some(state))
     }
 
-    fn to_device<const D: usize>(mut state: Self::State<D>, device: &Device) -> Self::State<D> {
-        state.momentum = state.momentum.to_device(device);
-        state
+    fn to_device<const D: usize>(state: Self::State<D>, device: &Device) -> Self::State<D> {
+        super::precision::move_state(state, device)
     }
 }
 
 impl AdamWConfig {
     /// Build an [`AdamW`] from the config.
     ///
-    /// The bare optimizer, which
-    /// [`ModuleOptimizer::with_group`](crate::ModuleOptimizer::with_group) takes to
-    /// optimize one parameter group. [`init`](Self::init) is the whole-module
-    /// counterpart, and the only one that applies the configured gradient clipping.
+    /// Pass this optimizer to [`ModuleOptimizer::with_group`] to update one parameter group.
+    /// Use [`Self::init`] to update the whole module.
     pub fn build(&self) -> AdamW {
         AdamW {
             momentum: AdaptiveMomentumW {
@@ -138,11 +136,7 @@ impl AdamWConfig {
     ///
     /// Returns an optimizer that can be used to optimize a module.
     pub fn init(&self) -> ModuleOptimizer {
-        let mut optim = ModuleOptimizer::from(self.build());
-        if let Some(config) = &self.grad_clipping {
-            optim = optim.with_grad_clipping(config.init());
-        }
-        optim
+        ModuleOptimizer::from(self.build())
     }
 }
 
@@ -230,9 +224,10 @@ impl AdaptiveMomentumW {
 mod tests {
     use super::*;
     use crate::GradientsParams;
+    use crate::optim::test_utils::assert_optimizer_resume;
     use burn::module::Param;
     use burn::tensor::Tolerance;
-    use burn::tensor::{Distribution, Tensor, TensorData};
+    use burn::tensor::{Tensor, TensorData};
     use burn_nn::{Linear, LinearConfig};
 
     type FT = f32;
@@ -243,25 +238,13 @@ mod tests {
     fn test_adamw_optimizer_save_load_state() {
         let device = Device::default().autodiff();
         let linear = LinearConfig::new(6, 6).init(&device);
-        let x = Tensor::<2>::random([2, 6], Distribution::Default, &device);
-        let mut optimizer = create_adamw();
-        let grads = linear.forward(x).backward();
-        let grads = GradientsParams::from_grads(grads, &linear);
-        let _linear = optimizer.step(LEARNING_RATE, linear, grads);
-
-        let bytes = optimizer.into_bytes().unwrap();
-        assert!(!bytes.is_empty());
-
-        #[cfg(feature = "std")]
-        optimizer
-            .save(std::env::temp_dir().as_path().join("test_optim_adamw"))
-            .unwrap();
-
-        let state_optim_before = optimizer.to_record();
-        let optimizer = create_adamw().from_bytes(bytes).unwrap();
-        let state_optim_after = optimizer.to_record();
-
-        assert_eq!(state_optim_before.len(), state_optim_after.len());
+        for amsgrad in [false, true] {
+            assert_optimizer_resume(
+                || AdamWConfig::new().with_amsgrad(amsgrad).init(),
+                linear.clone(),
+                LEARNING_RATE,
+            );
+        }
     }
     #[test]
     fn test_adamw_optimizer_with_amsgrad_50_steps() {
@@ -572,20 +555,5 @@ mod tests {
             weight: Param::from_data(weight, device),
             bias: Some(Param::from_data(bias, device)),
         }
-    }
-
-    fn create_adamw() -> ModuleOptimizer {
-        let config = AdamWConfig::new();
-        AdamW {
-            momentum: AdaptiveMomentumW {
-                beta_1: config.beta_1,
-                beta_2: config.beta_2,
-                epsilon: config.epsilon,
-                amsgrad: config.amsgrad,
-            },
-            weight_decay: config.weight_decay,
-            cautious_weight_decay: false,
-        }
-        .into()
     }
 }

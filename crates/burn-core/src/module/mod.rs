@@ -1,13 +1,12 @@
 mod base;
 mod display;
-mod initializer;
 mod lora;
+pub mod parallel;
 mod param;
 mod quantize;
 
 pub use base::*;
 pub use display::*;
-pub use initializer::*;
 pub use lora::*;
 pub use param::*;
 pub use quantize::*;

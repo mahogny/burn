@@ -13,23 +13,26 @@ use crate::{
 use burn_fusion::{FuserStatus, OperationFuser};
 use burn_ir::{BaseOperationIr, NumericOperationIr, OperationIr, ReduceDimOpIr};
 use burn_std::Shape;
-use cubecl::Runtime;
 
 /// Fuses element wise operations around a reduce operation.
-pub struct ReduceFuser<R: Runtime> {
+pub struct ReduceFuser {
     pub(crate) fuser: TraceOperationFuser,
+    /// `fuser` as it stood at the reduce, its read block closed: the trace the fused reduce runs,
+    /// whose write block runs after it as its own launch (`fuser_write_fallback`).
+    fuser_read: Option<TraceOperationFuser>,
     pub(crate) fuser_read_fallback: TraceOperationFuser,
     fuser_write_fallback: TraceOperationFuser,
     settings_write: FuseSettings,
-    pub(crate) device: R::Device,
+    pub(crate) device: cubecl::Device,
     pub(crate) reduce: Option<FusedReduce>,
     settings: ReduceSettings,
 }
 
-impl<R: Runtime> Clone for ReduceFuser<R> {
+impl Clone for ReduceFuser {
     fn clone(&self) -> Self {
         Self {
             fuser: self.fuser.clone(),
+            fuser_read: self.fuser_read.clone(),
             fuser_read_fallback: self.fuser_read_fallback.clone(),
             fuser_write_fallback: self.fuser_write_fallback.clone(),
             settings_write: self.settings_write,
@@ -46,9 +49,9 @@ pub enum ReduceFuserInfo {
     FusedElemwise { shape_id: Shape },
 }
 
-impl<R: Runtime> ReduceFuser<R> {
-    pub fn new(device: R::Device, settings: ReduceSettings) -> Self {
-        let client = R::client(&device);
+impl ReduceFuser {
+    pub fn new(device: cubecl::Device, settings: ReduceSettings) -> Self {
+        let client = device.client();
         let props = client.properties();
         let max_bindings = props.hardware.max_bindings;
         let settings_read = FuseSettings {
@@ -72,6 +75,7 @@ impl<R: Runtime> ReduceFuser<R> {
 
         Self {
             fuser: TraceOperationFuser::new(max_bindings, settings_read),
+            fuser_read: None,
             fuser_read_fallback: TraceOperationFuser::new(max_bindings, settings_fallback),
             fuser_write_fallback: TraceOperationFuser::new(max_bindings, settings_fallback),
             settings_write,
@@ -111,6 +115,12 @@ impl<R: Runtime> ReduceFuser<R> {
             self.fuser_read_fallback.close();
             return;
         }
+
+        let mut fuser_read = self.fuser.clone();
+        fuser_read.next_block([&op.input], self.settings_write, false);
+        fuser_read.current_output_shape = op.out.shape.clone();
+        fuser_read.close();
+        self.fuser_read = Some(fuser_read);
 
         let [input] = self
             .fuser
@@ -194,15 +204,21 @@ impl<R: Runtime> ReduceFuser<R> {
     /// Build the reduce optimization from the fused operations. The typed
     /// counterpart of [`OperationFuser::finish`], for callers that compose the
     /// optimization further (the broadcasted-reduce blocks reuse its info).
-    pub(crate) fn finish_reduce(&mut self) -> ReduceOptimization<R> {
-        let client = R::client(&self.device);
+    pub(crate) fn finish_reduce(&mut self) -> ReduceOptimization {
+        let client = self.device.client();
         let trace = self.fuser.finish();
+        let trace_read = self
+            .fuser_read
+            .as_mut()
+            .expect("a fused reduce closed its read block at the reduce")
+            .finish();
         let trace_read_fallback = self.fuser_read_fallback.finish();
         let trace_write_fallback = self.fuser_write_fallback.finish();
         let fuse_reduce = self.reduce.as_ref().unwrap();
 
         ReduceOptimization::new(
             trace,
+            trace_read,
             trace_read_fallback,
             trace_write_fallback,
             client,
@@ -215,7 +231,7 @@ impl<R: Runtime> ReduceFuser<R> {
     }
 }
 
-impl<R: Runtime> OperationFuser<CubeOptimization<R>> for ReduceFuser<R> {
+impl OperationFuser<CubeOptimization> for ReduceFuser {
     fn fuse(&mut self, operation: &OperationIr) {
         if let FuserStatus::Closed = self.fuser.status() {
             return;
@@ -305,12 +321,13 @@ impl<R: Runtime> OperationFuser<CubeOptimization<R>> for ReduceFuser<R> {
         }
     }
 
-    fn finish(&mut self) -> CubeOptimization<R> {
+    fn finish(&mut self) -> CubeOptimization {
         CubeOptimization::new(self.finish_reduce())
     }
 
     fn reset(&mut self) {
         self.fuser.reset();
+        self.fuser_read = None;
         self.fuser_read_fallback.reset();
         self.fuser_write_fallback.reset();
         self.reduce = None;
@@ -330,7 +347,7 @@ impl<R: Runtime> OperationFuser<CubeOptimization<R>> for ReduceFuser<R> {
         self.fuser.len() + if self.reduce.is_some() { 1 } else { 0 }
     }
 
-    fn clone_dyn(&self) -> Box<dyn OperationFuser<CubeOptimization<R>>> {
+    fn clone_dyn(&self) -> Box<dyn OperationFuser<CubeOptimization>> {
         Box::new(self.clone())
     }
 }

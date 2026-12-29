@@ -1,5 +1,4 @@
 use crate::{
-    CubeRuntime,
     kernel::{
         conv::batches_per_run,
         into_contiguous_aligned,
@@ -12,7 +11,7 @@ use crate::{
 };
 use burn_backend::cubecl::dtype_to_storage_type;
 use burn_backend::{
-    Shape,
+    DType, Shape,
     ops::{ConvTransposeOptions, conv::calculate_conv_transpose_output_size},
 };
 use cubecl::{
@@ -28,12 +27,12 @@ use cubek::convolution::components::ConvSetupError;
 /// * `weight` - The weights (filter) applied to each kernel
 /// * `bias` - The bias added to each channel
 /// * `options` - The options to use for the convolution
-pub fn conv_transpose2d_col2im<R: CubeRuntime>(
-    input: CubeTensor<R>,
-    weight: CubeTensor<R>,
-    bias: Option<CubeTensor<R>>,
+pub fn conv_transpose2d_col2im(
+    input: CubeTensor,
+    weight: CubeTensor,
+    bias: Option<CubeTensor>,
     options: ConvTransposeOptions<2>,
-) -> Result<CubeTensor<R>, ConvSetupError> {
+) -> Result<CubeTensor, ConvSetupError> {
     let [input_channels, im_ch_per_group, kernel_h, kernel_w] = weight.meta.shape().dims();
     let [batch_size, _, input_h, input_w] = input.meta.shape().dims();
     let groups = options.groups;
@@ -133,7 +132,7 @@ pub fn conv_transpose2d_col2im<R: CubeRuntime>(
     }
 }
 
-pub(crate) fn index<R: CubeRuntime>(tensor: CubeTensor<R>, i: usize) -> CubeTensor<R> {
+pub(crate) fn index(tensor: CubeTensor, i: usize) -> CubeTensor {
     #[allow(clippy::single_range_in_vec_init)]
     let mut indices = vec![i..i + 1];
     for dim in tensor.meta.shape()[1..].iter() {
@@ -145,11 +144,11 @@ pub(crate) fn index<R: CubeRuntime>(tensor: CubeTensor<R>, i: usize) -> CubeTens
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute<R: CubeRuntime>(
-    input: CubeTensor<R>,
-    weight: CubeTensor<R>,
-    bias: Option<CubeTensor<R>>,
-    image: CubeTensor<R>,
+fn execute(
+    input: CubeTensor,
+    weight: CubeTensor,
+    bias: Option<CubeTensor>,
+    image: CubeTensor,
     options: ConvTransposeOptions<2>,
     kernel_h: usize,
     kernel_w: usize,
@@ -175,10 +174,10 @@ fn execute<R: CubeRuntime>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn col2im<R: CubeRuntime>(
-    columns: CubeTensor<R>,
-    bias: Option<CubeTensor<R>>,
-    out: CubeTensor<R>,
+fn col2im(
+    columns: CubeTensor,
+    bias: Option<CubeTensor>,
+    out: CubeTensor,
     kernel_h: usize,
     kernel_w: usize,
     out_h: usize,
@@ -186,6 +185,10 @@ fn col2im<R: CubeRuntime>(
     options: ConvTransposeOptions<2>,
 ) -> Result<(), LaunchError> {
     let dtype = columns.dtype;
+    let accumulation_dtype = match dtype {
+        DType::F16 | DType::BF16 => DType::F32,
+        _ => dtype,
+    };
 
     let columns = into_contiguous_aligned(columns);
     let bias = bias.map(into_contiguous_aligned);
@@ -218,7 +221,10 @@ fn col2im<R: CubeRuntime>(
                 options.stride[0],
                 options.stride[1],
             ),
-            dtype_to_storage_type(dtype),
+            [
+                dtype_to_storage_type(dtype),
+                dtype_to_storage_type(accumulation_dtype),
+            ],
         )
     };
 
@@ -242,13 +248,13 @@ struct Col2ImArgs {
 }
 
 #[cube(launch_unchecked, address_type = "dynamic")]
-fn col2im_kernel<E: Numeric>(
+fn col2im_kernel<E: Numeric, A: Numeric>(
     columns: &Tensor<E>,
     bias: ComptimeOption<&[E]>,
     mut image: LinearViewMut<'_, E>,
     image_shape: Sequence<FastDivmod<usize>>,
     args: &Col2ImArgs,
-    #[define(E)] _dtype: ElemType,
+    #[define(E, A)] _dtypes: [ElemType; 2],
 ) {
     if ABSOLUTE_POS >= image.shape() {
         terminate!();
@@ -265,7 +271,7 @@ fn col2im_kernel<E: Numeric>(
     let kernel_extent_w = (args.kernel_w - 1) * args.dilation_w + 1;
     let kernel_extent_h = (args.kernel_h - 1) * args.dilation_h + 1;
 
-    let mut val = E::zero();
+    let mut val = A::zero();
 
     let x_col_start = if im_x >= kernel_extent_w {
         (im_x - kernel_extent_w) / args.stride_w + 1
@@ -294,14 +300,16 @@ fn col2im_kernel<E: Numeric>(
                     ch_im * args.kernel_h * args.kernel_w + kernel_y * args.kernel_w + kernel_x;
                 let col_n = batch * args.out_h * args.out_w + col_y * args.out_w + col_x;
                 let col_pos = col_k * columns.stride(0) + col_n * columns.stride(1);
-                val += columns[col_pos];
+                val += A::cast_from(columns[col_pos]);
             }
         }
     }
 
     #[comptime]
     match bias {
-        ComptimeOption::Some(bias) => image.write(ABSOLUTE_POS, val + bias[ch_im]),
-        ComptimeOption::None => image.write(ABSOLUTE_POS, val),
+        ComptimeOption::Some(bias) => {
+            image.write(ABSOLUTE_POS, E::cast_from(val + A::cast_from(bias[ch_im])))
+        }
+        ComptimeOption::None => image.write(ABSOLUTE_POS, E::cast_from(val)),
     }
 }

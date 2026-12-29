@@ -15,7 +15,7 @@ pub fn fused_matmul_add_relu_kernel<F: Float>(
 
     let n_rows = output.shape(output.rank() - 2);
     let n_cols = output.shape(output.rank() - 1);
-    let dim_k = rhs.shape(rhs.rank() - 1);
+    let dim_k = rhs.shape(rhs.rank() - 2);
 
     if row >= n_rows || col >= n_cols {
         terminate!();
@@ -31,7 +31,7 @@ pub fn fused_matmul_add_relu_kernel<F: Float>(
         offset_rhs += offset_output / output.stride(dim) % rhs.shape(dim) * rhs.stride(dim);
     }
 
-    let mut sum = F::new(0.0_f32);
+    let mut sum = F::new(0.0);
     for k in 0..dim_k {
         let lhs_index = row * dim_k + k;
         let rhs_index = k * n_cols + col;
@@ -42,5 +42,5 @@ pub fn fused_matmul_add_relu_kernel<F: Float>(
     let out_index = row * n_cols + col;
     let index = offset_output + out_index;
 
-    output[index] = F::max(sum + bias[index], F::new(0.0_f32));
+    output[index] = F::max(sum + bias[index], F::new(0.0));
 }

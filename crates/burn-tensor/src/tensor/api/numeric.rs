@@ -1,5 +1,7 @@
 use burn_backend::Scalar;
 
+use alloc::vec::Vec;
+
 use crate::alloc::borrow::ToOwned;
 use crate::check::unwrap_dim_index;
 use crate::kind::Numeric;
@@ -21,6 +23,12 @@ where
     ///
     /// * `other` - The tensor to add.
     ///
+    /// # Panics
+    ///
+    /// Panics if the devices differ, the shapes cannot broadcast, or two non-quantized
+    /// operands have different dtypes. A quantized operand paired with a float tensor
+    /// is dequantized to that tensor's dtype.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -35,7 +43,7 @@ where
     /// ```
     #[allow(clippy::should_implement_trait)]
     pub fn add(self, other: Self) -> Self {
-        check!(TensorCheck::binary_ops_ew("Add", &self, &other));
+        check!(TensorCheck::binary_ops_ew_quantized("Add", &self, &other));
         Self::new(K::add(self.primitive, other.primitive))
     }
 
@@ -72,6 +80,12 @@ where
     ///
     /// * `other` - The tensor to subtract.
     ///
+    /// # Panics
+    ///
+    /// Panics if the devices differ, the shapes cannot broadcast, or two non-quantized
+    /// operands have different dtypes. A quantized operand paired with a float tensor
+    /// is dequantized to that tensor's dtype.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -86,7 +100,7 @@ where
     /// ```
     #[allow(clippy::should_implement_trait)]
     pub fn sub(self, other: Self) -> Self {
-        check!(TensorCheck::binary_ops_ew("Sub", &self, &other));
+        check!(TensorCheck::binary_ops_ew_quantized("Sub", &self, &other));
         Self::new(K::sub(self.primitive, other.primitive))
     }
 
@@ -123,6 +137,12 @@ where
     ///
     /// * `other` - The tensor to divide.
     ///
+    /// # Panics
+    ///
+    /// Panics if the devices differ, the shapes cannot broadcast, or two non-quantized
+    /// operands have different dtypes. A quantized operand paired with a float tensor
+    /// is dequantized to that tensor's dtype.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -137,7 +157,7 @@ where
     /// ```
     #[allow(clippy::should_implement_trait)]
     pub fn div(self, other: Self) -> Self {
-        check!(TensorCheck::binary_ops_ew("Div", &self, &other));
+        check!(TensorCheck::binary_ops_ew_quantized("Div", &self, &other));
         Self::new(K::div(self.primitive, other.primitive))
     }
 
@@ -166,16 +186,38 @@ where
         Self::new(K::div_scalar(self.primitive, other))
     }
 
-    /// Applies element wise the remainder operation with a scalar.
+    /// Applies the remainder operation element-wise with another tensor.
     ///
-    /// `y = x2 % x1`
+    /// For integer tensors, this is floor modulo: a nonzero result has the same
+    /// sign as the divisor and a magnitude less than the divisor's magnitude.
+    ///
+    /// # Integer portability
+    ///
+    /// Portable behavior requires a nonzero divisor and excludes signed `MIN % -1`,
+    /// where `MIN` is the minimum value of the operand dtype. For these excluded
+    /// inputs, no particular result or error behavior is guaranteed across backends.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the devices differ, the shapes cannot broadcast, or the dtypes differ
+    /// after dequantizing any quantized operands to the device's default float dtype.
     pub fn remainder(self, other: Self) -> Self {
+        check!(TensorCheck::binary_ops_ew("Remainder", &self, &other));
         Self::new(K::remainder(self.primitive, other.primitive))
     }
 
     /// Applies element wise the remainder operation with a scalar.
     ///
     /// `y = x % s`
+    ///
+    /// For integer tensors, this is floor modulo: a nonzero result has the same
+    /// sign as the divisor and a magnitude less than the divisor's magnitude.
+    ///
+    /// # Integer portability
+    ///
+    /// Portable behavior requires a nonzero divisor and excludes signed `MIN % -1`,
+    /// where `MIN` is the minimum value of the operand dtype. For these excluded
+    /// inputs, no particular result or error behavior is guaranteed across backends.
     ///
     /// # Arguments
     ///
@@ -206,6 +248,12 @@ where
     ///
     /// * `other` - The tensor to multiply.
     ///
+    /// # Panics
+    ///
+    /// Panics if the devices differ, the shapes cannot broadcast, or two non-quantized
+    /// operands have different dtypes. A quantized operand paired with a float tensor
+    /// is dequantized to that tensor's dtype.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -220,7 +268,7 @@ where
     /// ```
     #[allow(clippy::should_implement_trait)]
     pub fn mul(self, other: Self) -> Self {
-        check!(TensorCheck::binary_ops_ew("Mul", &self, &other));
+        check!(TensorCheck::binary_ops_ew_quantized("Mul", &self, &other));
         Self::new(K::mul(self.primitive, other.primitive))
     }
 
@@ -425,7 +473,11 @@ where
     /// // [[27]]
     /// ```
     pub fn sum_dims<I: AsIndex>(self, dims: &[I]) -> Self {
-        dims.iter().fold(self, |tensor, &dim| tensor.sum_dim(dim))
+        let dims: Vec<usize> = dims
+            .iter()
+            .map(|&dim| unwrap_dim_index(dim.try_dim_index(D), "Sum Dims"))
+            .collect();
+        Self::new(K::sum_dims(self.primitive, &dims))
     }
 
     /// Aggregate and squeeze along the given dimensions.
@@ -641,7 +693,7 @@ where
     /// // ]
     /// ```
     pub fn triu(self, diagonal: i64) -> Self {
-        check!(TensorCheck::tri::<{ D }>());
+        check!(TensorCheck::tri(D));
 
         // last two dimensions
         let shape = &self.shape()[D - 2..].to_owned();
@@ -683,7 +735,7 @@ where
     /// // ]
     /// ```
     pub fn tril(self, diagonal: i64) -> Self {
-        check!(TensorCheck::tri::<{ D }>());
+        check!(TensorCheck::tri(D));
 
         // last two dimensions
         let shape = &self.shape()[D - 2..].to_owned();
@@ -694,9 +746,18 @@ where
 
     /// Applies element wise power operation with a integer Tensor
     ///
+    /// For integer tensors, a negative exponent gives `1 / base^|exponent|` truncated toward zero:
+    /// a base of 1 or -1 keeps its value or sign, and any other base, including 0, gives 0.
+    ///
     /// # Arguments
     ///
     /// * `other` - The tensor to apply the power operation with.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the devices differ, the shapes cannot broadcast, or two non-quantized
+    /// operands have different dtypes. A quantized operand paired with a float tensor
+    /// is dequantized to that tensor's dtype.
     ///
     /// # Example
     ///
@@ -711,10 +772,14 @@ where
     /// // [[1, -8, 81], [5, 81, 216]]
     /// ```
     pub fn powi(self, other: Self) -> Self {
+        check!(TensorCheck::binary_ops_ew_quantized("Powi", &self, &other));
         Self::new(K::powi(self.primitive, other.primitive))
     }
 
     /// Applies element wise power operation with a integer scalar
+    ///
+    /// For integer tensors, a negative exponent gives `1 / base^|exponent|` truncated toward zero:
+    /// a base of 1 or -1 keeps its value or sign, and any other base, including 0, gives 0.
     ///
     /// # Arguments
     ///
@@ -811,9 +876,42 @@ where
     /// C = AB
     /// ```
     ///
+    /// The last two dimensions hold the matrices: `[..., M, K] @ [..., K, N]` gives
+    /// `[..., M, N]`. Any dimensions before them are batch dimensions.
+    ///
+    /// # Shapes and broadcasting
+    ///
+    /// - Both tensors must have the same rank `D`, with `D >= 2`. The rank is part of
+    ///   the tensor type, so unlike NumPy or PyTorch, `matmul` does not add missing
+    ///   leading dimensions: use [`unsqueeze`](Tensor::unsqueeze) or
+    ///   [`unsqueeze_dim`](Tensor::unsqueeze_dim) to give both tensors the same rank first.
+    /// - The inner dimensions must match: the last dimension of `self` and the
+    ///   second-to-last dimension of `other`.
+    /// - Along each batch axis, the sizes must match or one must be `1`. A singleton
+    ///   broadcasts to the size of the other operand along that axis.
+    ///
+    /// ```rust
+    /// use burn_tensor::Tensor;
+    ///
+    /// let device = Default::default();
+    ///
+    /// let lhs = Tensor::<4>::ones([2, 1, 2, 3], &device);
+    /// let rhs = Tensor::<3>::ones([4, 3, 5], &device);
+    /// // Unsqueezing gives rhs shape [1, 4, 3, 5], so [2, 1] and [1, 4] broadcast to [2, 4].
+    /// let product = lhs.matmul(rhs.unsqueeze::<4>());
+    /// assert_eq!(product.dims(), [2, 4, 2, 5]);
+    /// ```
+    ///
     /// Shapes of the form `[..., B, 1, K] @ [..., 1, K, N]` are reinterpreted as
     /// `[..., 1, B, K] @ [..., 1, K, N]`, turning a batched vec-mat into a general
     /// matmul, which is often faster.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the rank is lower than 2, the inner dimensions differ, a batch
+    /// dimension is incompatible, or the tensors are on different devices.
+    /// The backend may also reject a dtype combination. For example, Flex requires
+    /// two unquantized floating-point operands to have the same dtype.
     pub fn matmul(self, other: Self) -> Self {
         check!(TensorCheck::matmul(&self, &other));
 

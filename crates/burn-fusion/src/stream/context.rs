@@ -30,9 +30,22 @@ impl<H: Clone> Context<H> {
     /// back. `HandleContainer::fork` clones the id→handle map; actual GPU buffers are
     /// refcounted so only the map itself is duplicated.
     pub fn fork(&self) -> Self {
+        self.with_handles(self.handles.fork())
+    }
+
+    /// [Fork](Self::fork) with only the handles of the tensors this context maps, the only ones
+    /// the work it was built for reaches.
+    pub fn fork_tensors(&self) -> Self {
+        self.with_handles(
+            self.handles
+                .fork_only(self.tensors.values().map(|tensor| &tensor.id)),
+        )
+    }
+
+    fn with_handles(&self, handles: HandleContainer<H>) -> Self {
         Self {
             tensors: self.tensors.clone(),
-            handles: self.handles.fork(),
+            handles,
             scalars: self.scalars.clone(),
             shapes_relative2global: self.shapes_relative2global.clone(),
             ranges: self.ranges.clone(),
@@ -208,7 +221,6 @@ impl RelativeOps for OperationIr {
             OperationIr::Custom(ops) => OperationIr::Custom(ops.to_relative(converter)),
             OperationIr::Init(ops) => OperationIr::Init(ops.to_relative(converter)),
             OperationIr::Drop(tensor) => OperationIr::Drop(tensor.to_relative(converter)),
-            OperationIr::Distributed(ops) => OperationIr::Distributed(ops.to_relative(converter)),
             OperationIr::Activation(ops) => OperationIr::Activation(ops.to_relative(converter)),
         }
     }
@@ -423,6 +435,7 @@ impl RelativeOps for ModuleOperationIr {
                 kernel_size: desc.kernel_size,
                 stride: desc.stride,
                 padding: desc.padding,
+                dilation: desc.dilation,
                 count_include_pad: desc.count_include_pad,
                 ceil_mode: desc.ceil_mode,
                 out: desc.out.to_relative(converter),
@@ -432,6 +445,7 @@ impl RelativeOps for ModuleOperationIr {
                 kernel_size: desc.kernel_size,
                 stride: desc.stride,
                 padding: desc.padding,
+                dilation: desc.dilation,
                 count_include_pad: desc.count_include_pad,
                 ceil_mode: desc.ceil_mode,
                 out: desc.out.to_relative(converter),
@@ -443,6 +457,7 @@ impl RelativeOps for ModuleOperationIr {
                     kernel_size: desc.kernel_size,
                     stride: desc.stride,
                     padding: desc.padding,
+                    dilation: desc.dilation,
                     count_include_pad: desc.count_include_pad,
                     ceil_mode: desc.ceil_mode,
                     out: desc.out.to_relative(converter),
@@ -455,6 +470,30 @@ impl RelativeOps for ModuleOperationIr {
                     kernel_size: desc.kernel_size,
                     stride: desc.stride,
                     padding: desc.padding,
+                    dilation: desc.dilation,
+                    count_include_pad: desc.count_include_pad,
+                    ceil_mode: desc.ceil_mode,
+                    out: desc.out.to_relative(converter),
+                })
+            }
+            ModuleOperationIr::AvgPool3d(desc) => ModuleOperationIr::AvgPool3d(AvgPool3dOpIr {
+                x: desc.x.to_relative(converter),
+                kernel_size: desc.kernel_size,
+                stride: desc.stride,
+                padding: desc.padding,
+                dilation: desc.dilation,
+                count_include_pad: desc.count_include_pad,
+                ceil_mode: desc.ceil_mode,
+                out: desc.out.to_relative(converter),
+            }),
+            ModuleOperationIr::AvgPool3dBackward(desc) => {
+                ModuleOperationIr::AvgPool3dBackward(AvgPool3dBackwardOpIr {
+                    x: desc.x.to_relative(converter),
+                    grad: desc.grad.to_relative(converter),
+                    kernel_size: desc.kernel_size,
+                    stride: desc.stride,
+                    padding: desc.padding,
+                    dilation: desc.dilation,
                     count_include_pad: desc.count_include_pad,
                     ceil_mode: desc.ceil_mode,
                     out: desc.out.to_relative(converter),
@@ -570,6 +609,40 @@ impl RelativeOps for ModuleOperationIr {
                     out: desc.out.to_relative(converter),
                 })
             }
+            ModuleOperationIr::MaxPool3d(desc) => ModuleOperationIr::MaxPool3d(MaxPool3dOpIr {
+                x: desc.x.to_relative(converter),
+                kernel_size: desc.kernel_size,
+                stride: desc.stride,
+                padding: desc.padding,
+                dilation: desc.dilation,
+                ceil_mode: desc.ceil_mode,
+                out: desc.out.to_relative(converter),
+            }),
+            ModuleOperationIr::MaxPool3dWithIndices(desc) => {
+                ModuleOperationIr::MaxPool3dWithIndices(MaxPool3dWithIndicesOpIr {
+                    x: desc.x.to_relative(converter),
+                    kernel_size: desc.kernel_size,
+                    stride: desc.stride,
+                    padding: desc.padding,
+                    dilation: desc.dilation,
+                    ceil_mode: desc.ceil_mode,
+                    out: desc.out.to_relative(converter),
+                    out_indices: desc.out_indices.to_relative(converter),
+                })
+            }
+            ModuleOperationIr::MaxPool3dWithIndicesBackward(desc) => {
+                ModuleOperationIr::MaxPool3dWithIndicesBackward(MaxPool3dWithIndicesBackwardOpIr {
+                    x: desc.x.to_relative(converter),
+                    grad: desc.grad.to_relative(converter),
+                    indices: desc.indices.to_relative(converter),
+                    kernel_size: desc.kernel_size,
+                    stride: desc.stride,
+                    padding: desc.padding,
+                    dilation: desc.dilation,
+                    ceil_mode: desc.ceil_mode,
+                    out: desc.out.to_relative(converter),
+                })
+            }
             ModuleOperationIr::Interpolate(desc) => {
                 ModuleOperationIr::Interpolate(InterpolateOpIr {
                     x: desc.x.to_relative(converter),
@@ -587,29 +660,44 @@ impl RelativeOps for ModuleOperationIr {
                     out: desc.out.to_relative(converter),
                 })
             }
-            ModuleOperationIr::Rfft(desc) => ModuleOperationIr::Rfft(RfftOpIr {
-                signal: desc.signal.to_relative(converter),
-                dim: desc.dim,
-                n: desc.n,
-                out_re: desc.out_re.to_relative(converter),
-                out_im: desc.out_im.to_relative(converter),
-            }),
-            ModuleOperationIr::IRfft(desc) => ModuleOperationIr::IRfft(IRfftOpIr {
-                input_re: desc.input_re.to_relative(converter),
-                input_im: desc.input_im.to_relative(converter),
-                dim: desc.dim,
-                n: desc.n,
-                out_signal: desc.out_signal.to_relative(converter),
-            }),
-            ModuleOperationIr::Attention(desc) => ModuleOperationIr::Attention(AttentionOpIr {
-                query: desc.query.to_relative(converter),
-                key: desc.key.to_relative(converter),
-                value: desc.value.to_relative(converter),
-                mask: desc.mask.as_ref().map(|m| m.to_relative(converter)),
-                attn_bias: desc.attn_bias.as_ref().map(|ab| ab.to_relative(converter)),
-                options: desc.options.clone(),
-                out: desc.out.to_relative(converter),
-            }),
+            ModuleOperationIr::Attention(desc) => {
+                ModuleOperationIr::Attention(Box::new(AttentionOpIr {
+                    query: desc.query.to_relative(converter),
+                    key: desc.key.to_relative(converter),
+                    value: desc.value.to_relative(converter),
+                    mask: desc.mask.as_ref().map(|m| m.to_relative(converter)),
+                    attn_bias: desc.attn_bias.as_ref().map(|ab| ab.to_relative(converter)),
+                    lengths: desc.lengths.as_ref().map(|l| l.to_relative(converter)),
+                    pages: desc.pages.as_ref().map(|p| p.to_relative(converter)),
+                    depth: desc.depth,
+                    options: desc.options.clone(),
+                    out: desc.out.to_relative(converter),
+                }))
+            }
+            ModuleOperationIr::AttentionWithLogsumexp(desc) => {
+                ModuleOperationIr::AttentionWithLogsumexp(AttentionWithLogsumexpOpIr {
+                    query: desc.query.to_relative(converter),
+                    key: desc.key.to_relative(converter),
+                    value: desc.value.to_relative(converter),
+                    options: desc.options.clone(),
+                    out: desc.out.to_relative(converter),
+                    logsumexp: desc.logsumexp.to_relative(converter),
+                })
+            }
+            ModuleOperationIr::AttentionBackward(desc) => {
+                ModuleOperationIr::AttentionBackward(Box::new(AttentionBackwardOpIr {
+                    query: desc.query.to_relative(converter),
+                    key: desc.key.to_relative(converter),
+                    value: desc.value.to_relative(converter),
+                    out: desc.out.to_relative(converter),
+                    logsumexp: desc.logsumexp.to_relative(converter),
+                    out_grad: desc.out_grad.to_relative(converter),
+                    options: desc.options.clone(),
+                    query_grad: desc.query_grad.to_relative(converter),
+                    key_grad: desc.key_grad.to_relative(converter),
+                    value_grad: desc.value_grad.to_relative(converter),
+                }))
+            }
             ModuleOperationIr::CtcLoss(desc) => ModuleOperationIr::CtcLoss(CtcLossOpIr {
                 log_probs: desc.log_probs.to_relative(converter),
                 targets: desc.targets.to_relative(converter),
@@ -718,6 +806,10 @@ impl RelativeOps for FloatOperationIr {
                 input: desc.input.to_relative(converter),
                 out: desc.out.to_relative(converter),
             }),
+            FloatOperationIr::Expm1(desc) => FloatOperationIr::Expm1(UnaryOpIr {
+                input: desc.input.to_relative(converter),
+                out: desc.out.to_relative(converter),
+            }),
             FloatOperationIr::Erf(desc) => FloatOperationIr::Erf(UnaryOpIr {
                 input: desc.input.to_relative(converter),
                 out: desc.out.to_relative(converter),
@@ -728,6 +820,16 @@ impl RelativeOps for FloatOperationIr {
                 out: desc.out.to_relative(converter),
             }),
             FloatOperationIr::Hypot(desc) => FloatOperationIr::Hypot(BinaryOpIr {
+                lhs: desc.lhs.to_relative(converter),
+                rhs: desc.rhs.to_relative(converter),
+                out: desc.out.to_relative(converter),
+            }),
+            FloatOperationIr::Fmod(desc) => FloatOperationIr::Fmod(BinaryOpIr {
+                lhs: desc.lhs.to_relative(converter),
+                rhs: desc.rhs.to_relative(converter),
+                out: desc.out.to_relative(converter),
+            }),
+            FloatOperationIr::FmodScalar(desc) => FloatOperationIr::FmodScalar(ScalarOpIr {
                 lhs: desc.lhs.to_relative(converter),
                 rhs: desc.rhs.to_relative(converter),
                 out: desc.out.to_relative(converter),
@@ -812,6 +914,7 @@ impl RelativeOps for FloatOperationIr {
             FloatOperationIr::Random(desc) => FloatOperationIr::Random(RandomOpIr {
                 out: desc.out.to_relative(converter),
                 distribution: desc.distribution,
+                key: desc.key.to_relative(converter),
             }),
             FloatOperationIr::Recip(desc) => FloatOperationIr::Recip(UnaryOpIr {
                 input: desc.input.to_relative(converter),
@@ -821,11 +924,11 @@ impl RelativeOps for FloatOperationIr {
                 tensor: desc.tensor.to_relative(converter),
                 qparams: QuantizationParametersIr {
                     scales: desc.qparams.scales.to_relative(converter),
-                    global: desc
+                    coarser: desc
                         .qparams
-                        .global
+                        .coarser
                         .as_ref()
-                        .map(|global| global.to_relative(converter)),
+                        .map(|coarser| coarser.to_relative(converter)),
                 },
                 scheme: desc.scheme,
                 out: desc.out.to_relative(converter),
@@ -995,6 +1098,11 @@ impl RelativeOps for BoolOperationIr {
 impl RelativeOps for IntOperationIr {
     fn to_relative(&self, converter: &mut OperationConverter) -> Self {
         match self {
+            IntOperationIr::Arange(desc) => IntOperationIr::Arange(ArangeOpIr {
+                start: desc.start.to_relative(converter),
+                step: desc.step.to_relative(converter),
+                out: desc.out.to_relative(converter),
+            }),
             IntOperationIr::IntoFloat(desc) => IntOperationIr::IntoFloat(CastOpIr {
                 input: desc.input.to_relative(converter),
                 out: desc.out.to_relative(converter),
@@ -1174,6 +1282,11 @@ impl RelativeOps for NumericOperationIr {
                 input: desc.input.to_relative(converter),
                 out: desc.out.to_relative(converter),
             }),
+            NumericOperationIr::SumDims(desc) => NumericOperationIr::SumDims(ReduceDimsOpIr {
+                input: desc.input.to_relative(converter),
+                out: desc.out.to_relative(converter),
+                axes: desc.axes.clone(),
+            }),
             NumericOperationIr::SumDim(desc) => {
                 NumericOperationIr::SumDim(ReduceDimOpIr {
                     input: desc.input.to_relative(converter),
@@ -1326,6 +1439,7 @@ impl RelativeOps for NumericOperationIr {
             NumericOperationIr::IntRandom(desc) => NumericOperationIr::IntRandom(RandomOpIr {
                 out: desc.out.to_relative(converter),
                 distribution: desc.distribution,
+                key: desc.key.to_relative(converter),
             }),
             NumericOperationIr::Powi(desc) => NumericOperationIr::Powi(BinaryOpIr {
                 lhs: desc.lhs.to_relative(converter),
@@ -1395,6 +1509,15 @@ impl RelativeOps for NumericOperationIr {
                 dim: desc.dim,
                 descending: desc.descending,
                 out: desc.out.to_relative(converter),
+            }),
+            NumericOperationIr::Pad(desc) => NumericOperationIr::Pad(PadOpIr {
+                input: desc.input.to_relative(converter),
+                out: desc.out.to_relative(converter),
+                padding: desc.padding.clone(),
+                mode: match desc.mode {
+                    PadModeIr::Constant(value) => PadModeIr::Constant(value.to_relative(converter)),
+                    mode => mode,
+                },
             }),
         }
     }
@@ -1629,22 +1752,6 @@ impl RelativeOps for TensorIr {
     }
 }
 
-impl RelativeOps for DistributedOperationIr {
-    fn to_relative(&self, converter: &mut OperationConverter) -> Self {
-        match self {
-            DistributedOperationIr::AllReduce(desc) => {
-                DistributedOperationIr::AllReduce(AllReduceOpIr {
-                    tensor: desc.tensor.to_relative(converter),
-                    out: desc.out.to_relative(converter),
-                    op: desc.op,
-                    device_ids: desc.device_ids.clone(),
-                })
-            }
-            DistributedOperationIr::SyncCollective => DistributedOperationIr::SyncCollective,
-        }
-    }
-}
-
 impl RelativeOps for TensorId {
     fn to_relative(&self, converter: &mut OperationConverter) -> Self {
         if let Some(value) = converter.tensors_global2relative.get(self) {
@@ -1723,6 +1830,37 @@ mod tests {
 
         // But the original does NOT — isolation is the point of `fork()`.
         assert!(original.handles.get_handle_ref(&output_id).is_none());
+    }
+
+    #[test]
+    fn fork_tensors_keeps_the_handles_of_the_global_ids_it_maps() {
+        let mut original = make_test_context();
+        let relative = TensorId::new(0);
+        let global = TensorId::new(42);
+        original.tensors.insert(
+            relative,
+            TensorIr {
+                id: global,
+                shape: Shape::new([4, 4]),
+                status: TensorStatus::ReadOnly,
+                dtype: DType::F32,
+            },
+        );
+        original
+            .handles
+            .register_handle(relative, "relative_handle".to_string());
+        original
+            .handles
+            .register_handle(global, "global_handle".to_string());
+        original
+            .handles
+            .register_handle(TensorId::new(7), "unmapped_handle".to_string());
+
+        let fork = original.fork_tensors();
+
+        assert!(fork.handles.get_handle_ref(&global).is_some());
+        assert!(fork.handles.get_handle_ref(&relative).is_none());
+        assert!(fork.handles.get_handle_ref(&TensorId::new(7)).is_none());
     }
 
     #[test]
@@ -1833,6 +1971,105 @@ mod tests_ir {
         assert_eq!(
             converter.scalars.get(&ScalarId { value: 0 }),
             Some(&ScalarIr::Bool(true))
+        );
+    }
+
+    #[test]
+    fn arange_reuses_the_relative_graph_with_new_scalar_bindings() {
+        let relative = |range: core::ops::Range<i64>, step: usize| {
+            let start = range.start;
+            let desc = ArangeOpIr::create(
+                burn_std::IntRange::new(range, step),
+                burn_backend::IntDType::I32,
+                || TensorId::new(10),
+            );
+            let mut converter = OperationConverter::default();
+            let relative = IntOperationIr::Arange(desc).to_relative(&mut converter);
+            let IntOperationIr::Arange(desc) = &relative else {
+                unreachable!()
+            };
+            for (placeholder, value) in [
+                (desc.start, ScalarIr::Int(start)),
+                (desc.step, ScalarIr::UInt(step as u64)),
+            ] {
+                let ScalarIr::UInt(id) = placeholder else {
+                    panic!("expected a scalar binding")
+                };
+                assert_eq!(converter.scalars[&ScalarId { value: id }], value);
+            }
+            relative
+        };
+        assert_eq!(relative(1..8, 3), relative(2..11, 4));
+    }
+
+    #[test]
+    fn random_keys_are_per_invocation_bindings() {
+        let relative = |seed| {
+            let mut converter = OperationConverter::default();
+            let float = OperationIr::Float(
+                DType::F32,
+                FloatOperationIr::Random(RandomOpIr::create(
+                    [4, 6].into(),
+                    DType::F32,
+                    burn_backend::Distribution::Default,
+                    burn_backend::RandomKey::new(seed),
+                    || TensorId::new(10),
+                )),
+            )
+            .to_relative(&mut converter);
+            let int = OperationIr::NumericInt(
+                DType::I32,
+                NumericOperationIr::IntRandom(RandomOpIr::create(
+                    [4, 6].into(),
+                    DType::I32,
+                    burn_backend::Distribution::Default,
+                    burn_backend::RandomKey::new(seed + 1),
+                    || TensorId::new(11),
+                )),
+            )
+            .to_relative(&mut converter);
+            assert_eq!(
+                converter.scalars[&ScalarId { value: 0 }],
+                ScalarIr::UInt(seed)
+            );
+            assert_eq!(
+                converter.scalars[&ScalarId { value: 1 }],
+                ScalarIr::UInt(seed + 1)
+            );
+            assert!(
+                matches!(&float, OperationIr::Float(_, FloatOperationIr::Random(desc))
+                if desc.key == ScalarIr::UInt(0))
+            );
+            assert!(
+                matches!(&int, OperationIr::NumericInt(_, NumericOperationIr::IntRandom(desc))
+                if desc.key == ScalarIr::UInt(1))
+            );
+            [float, int]
+        };
+        // Fresh draws must reuse the graph structure without reusing its original keys.
+        assert_eq!(relative(7), relative(19));
+    }
+
+    #[test]
+    fn pad_constant_to_relative_tracks_scalar() {
+        let input = TensorIr::uninit(TensorId::new(10), Shape::new([2, 3]), DType::F32);
+        let desc = PadOpIr::create(
+            input,
+            vec![(1, 0), (0, 2)],
+            PadModeIr::Constant(ScalarIr::Float(4.5)),
+            || TensorId::new(11),
+        );
+        let mut converter = OperationConverter::default();
+
+        let relative = NumericOperationIr::Pad(desc).to_relative(&mut converter);
+
+        let NumericOperationIr::Pad(desc) = relative else {
+            panic!("expected pad operation");
+        };
+        assert_eq!(desc.mode, PadModeIr::Constant(ScalarIr::UInt(0)));
+        assert_eq!(
+            converter.scalars.get(&ScalarId { value: 0 }),
+            Some(&ScalarIr::Float(4.5))
         );
     }
 }

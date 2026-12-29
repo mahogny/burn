@@ -4,6 +4,9 @@ Saving your trained machine learning model is quite easy. As mentioned in the
 [Record](./building-blocks/record.md) section, a module's parameters are captured in a
 `ModuleRecord` and serialized to the [burnpack](./building-blocks/record.md) format (`.bpk`).
 
+For checkpoints saved before Burn 0.22, see
+[Migrating checkpoints](https://github.com/tracel-ai/burn/blob/release/0.22/burn-book/src/migrating-to-0.22.md#migrating-checkpoints).
+
 ```rust, ignore
 use burn::store::ModuleRecord;
 
@@ -14,8 +17,10 @@ model
     .expect("Should be able to save the model");
 ```
 
-Note that the `.bpk` file extension is appended automatically when the path has none, so only the
-file path and base name need to be provided.
+`model.save_file(path)` is shorthand for `model.into_record().save(path)`. Both write `model.bpk`
+when given `"model"`. `ModuleRecord::load("model")` falls back to `model.bpk` only when the `model`
+path is absent. Pass `"model.bpk"` to load that checkpoint directly. Both saving and loading use
+a path with an explicit extension as given.
 
 Now that you have a trained model saved to your disk, you can just as easily load it back.
 
@@ -27,6 +32,11 @@ let record = ModuleRecord::load(model_path)
 // Apply the loaded weights to a model.
 model = model.load_record(record);
 ```
+
+Parameter names are relative to the module you save. For the [`Head` enum](./building-blocks/module.md),
+saving `Head::Small(linear)` records `Small.weight`, while saving `linear` directly records `weight`.
+Load the first checkpoint into a `Head::Small` value and the second into a `Linear`. Loading the
+wrapped checkpoint directly into a `Linear` reports `weight` as missing.
 
 The record is backend-independent: weights saved with one backend can be loaded on another. If you
 need to convert precision, call `model.cast(dtype)` before taking the record, or use
@@ -65,9 +75,8 @@ let record = ModuleRecord::load(model_path)
 let model = Model::init(&device).load_record(record);
 ```
 
-For partial loading (only some parameters present in the record), use
-`record.allow_partial(true)` before applying it, or `model.try_load_record(record)` for fallible
-loading.
+For partial loading (only some parameters present in the record), use `record.allow_partial(true)`
+before applying it, or `model.try_load_record(record)` for fallible loading.
 
 ## Model Weight Store
 
@@ -126,7 +135,7 @@ model.load_from(&mut store)?;
 
 #### Exporting from PyTorch
 
-Save only the model weights (state_dict), not the entire model:
+Save the model weights (state_dict):
 
 ```python
 import torch
@@ -142,9 +151,15 @@ class Net(nn.Module):
         return self.conv2(self.conv1(x))
 
 model = Net()
-torch.save(model.state_dict(), "model.pt")  # Correct: save state_dict
-# torch.save(model, "model.pt")             # Wrong: saves entire model
+torch.save(model.state_dict(), "model.pt")
 ```
+
+A file saved with `torch.save(model)` (the whole module rather than its `state_dict()`) loads
+too: its parameters and buffers are read under the names `state_dict()` gives them, so the
+tensor names are the same either way. Non-persistent buffers and tensors assigned as plain
+attributes are not part of it, exactly as `state_dict()` leaves them out. A module that
+customizes its state dict (`get_extra_state()`, state dict hooks) is read from its stored
+parameters and buffers only, so entries those would add are absent.
 
 #### Accessing Nested State Dicts
 
@@ -155,6 +170,13 @@ let mut store = PytorchStore::from_file("checkpoint.pt")
     .with_top_level_key("state_dict");
 model.load_from(&mut store)?;
 ```
+
+#### Reading Checkpoints Without Burn
+
+The parser behind `PytorchStore` is its own crate,
+[`pytorch-reader`](https://crates.io/crates/pytorch-reader), with no dependency on Burn. Use it
+directly for tools that only need to list or convert a checkpoint's tensors. It is re-exported as
+`burn_store::pytorch_reader`.
 
 ### Loading from SafeTensors
 
@@ -202,8 +224,8 @@ model.save_into(&mut store)?;
 
 The `load_from` method returns detailed information about the loading process.
 
-> **Note:** Inspecting `result.missing`, `result.errors`, etc. requires the store to be configured with
-> [`.allow_partial(true)`](#partial-loading). Without it, a missing tensor causes a hard `Err`
+> **Note:** Inspecting `result.missing`, `result.errors`, etc. requires the store to be configured
+> with [`.allow_partial(true)`](#partial-loading). Without it, a missing tensor causes a hard `Err`
 > before you ever receive an `ApplyResult`.
 
 ```rust, ignore
@@ -326,9 +348,25 @@ let mut store = PytorchStore::from_file("model.pt")
     .map_indices_contiguous(false);
 ```
 
+Some lists mirror their indices on the Burn side, for example a `Vec` whose odd entries are
+parameter-free flips, while other lists in the same file still have gaps to collapse. Exclude
+those prefixes instead of turning the mapping off:
+
+```rust, ignore
+// flows.{0,2,4} stay as-is, fc.{0,2} still become fc.{0,1}
+let mut store = PytorchStore::from_file("model.pt")
+    .map_indices_contiguous_except(r"^model_g\.flow\.flows$");
+```
+
+The regex is matched against the path up to the numeric segment (`model_g.flow.flows`, not the
+full tensor name), so anchor it to keep exactly one list; a nested list such as
+`model_g.flow.flows.2.enc.in_layers` is matched separately.
+
 #### Zero-Copy Loading
 
-For embedded models or large files, use zero-copy loading to avoid memory copies:
+For embedded models, `from_static` slices tensor data straight out of the binary without copying.
+File loads are lazy: only the header is read up front, and each tensor is read from disk when it is
+accessed.
 
 ```rust, ignore
 // Embedded model (compile-time)
@@ -336,9 +374,8 @@ static MODEL_DATA: &[u8] = include_bytes!("model.bpk");
 let mut store = BurnpackStore::from_static(MODEL_DATA);
 model.load_from(&mut store)?;
 
-// Large file (memory-mapped)
-let mut store = BurnpackStore::from_file("large_model.bpk")
-    .zero_copy(true);
+// Large file (tensors read on access)
+let mut store = BurnpackStore::from_file("large_model.bpk");
 model.load_from(&mut store)?;
 ```
 
@@ -358,11 +395,11 @@ model.save_into(&mut store)?;
 This applies to file saves. `BurnpackStore::from_bytes` has to build the whole container in memory
 by definition, so prefer a file path for large models.
 
-File saves through `BurnpackStore` are also all-or-nothing: because parameters are read back
-mid-write, the container is written beside the destination and renamed into place once complete,
-so a save that fails, panics, or has its process killed leaves any existing file untouched rather
-than replacing it with a truncated one. Surviving power loss is a stronger guarantee and holds on
-Unix only; see `Writer::write_to_file_atomic` for the details.
+Burnpack file saves are also all-or-nothing: the container is written beside the destination and
+renamed into place once complete, so a save that fails (a parameter readback erroring mid-write, a
+full disk), panics, or has its process killed leaves any existing file untouched rather than
+replacing it with a truncated one. Surviving power loss is a stronger guarantee and holds on Unix
+only; see `Writer::write_to_file` for the details.
 
 #### Half-Precision Storage
 
@@ -398,6 +435,56 @@ let adapter = HalfPrecisionAdapter::new()
     .with_module("CustomLayer");
 ```
 
+#### Quantized SafeTensors Checkpoints
+
+A checkpoint quantized to a block format, such as FP8 codes with one scale per block, stores each
+weight as two entries linked only by their names: `layer.weight` (`F8_E4M3`) beside `layer.scale`
+(`F8_E8M0`). Burn's `SafetensorsStore` has no way to know these groupings, until a `TensorGrouping` says which entries form one quantized tensor. The store reads each group as one `QFloat` tensor
+that keeps the file's exact bytes:
+
+```rust, ignore
+use burn::tensor::quantization::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+use burn_store::{
+    QuantizedGroup, SafetensorsDtype, SafetensorsEntry, SafetensorsStore, SafetensorsStoreError,
+    TensorGrouping,
+};
+
+/// Each FP8 `<p>.weight` read with its `<p>.scale`, one `ue8m0` scale per 32×32 block.
+struct WeightWithScale;
+
+impl TensorGrouping for WeightWithScale {
+    fn group(
+        &self,
+        entries: &[SafetensorsEntry],
+    ) -> Result<Vec<QuantizedGroup>, SafetensorsStoreError> {
+        let scheme = QuantScheme::default()
+            .with_value(QuantValue::E4M3)
+            .with_store(QuantStore::Native)
+            .with_levels([BlockScale::per_block([32, 32], ScaleDtype::UE8M0)]);
+        Ok(entries
+            .iter()
+            .filter(|entry| entry.dtype == SafetensorsDtype::F8_E4M3)
+            .filter_map(|entry| {
+                let prefix = entry.name.strip_suffix(".weight")?;
+                Some(QuantizedGroup {
+                    name: entry.name.clone(),
+                    codes: entry.name.clone(),
+                    scales: format!("{prefix}.scale"),
+                    coarser_scales: None,
+                    scheme,
+                    shape: entry.shape.clone(),
+                })
+            })
+            .collect())
+    }
+}
+
+let mut store = SafetensorsStore::from_file("model.safetensors").with_grouping(WeightWithScale);
+model.load_from(&mut store)?;
+```
+
+The default grouping, `NoGrouping`, groups nothing.
+
 #### Direct Tensor Access
 
 Inspect tensors without loading into a model:
@@ -411,8 +498,11 @@ let mut store = PytorchStore::from_file("model.pt");
 let names = store.keys()?;
 
 // Get specific tensor
-if let Some(snapshot) = store.get_snapshot("encoder.layer0.weight")? {
-    println!("Shape: {:?}, DType: {:?}", snapshot.shape, snapshot.dtype);
+if let Some(tensor) = store.get_tensor("encoder.layer0.weight")? {
+    println!("Shape: {:?}, DType: {:?}", tensor.shape(), tensor.dtype());
+
+    // Reads the tensor's data from the file
+    let data = tensor.to_data()?;
 }
 ```
 
@@ -437,42 +527,40 @@ model2.apply(snapshots, Some(filter), None, false);
 
 #### Builder Methods
 
-| Category      | Method                         | Description                  |
-| ------------- | ------------------------------ | ---------------------------- |
-| **Filtering** | `with_regex(pattern)`          | Filter by regex pattern      |
-|               | `with_full_path(path)`         | Include specific tensor      |
-|               | `with_predicate(fn)`           | Custom filter logic          |
-| **Remapping** | `with_key_remapping(from, to)` | Regex-based renaming         |
-|               | `remap(KeyRemapper)`           | Complex remapping rules      |
-| **Adapters**  | `with_from_adapter(adapter)`   | Loading transformations      |
-|               | `with_to_adapter(adapter)`     | Saving transformations       |
-|               | `HalfPrecisionAdapter::new()`  | F32/F16 mixed-precision      |
-| **Config**    | `allow_partial(bool)`          | Continue on missing tensors  |
-|               | `with_top_level_key(key)`      | Access nested dict (PyTorch) |
-|               | `skip_enum_variants(bool)`     | Skip enum variants in paths  |
-|               | `map_indices_contiguous(bool)` | Remap non-contiguous indices |
-|               | `metadata(key, value)`         | Add custom metadata          |
-|               | `zero_copy(bool)`              | Enable zero-copy loading     |
+| Category      | Method                                 | Description                          |
+| ------------- | -------------------------------------- | ------------------------------------ |
+| **Filtering** | `with_regex(pattern)`                  | Filter by regex pattern              |
+|               | `with_full_path(path)`                 | Include specific tensor              |
+|               | `with_predicate(fn)`                   | Custom filter logic                  |
+| **Remapping** | `with_key_remapping(from, to)`         | Regex-based renaming                 |
+|               | `remap(KeyRemapper)`                   | Complex remapping rules              |
+| **Adapters**  | `with_from_adapter(adapter)`           | Loading transformations              |
+|               | `with_to_adapter(adapter)`             | Saving transformations               |
+|               | `HalfPrecisionAdapter::new()`          | F32/F16 mixed-precision              |
+| **Grouping**  | `with_grouping(grouping)`              | Read split quantized entries         |
+| **Config**    | `allow_partial(bool)`                  | Continue on missing tensors          |
+|               | `with_top_level_key(key)`              | Access nested dict (PyTorch)         |
+|               | `skip_enum_variants(bool)`             | Skip enum variants in paths          |
+|               | `map_indices_contiguous(bool)`         | Remap non-contiguous indices         |
+|               | `map_indices_contiguous_except(regex)` | Keep indices under matching prefixes |
+|               | `metadata(key, value)`                 | Add custom metadata                  |
 
 #### Direct Access Methods
 
-| Method                | Description                      |
-| --------------------- | -------------------------------- |
-| `keys()`              | Get ordered list of tensor names |
-| `get_all_snapshots()` | Get all tensors as BTreeMap      |
-| `get_snapshot(name)`  | Get specific tensor by name      |
+| Method              | Description                      |
+| ------------------- | -------------------------------- |
+| `keys()`            | Get ordered list of tensor names |
+| `get_all_tensors()` | Get all tensors as BTreeMap      |
+| `get_tensor(name)`  | Get specific tensor by name      |
 
 ### Troubleshooting
 
 #### Common Issues
 
-1. **"Missing source values" error**: You saved the entire PyTorch model instead of the state_dict.
-   Re-export with `torch.save(model.state_dict(), "model.pt")`.
-
-2. **Shape mismatch**: Your Burn model doesn't match the source architecture. Verify layer
+1. **Shape mismatch**: Your Burn model doesn't match the source architecture. Verify layer
    configurations (channels, kernel sizes, bias settings).
 
-3. **Key not found**: Parameter names don't match. Use `with_key_remapping()` or inspect keys:
+2. **Key not found**: Parameter names don't match. Use `with_key_remapping()` or inspect keys:
 
    ```rust, ignore
    let store = PytorchStore::from_file("model.pt");
@@ -486,5 +574,5 @@ Use [Netron](https://github.com/lutzroeder/netron) to visualize `.pt` and `.safe
 For Burnpack files:
 
 ```bash
-cargo run --example burnpack_inspect model.bpk
+cargo run -p burn-store --example burnpack_inspect -- model.bpk
 ```

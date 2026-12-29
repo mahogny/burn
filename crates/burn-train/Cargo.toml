@@ -3,10 +3,10 @@ authors = ["nathanielsimard <nathaniel.simard.42@gmail.com>"]
 categories = ["science"]
 description = "Training crate for the Burn framework"
 edition.workspace = true
-keywords = ["deep-learning", "machine-learning", "tensor", "pytorch", "ndarray"]
+keywords = ["deep-learning", "machine-learning", "tensor", "pytorch"]
 license.workspace = true
 name = "burn-train"
-readme.workspace = true
+readme = "README.md"
 repository = "https://github.com/tracel-ai/burn/tree/main/crates/burn-train"
 documentation = "https://docs.rs/burn-train"
 version.workspace = true
@@ -15,11 +15,9 @@ version.workspace = true
 workspace = true
 
 [features]
-default = ["sys-metrics", "tui", "rl"]
-doc = ["default"]
-vision = ["burn-nn", "burn-store/pytorch", "burn-std/network", "dirs"]
-tracing = ["burn-core/tracing", "burn-optim/tracing"]
-
+default = ["sys-metrics", "tui"]
+doc = ["default", "rl"]
+vision = ["burn-nn", "burn-linalg", "burn-store/pytorch", "burn-std/network", "dirs"]
 
 sys-metrics = ["nvml-wrapper", "sysinfo", "systemstat"]
 tui = ["ratatui", "unicode-width"]
@@ -29,19 +27,20 @@ rl = ["burn-rl"]
 burn-core = { workspace = true, features = [
     "dataset",
     "std",
-    "flex",    # RL loop
+    "flex",    # MCC accumulates its counts on the CPU
 ] }
 burn-optim = { workspace = true, features = ["std"] }
 burn-rl = { workspace = true, optional = true }
 burn-nn = { workspace = true, optional = true, features = ["std"] }
+burn-linalg = { workspace = true, optional = true, features = ["std"] }
 burn-store = { workspace = true, optional = true, features = ["std"] }
 burn-std = { workspace = true, default-features = false, features = ["std"] }
 dirs = { workspace = true, optional = true }
 
 log = { workspace = true }
 tracing-subscriber = { workspace = true }
-tracing-appender = { workspace = true }
 tracing-core = { workspace = true }
+tracing-log = { workspace = true }
 
 # System Metrics
 nvml-wrapper = { workspace = true, optional = true }
@@ -59,12 +58,12 @@ unicode-width = { workspace = true, optional = true }
 derive-new = { workspace = true }
 serde = { workspace = true, features = ["std", "derive"] }
 async-channel = { workspace = true }
-burn-flex = { workspace = true, features = ["default"] }
-rstest.workspace = true
 thiserror.workspace = true
 rand.workspace = true
 
 [dev-dependencies]
+burn-flex = { workspace = true, features = ["default"] }
+rstest.workspace = true
 tempfile.workspace = true
 
 [package.metadata.docs.rs]

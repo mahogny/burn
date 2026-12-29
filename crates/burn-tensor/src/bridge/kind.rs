@@ -1,5 +1,5 @@
 use alloc::vec::Vec;
-use burn_backend::{TensorMetadata, TensorPrimitive, get_device_settings};
+use burn_backend::{TensorMetadata, TensorPrimitive, get_or_init_device_settings};
 use burn_dispatch::{Dispatch, DispatchTensor};
 use burn_std::DeviceSettings;
 
@@ -318,6 +318,16 @@ impl BridgeTensor {
         }
     }
 
+    #[cfg(any(feature = "autodiff", feature = "shard"))]
+    pub(crate) fn from_parts(kind: BridgeKind, tensor: DispatchTensor) -> Self {
+        match kind {
+            BridgeKind::Bool => Self::bool(tensor),
+            BridgeKind::Int => Self::int(tensor),
+            BridgeKind::Float => Self::float(tensor),
+            BridgeKind::QFloat => Self::qfloat(tensor),
+        }
+    }
+
     #[cfg(feature = "autodiff")]
     pub(crate) fn as_float(&self) -> &DispatchTensor {
         match self.as_variant() {
@@ -336,8 +346,28 @@ impl BridgeTensor {
         }
     }
 
+    pub(crate) fn floats(tensors: Vec<DispatchTensor>) -> Vec<Self> {
+        tensors.into_iter().map(Self::float).collect()
+    }
+
+    pub(crate) fn ints(tensors: Vec<DispatchTensor>) -> Vec<Self> {
+        tensors.into_iter().map(Self::int).collect()
+    }
+
+    pub(crate) fn bools(tensors: Vec<DispatchTensor>) -> Vec<Self> {
+        tensors.into_iter().map(Self::bool).collect()
+    }
+
     pub(crate) fn into_dispatch_vec(tensors: Vec<Self>) -> Vec<DispatchTensor> {
         tensors.into_iter().map(Into::into).collect()
+    }
+
+    /// Dequantizes packed or native quantized floats and leaves all other tensors unchanged.
+    pub(crate) fn dequantize(self) -> Self {
+        if self.is_qfloat() {
+            return Self::float(self.into_float());
+        }
+        self
     }
 
     pub(crate) fn into_float(self) -> DispatchTensor {
@@ -359,7 +389,7 @@ impl BridgeTensor {
             BridgeTensorVariant::QFloat(tensor) => tensor.device(),
         };
 
-        get_device_settings::<Dispatch>(&device)
+        get_or_init_device_settings::<Dispatch>(&device)
     }
 }
 

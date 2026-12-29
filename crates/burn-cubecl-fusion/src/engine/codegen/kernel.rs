@@ -1,14 +1,13 @@
 use crate::engine::codegen::{DynElem, DynSize};
 
 use super::{io::*, ir::*};
+use burn_std::quantization::inner_level;
 use burn_std::quantization::{QuantScheme, QuantStore, QuantValue};
 use cubecl::{
     ir::{ElemType, FloatKind, UIntKind},
     prelude::*,
 };
-use cubek::quantization::{
-    dequantize::dequantize_symmetric_packed_value_at, scale::Scales, scheme::QuantMode,
-};
+use cubek::quantization::{dequantize::dequantize_symmetric_packed_value_at, scale::Scales};
 
 #[cube]
 /// Fuse element-wise operations at the given write position.
@@ -115,7 +114,7 @@ pub fn init_locals(
     let mut ref_shape = Array::new(config.rank);
     let mut ref_strides = Array::new(config.rank);
 
-    let locals = match config.ref_layout.clone() {
+    match config.ref_layout.clone() {
         RefLayout::Concrete(arg) => match comptime![arg] {
             FuseArg::Input(index, ..) => {
                 let layout = inputs.tensors.index(index);
@@ -128,12 +127,6 @@ pub fn init_locals(
                     ref_shape[i] = shape;
                     ref_strides[i] = normalize_reference_stride(shape, stride);
                 }
-
-                LocalArgs::new(
-                    ref_shape.as_slice(),
-                    ref_strides.as_slice(),
-                    layout.tensor.vector_size(),
-                )
             }
             FuseArg::Output(index, ..) => {
                 let layout = outputs.tensors.index(index);
@@ -146,12 +139,6 @@ pub fn init_locals(
                     ref_shape[i] = shape;
                     ref_strides[i] = normalize_reference_stride(shape, stride);
                 }
-
-                LocalArgs::new(
-                    ref_shape.as_slice(),
-                    ref_strides.as_slice(),
-                    layout.tensor.vector_size(),
-                )
             }
             _ => comptime![panic!("Invalid concrete ref layout.")],
         },
@@ -177,17 +164,8 @@ pub fn init_locals(
 
                     stride_curr *= ref_shape[comptime![reverse]];
                 }
-
-                LocalArgs::new(
-                    ref_shape.as_slice(),
-                    ref_strides.as_slice(),
-                    layout.tensor.vector_size(),
-                )
             }
-            VirtualLayout::Reshaped {
-                reshape_pos,
-                vector_size,
-            } => {
+            VirtualLayout::Reshaped { reshape_pos } => {
                 let mut stride_curr = 1;
                 let start = reshape_pos * config.rank;
 
@@ -203,8 +181,6 @@ pub fn init_locals(
 
                     stride_curr *= ref_shape[comptime![reverse]];
                 }
-
-                LocalArgs::new(ref_shape.as_slice(), ref_strides.as_slice(), vector_size)
             }
             VirtualLayout::Runtime { pos } => {
                 let start_shape = (pos * 2) * config.rank;
@@ -220,10 +196,8 @@ pub fn init_locals(
                     ref_shape[i] = shape;
                     ref_strides[i] = normalize_reference_stride(shape, stride);
                 }
-
-                LocalArgs::new(ref_shape.as_slice(), ref_strides.as_slice(), config.width)
             }
-            VirtualLayout::Shape(original, vector_size) => {
+            VirtualLayout::Shape(original) => {
                 let layout = match original.clone() {
                     FuseArg::Input(pos, ..) => inputs.tensors.index(pos),
                     FuseArg::Output(pos, ..) => outputs.tensors.index(pos),
@@ -242,11 +216,12 @@ pub fn init_locals(
 
                     stride_curr *= ref_shape[comptime![reverse]];
                 }
-
-                LocalArgs::new(ref_shape.as_slice(), ref_strides.as_slice(), vector_size)
             }
         },
-    };
+    }
+
+    // Positions count units of the block width, whatever vector size the reference is launched with.
+    let locals = LocalArgs::new(ref_shape.as_slice(), ref_strides.as_slice(), config.width);
     comment!("Init locals end");
     locals
 }
@@ -260,6 +235,7 @@ fn fuse(
     pos: usize,
     #[comptime] config: &FuseBlockConfig,
 ) {
+    let mut concat_pos = comptime![config.concat_args_offset];
     #[unroll]
     for index in 0..config.ops.len() {
         let op = config.ops[index].clone();
@@ -272,12 +248,20 @@ fn fuse(
             FuseOp::Sub(op) => sub::<E, N>(inputs, outputs, locals, pos, op, config),
             FuseOp::Mul(op) => mul::<E, N>(inputs, outputs, locals, pos, op, config),
             FuseOp::Powf(op) => powf::<E, N>(inputs, outputs, locals, pos, op, config),
+            FuseOp::Powi(op) => powi::<E, N>(inputs, outputs, locals, pos, op, config),
             FuseOp::Erf(op) => erf::<E, N>(inputs, outputs, locals, pos, op, config),
             FuseOp::Sqrt(op) => sqrt::<E, N>(inputs, outputs, locals, pos, op, config),
+            FuseOp::IsNan(op) => is_nan::<E, N>(inputs, outputs, locals, pos, op, config),
+            FuseOp::BoolOr(op) => bool_or::<N>(inputs, outputs, locals, pos, op, config),
+            FuseOp::Sign(op) => sign::<E, N>(inputs, outputs, locals, pos, op, config),
             FuseOp::Abs(op) => abs::<E, N>(inputs, outputs, locals, pos, op, config),
             FuseOp::Log(op) => log::<E, N>(inputs, outputs, locals, pos, op, config),
             FuseOp::Log1p(op) => log1p::<E, N>(inputs, outputs, locals, pos, op, config),
+            FuseOp::Expm1(op) => expm1::<E, N>(inputs, outputs, locals, pos, op, config),
             FuseOp::Recip(op) => recip::<E, N>(inputs, outputs, locals, pos, op, config),
+            FuseOp::Arange { start, step, out } => {
+                arange::<E, N>(inputs, outputs, locals, pos, start, step, out, config)
+            }
             FuseOp::Assign(op) => assign::<E, N>(inputs, outputs, locals, pos, op, config),
             FuseOp::Exp(op) => exp::<E, N>(inputs, outputs, locals, pos, op, config),
             FuseOp::Cos(op) => cos::<E, N>(inputs, outputs, locals, pos, op, config),
@@ -328,7 +312,20 @@ fn fuse(
                 inputs: tensors,
                 output,
                 dim,
-            } => concat::<E, N>(inputs, outputs, locals, pos, dim, tensors, output, config),
+            } => {
+                concat::<E, N>(
+                    inputs,
+                    outputs,
+                    locals,
+                    pos,
+                    dim,
+                    tensors,
+                    output,
+                    config,
+                    inputs.concats.index(concat_pos),
+                );
+                comptime![concat_pos += 1];
+            }
             FuseOp::Dequantize {
                 values,
                 params,
@@ -346,6 +343,7 @@ fn fuse(
                 config,
             ),
             FuseOp::Rem(op) => rem::<E, N>(inputs, outputs, locals, pos, op, config),
+            FuseOp::Fmod(op) => fmod::<E, N>(inputs, outputs, locals, pos, op, config),
             FuseOp::Clamp {
                 input,
                 min,
@@ -469,9 +467,31 @@ macro_rules! unary_func {
             let input = read::<C, N>(inputs, &*outputs, &*locals, write_pos, op.input, config);
             let result = $func(input);
 
-            write::<C, N>(inputs, outputs, locals, write_pos, result, op.out, config);
+            write::<_, N>(inputs, outputs, locals, write_pos, result, op.out, config);
         }
     };
+}
+
+#[cube]
+fn bool_or<N: Size>(
+    inputs: &GlobalArgs,
+    outputs: &mut GlobalArgs,
+    locals: &mut LocalArgs,
+    write_pos: usize,
+    #[comptime] op: BinaryFuseArgs,
+    #[comptime] config: &FuseBlockConfig,
+) {
+    let lhs = read::<bool, N>(inputs, &*outputs, &*locals, write_pos, op.lhs, config);
+    let rhs = read::<bool, N>(inputs, &*outputs, &*locals, write_pos, op.rhs, config);
+    write::<bool, N>(
+        inputs,
+        outputs,
+        locals,
+        write_pos,
+        lhs.or(rhs),
+        op.out,
+        config,
+    );
 }
 
 #[cube]
@@ -486,6 +506,33 @@ fn assign<C: Scalar, N: Size>(
     let input = read::<C, N>(inputs, &*outputs, &*locals, write_pos, op.input, config);
 
     write::<C, N>(inputs, outputs, locals, write_pos, input, op.out, config);
+}
+
+#[cube]
+fn arange<C: Int, N: Size>(
+    inputs: &GlobalArgs,
+    outputs: &mut GlobalArgs,
+    locals: &mut LocalArgs,
+    pos: usize,
+    #[comptime] start: FuseArg,
+    #[comptime] step: FuseArg,
+    #[comptime] out: FuseArg,
+    #[comptime] config: &FuseBlockConfig,
+) {
+    let define!(U) = step.precision().into_elem();
+    let start = U::cast_from(read_scalar::<C>(inputs, start));
+    let step = read_scalar::<U>(inputs, step);
+
+    // The range is the block's reference, so pos counts vectors in the range.
+    let first = pos * N::value();
+    let mut values = Vector::<C, N>::empty();
+    #[unroll]
+    for lane in 0..N::value() {
+        let index = U::cast_from(first + lane);
+        values.insert(lane, C::cast_from(start + index * step));
+    }
+
+    write::<C, N>(inputs, outputs, locals, pos, values, out, config);
 }
 
 #[cube]
@@ -518,46 +565,29 @@ fn gather<C: Numeric, N: Size>(
     let stride_input_dim = global_stride(inputs, dim, pos_input);
 
     let mut index = 0;
+    let mut index_offset = 0;
     let mut result = Vector::<C, N>::empty();
 
-    if comptime![dim > 0] {
-        let index_before = global_offset(
-            inputs,
-            &*outputs,
-            &*locals,
-            write_pos,
-            input.clone(),
-            comptime![Some((0, dim))],
-            config,
-        );
-        index += index_before;
+    // Gather's output has the indices' shape, even when the source is larger or the
+    // output is broadcast by another fused operation. Both indexed inputs are scalar.
+    let offset_ref = write_pos * vector_size;
+    #[unroll]
+    for axis in 0..config.rank {
+        let coordinate =
+            offset_ref / locals.ref_strides[axis] % global_shape(inputs, axis, pos_indices);
+        index_offset += coordinate * global_stride(inputs, axis, pos_indices);
+        if axis != dim {
+            index += coordinate * global_stride(inputs, axis, pos_input);
+        }
     }
 
-    if comptime![dim + 1 < config.rank] {
-        let index_after = global_offset(
-            inputs,
-            &*outputs,
-            &*locals,
-            write_pos,
-            input,
-            comptime![Some((dim + 1, config.rank))],
-            config,
-        );
-        index += index_after;
-    }
-
-    let index_offset = global_offset(
-        inputs,
-        &*outputs,
-        &*locals,
-        write_pos,
-        indices,
-        comptime![Some((0, config.rank))],
-        config,
+    // A singleton gather output repeats across vector lanes when an epilogue broadcasts it.
+    let broadcast_vector = global_shape(inputs, config.rank - 1, pos_indices) == 1;
+    let stride_indices_vector = select(
+        broadcast_vector,
+        0usize,
+        global_stride(inputs, config.rank - 1, pos_indices),
     );
-
-    // TODO: new IR to differentiate between Gather and GatherBroadcasted at comptime?
-    let stride_indices_vector = global_stride(inputs, config.rank - 1, pos_indices);
 
     if comptime![dim == config.rank - 1] {
         // Per-element indexing (along the dimension)
@@ -585,7 +615,11 @@ fn gather<C: Numeric, N: Size>(
             result.insert(i, input.extract(0usize));
         }
     } else {
-        let stride_input_vector = global_stride(inputs, config.rank - 1, pos_input);
+        let stride_input_vector = select(
+            broadcast_vector,
+            0usize,
+            global_stride(inputs, config.rank - 1, pos_input),
+        );
 
         #[unroll]
         for i in 0..vector_size {
@@ -786,111 +820,127 @@ fn concat<C: Scalar, N: Size>(
     #[comptime] tensors: Vec<FuseArg>,
     #[comptime] output: FuseArg,
     #[comptime] config: &FuseBlockConfig,
+    segments: &ConcatArgs,
 ) {
-    let (vector_size_ref, stride_dim_ref, shape_dim_ref) = (
-        locals.ref_vector_size,
-        locals.ref_strides[dim],
-        locals.ref_shape[dim],
-    );
-
+    let elem = write_pos * locals.ref_vector_size;
+    let stride = locals.ref_strides[dim];
+    let coordinate = elem / stride % locals.ref_shape[dim];
     let mut result = Vector::<C, N>::empty();
-    let write_pos_elem = write_pos * vector_size_ref;
-
-    if comptime![dim != config.rank - 1] {
-        // The concatenation axis isn't the vectorization axis, therefore the whole vector is
-        // contained in a single input tensor.
-        let coordinate_dim = write_pos_elem / stride_dim_ref % shape_dim_ref;
-
-        let mut offset_dim_start = 0;
-
-        #[unroll]
-        for t in 0..tensors.len() {
-            let tensor = comptime![tensors.get(t).unwrap().clone()];
-            let pos_tensor = comptime![concat_input_pos(&tensor)];
-
-            let shape_tensor_dim = global_shape(inputs, dim, pos_tensor);
-            let offset_dim_end = offset_dim_start + shape_tensor_dim;
-
-            if coordinate_dim >= offset_dim_start && coordinate_dim < offset_dim_end {
-                let index = concat_input_offset(
-                    inputs,
-                    &*outputs,
-                    &*locals,
-                    write_pos,
-                    coordinate_dim - offset_dim_start,
-                    tensor,
-                    pos_tensor,
-                    dim,
-                    config,
-                );
-
-                let stride_tensor_vector =
-                    global_stride(inputs, comptime![config.rank - 1], pos_tensor);
-
-                #[unroll]
-                for i in 0..vector_size_ref {
-                    let input = read_input::<C, Const<1>>(
-                        inputs,
-                        &*locals,
-                        pos_tensor,
-                        index + i * stride_tensor_vector,
-                        LayoutInfo::IsRef,
-                        config,
-                        None,
-                    );
-                    result.insert(i, input.extract(0usize));
-                }
-            }
-
-            offset_dim_start = offset_dim_end;
-        }
+    if comptime![segments.whole_vectors] {
+        result = concat_read::<C, N>(
+            inputs,
+            &*locals,
+            elem,
+            coordinate,
+            0,
+            dim,
+            comptime![tensors.as_slice()],
+            segments,
+            0usize,
+            config,
+        );
     } else {
-        // The concatenation happens along the vectorization axis, therefore each element of the
-        // vector may come from a different input tensor.
+        // The reference steps along the concat axis here. Its lanes may span
+        // several segments, including inputs shorter than a vector.
         #[unroll]
-        for i in 0..vector_size_ref {
-            let coordinate_dim = (write_pos_elem + i) / stride_dim_ref % shape_dim_ref;
-            let mut offset_dim_start = 0;
-
-            #[unroll]
-            for t in 0..tensors.len() {
-                let tensor = comptime![tensors.get(t).unwrap().clone()];
-                let pos_tensor = comptime![concat_input_pos(&tensor)];
-
-                let shape_tensor_dim = global_shape(inputs, dim, pos_tensor);
-                let offset_dim_end = offset_dim_start + shape_tensor_dim;
-
-                if coordinate_dim >= offset_dim_start && coordinate_dim < offset_dim_end {
-                    let index = concat_input_offset(
-                        inputs,
-                        &*outputs,
-                        &*locals,
-                        write_pos,
-                        coordinate_dim - offset_dim_start,
-                        tensor,
-                        pos_tensor,
-                        dim,
-                        config,
-                    );
-
-                    let input = read_input::<C, Const<1>>(
-                        inputs,
-                        &*locals,
-                        pos_tensor,
-                        index,
-                        LayoutInfo::IsRef,
-                        config,
-                        None,
-                    );
-                    result.insert(i, input.extract(0usize));
-                }
-
-                offset_dim_start = offset_dim_end;
-            }
+        for lane in 0..locals.ref_vector_size {
+            let value = concat_read::<C, Const<1>>(
+                inputs,
+                &*locals,
+                elem + lane,
+                coordinate + lane,
+                0,
+                dim,
+                comptime![tensors.as_slice()],
+                segments,
+                0usize,
+                config,
+            );
+            result.insert(lane, value.extract(0usize));
         }
     }
-
     write::<C, N>(inputs, outputs, locals, write_pos, result, output, config);
+}
+
+#[cube]
+/// Expand a balanced tree over input bindings. Its split points are runtime scalars.
+fn concat_read<C: Scalar, N: Size>(
+    inputs: &GlobalArgs,
+    locals: &LocalArgs,
+    elem: usize,
+    coordinate: usize,
+    start: usize,
+    #[comptime] dim: usize,
+    #[comptime] tensors: &[FuseArg],
+    segments: &ConcatArgs,
+    #[comptime] first: usize,
+    #[comptime] config: &FuseBlockConfig,
+) -> Vector<C, N> {
+    if comptime![tensors.len() == 1] {
+        let pos = comptime![concat_input_pos(&tensors[0])];
+        let index = concat_offset(
+            inputs,
+            locals,
+            elem,
+            coordinate,
+            start,
+            dim,
+            pos,
+            segments.contiguous,
+            config,
+        );
+        let stride = if comptime![segments.contiguous] {
+            1usize.runtime()
+        } else {
+            global_stride(inputs, comptime![config.vector_axis], pos)
+        };
+        let mut result = Vector::<C, N>::empty();
+        #[unroll]
+        for lane in 0..N::value() {
+            let value = read_input::<C, Const<1>>(
+                inputs,
+                locals,
+                pos,
+                index + lane * stride,
+                LayoutInfo::IsRef,
+                config,
+                None,
+            );
+            result.insert(lane, value.extract(0usize));
+        }
+        result
+    } else {
+        let middle = comptime![tensors.len() / 2];
+        let boundary = segments.boundaries[comptime![first + middle - 1]];
+        #[likely_uniform]
+        if coordinate < boundary {
+            concat_read::<C, N>(
+                inputs,
+                locals,
+                elem,
+                coordinate,
+                start,
+                dim,
+                comptime![&tensors[..middle]],
+                segments,
+                first,
+                config,
+            )
+        } else {
+            concat_read::<C, N>(
+                inputs,
+                locals,
+                elem,
+                coordinate,
+                boundary,
+                dim,
+                comptime![&tensors[middle..]],
+                segments,
+                comptime![first + middle],
+                config,
+            )
+        }
+    }
 }
 
 fn concat_input_pos(arg: &FuseArg) -> usize {
@@ -901,50 +951,41 @@ fn concat_input_pos(arg: &FuseArg) -> usize {
 }
 
 #[cube]
-/// Element index inside a cat input for the vector at `write_pos`, where
-/// `coordinate_dim_tensor` is the coordinate along the concat axis relative to the start of
-/// this input's segment.
-fn concat_input_offset(
+fn concat_offset(
     inputs: &GlobalArgs,
-    outputs: &GlobalArgs,
     locals: &LocalArgs,
-    write_pos: usize,
-    coordinate_dim_tensor: usize,
-    #[comptime] tensor: FuseArg,
-    #[comptime] pos_tensor: usize,
+    elem: usize,
+    coordinate: usize,
+    start: usize,
     #[comptime] dim: usize,
+    #[comptime] pos: usize,
+    #[comptime] contiguous: bool,
     #[comptime] config: &FuseBlockConfig,
 ) -> usize {
-    let stride_tensor_dim = global_stride(inputs, dim, pos_tensor);
-    let mut index = coordinate_dim_tensor * stride_tensor_dim;
-
-    if comptime![dim > 0] {
-        let index_before = global_offset(
-            inputs,
-            outputs,
-            locals,
-            write_pos,
-            tensor.clone(),
-            comptime![Some((0, dim))],
-            config,
-        );
-        index += index_before;
+    if comptime![contiguous] {
+        // Remove the other segments from every preceding row and this segment's prefix.
+        let inner = if comptime![dim + 1 == config.rank] {
+            1usize.runtime()
+        } else {
+            locals.ref_strides[dim]
+        };
+        let mut skipped = start;
+        if comptime![dim > 0] {
+            let row = elem / inner / locals.ref_shape[dim];
+            skipped += row * (locals.ref_shape[dim] - global_shape(inputs, dim, pos));
+        }
+        elem - skipped * inner
+    } else {
+        let mut offset = (coordinate - start) * global_stride(inputs, dim, pos);
+        #[unroll]
+        for axis in 0..config.rank {
+            if comptime![axis != dim] {
+                let coord = elem / locals.ref_strides[axis] % global_shape(inputs, axis, pos);
+                offset += coord * global_stride(inputs, axis, pos);
+            }
+        }
+        offset
     }
-
-    if comptime![dim + 1 < config.rank] {
-        let index_after = global_offset(
-            inputs,
-            outputs,
-            locals,
-            write_pos,
-            tensor,
-            comptime![Some((dim + 1, config.rank))],
-            config,
-        );
-        index += index_after;
-    }
-
-    index
 }
 
 #[cube]
@@ -982,7 +1023,18 @@ fn clamp<C: Numeric, N: Size>(
     let input = read::<C, N>(inputs, &*outputs, &*locals, write_pos, input, config);
     let min = read::<C, N>(inputs, &*outputs, &*locals, write_pos, min, config);
     let max = read::<C, N>(inputs, &*outputs, &*locals, write_pos, max, config);
-    let result = cubecl::prelude::clamp(input, min, max);
+
+    let elem_type = elem_type_of::<C>();
+    let result = if comptime!(elem_type.is_float()) {
+        let define!(F) = elem_type;
+        Vector::cast_from(clamp_nan(
+            Vector::<F, N>::cast_from(input),
+            Vector::<F, N>::cast_from(min),
+            Vector::<F, N>::cast_from(max),
+        ))
+    } else {
+        cubecl::prelude::clamp(input, min, max)
+    };
 
     write::<C, N>(inputs, outputs, locals, write_pos, result, out, config);
 }
@@ -1000,10 +1052,9 @@ fn dequantize<C: Float, N: Size>(
     #[comptime] scheme: QuantScheme,
     #[comptime] config: &FuseBlockConfig,
 ) {
-    comptime!(assert_eq!(
-        scheme.mode,
-        QuantMode::Symmetric,
-        "Only symmetric quantization mode is supported."
+    comptime!(assert!(
+        !scheme.value.is_index(),
+        "a fused dequantize reads numbers, not indices into a lookup table"
     ));
 
     let quant_ty = comptime![match scheme.store {
@@ -1016,6 +1067,7 @@ fn dequantize<C: Float, N: Size>(
             | QuantValue::Q2F
             | QuantValue::Q2S
             | QuantValue::E2M1 => unreachable!("Can't store native sub-byte values"),
+            other => unreachable!("no fused dequantize reads {other:?}: fusion declines it"),
         },
         QuantStore::PackedU32(_) => ElemType::UInt(UIntKind::U32),
         QuantStore::PackedNative(_) => match scheme.value {
@@ -1023,7 +1075,7 @@ fn dequantize<C: Float, N: Size>(
             other => panic!("{other:?} doesn't support native packing"),
         },
     }];
-    let scale_ty = comptime![ElemType::from_scale_dtype(scheme.scale_dtype())];
+    let scale_ty = comptime![ElemType::from_scale_dtype(inner_level(&scheme).dtype)];
     let define!(QStoreType) = quant_ty;
     let define!(QScaleType) = scale_ty;
     let size!(NumQuant) = scheme.num_quants();
@@ -1042,8 +1094,8 @@ fn dequantize<C: Float, N: Size>(
     set_polyfill_typed::<Vector<C, N>, DynElem, DynSize>();
     let grid =
         input_as_scales_view::<QScaleType, Const<1>>(inputs, pos, tensor_pos, scheme, config);
-    // A two-level scheme never reaches a fused kernel, so there is no per-tensor scale to apply.
-    let scales = Scales::<QScaleType>::new(&grid, ComptimeOption::new_None());
+    // A two-level scheme never reaches a fused kernel, so there is no coarser scale to apply.
+    let scales = Scales::<QScaleType>::new(grid, ComptimeOption::new_None());
 
     let mut vector = Vector::empty();
     let packed_dim = comptime![match scheme.store {
@@ -1051,7 +1103,7 @@ fn dequantize<C: Float, N: Size>(
         QuantStore::PackedU32(dim) | QuantStore::PackedNative(dim) => dim,
     }];
 
-    if comptime![packed_dim == 0] {
+    if comptime![packed_dim == 0 && config.width >= scheme.num_quants()] {
         let q_vector_size = N::value().comptime() / scheme.num_quants();
         let size!(QStoreSize) = q_vector_size;
         let input = read_quantized::<QStoreType, QStoreSize>(
@@ -1140,17 +1192,79 @@ comparison_op!(lower, Vector::<C, N>::less_than);
 comparison_op!(lower_equal, Vector::<C, N>::less_equal);
 
 binary_func!(powf, Vector::<C, N>::powf, Float);
-binary_func!(rem, Vector::<C, N>::mod_floor, Float);
 
+#[cube]
+fn powi<C: Float, N: Size>(
+    inputs: &GlobalArgs,
+    outputs: &mut GlobalArgs,
+    locals: &mut LocalArgs,
+    write_pos: usize,
+    #[comptime] op: BinaryFuseArgs,
+    #[comptime] config: &FuseBlockConfig,
+) {
+    let lhs = read::<C, N>(inputs, &*outputs, &*locals, write_pos, op.lhs, config);
+    let rhs = read::<i32, N>(inputs, &*outputs, &*locals, write_pos, op.rhs, config);
+    let result = lhs.powi(rhs);
+    write::<C, N>(inputs, outputs, locals, write_pos, result, op.out, config);
+}
+
+binary_func!(rem, Vector::<C, N>::mod_floor, Float);
+binary_func!(fmod, fmod_vector::<C, N>, Float);
+
+/// `fmod(x, ±inf)` is `x` for a finite `x` and NaN for an infinite one. Targets disagree on `%`
+/// there: WGSL and Vulkan allow `x - y * trunc(x / y)`, which is NaN for a finite `x`, and NVPTX
+/// returns `x` even when `x` is infinite. So that case is handled explicitly.
+#[cube]
+fn fmod_vector<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) -> Vector<F, N> {
+    let nan = Vector::new(F::new(f64::NAN));
+    let inf_divisor = select_many(Vector::is_inf(lhs), nan, lhs);
+    select_many(Vector::is_inf(rhs), inf_divisor, lhs % rhs)
+}
+
+const F32_MAGNITUDE_MASK: u32 = 0x7fff_ffff;
+const F32_INFINITY_BITS: u32 = f32::INFINITY.to_bits();
+
+/// Returns ±1 for nonzero numbers and zero for either signed zero or NaN.
+#[cube]
+fn sign_vector<F: Float, N: Size>(input: Vector<F, N>) -> Vector<F, N> {
+    let zero = Vector::new(F::new(0.0));
+    let one = Vector::new(F::new(1.0));
+    let minus_one = Vector::new(F::new(-1.0));
+
+    let dtype = elem_type_of::<F>().comptime();
+    if comptime!(matches!(
+        dtype,
+        ElemType::Float(FloatKind::F32 | FloatKind::Flex32)
+    )) {
+        // Floating-point comparisons may flush subnormals to zero on WebGPU.
+        let bits = Vector::<u32, N>::reinterpret(input);
+        let magnitude = bits & Vector::new(F32_MAGNITUDE_MASK);
+        let nonzero = magnitude.not_equal(&Vector::new(0u32));
+        let non_nan = magnitude.less_equal(&Vector::new(F32_INFINITY_BITS));
+        let negative = bits.greater_than(&Vector::new(F32_MAGNITUDE_MASK));
+        select_many(
+            nonzero.vec_and(non_nan),
+            select_many(negative, minus_one, one),
+            zero,
+        )
+    } else {
+        let sign = select_many(input.less_than(&zero), minus_one, zero);
+        select_many(input.greater_than(&zero), one, sign)
+    }
+}
+
+unary_func!(is_nan, Vector::<C, N>::is_nan, Float);
 unary_func!(exp, Vector::<C, N>::exp, Float);
 unary_func!(log, Vector::<C, N>::ln, Float);
 unary_func!(log1p, Vector::<C, N>::log1p, Float);
+unary_func!(expm1, Vector::<C, N>::exp_m1, Float);
 unary_func!(sqrt, Vector::<C, N>::sqrt, Float);
 unary_func!(cos, Vector::<C, N>::cos, Float);
 unary_func!(sin, Vector::<C, N>::sin, Float);
 unary_func!(tanh, Vector::<C, N>::tanh, Float);
 unary_func!(erf, Vector::<C, N>::erf, Float);
 unary_func!(recip, Vector::<C, N>::recip, Float);
+unary_func!(sign, sign_vector::<C, N>, Float);
 unary_func!(abs, Vector::<C, N>::abs, Numeric);
 
 #[cfg(test)]

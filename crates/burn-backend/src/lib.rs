@@ -2,7 +2,27 @@
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-//! This library provides the core types that define how Burn tensor data is represented, stored, and interpreted.
+//! The contract between Burn's tensor API and the backends that execute it.
+//!
+//! Application code does not use this crate directly: it works with `burn::tensor::Tensor`
+//! and `Device`, and dispatch picks a backend at runtime. This crate is for code below that
+//! boundary, such as backend implementations, backend decorators and backend extensions.
+//!
+//! - [`BackendTypes`] names a backend's tensor primitives and device type.
+//! - [`Backend`] and the operation traits in [`ops`] define every tensor operation a backend
+//!   must implement. [`AutodiffBackend`] adds gradient support on top.
+//! - [`DeviceOps`] describes a backend device and its default dtypes.
+//! - [`TensorData`], [`DType`], [`Shape`] and the element traits describe tensor data
+//!   independently of any backend.
+//!
+//! Backend operations report device failures as [`ExecutionError`] instead of panicking.
+//!
+//! # Feature flags
+//!
+//! - `std` (default): standard library support. Without it the crate is `no_std` with `alloc`.
+//! - `cubecl`: conversions between Burn and CubeCL types.
+//! - `cubecl-device` and the `cubecl-<runtime>` features: implement [`DeviceOps`] for
+//!   `cubecl::Device`.
 
 #[macro_use]
 extern crate derive_new;
@@ -18,8 +38,8 @@ pub use burn_std::reader::*; // Useful so that backends don't have to add `burn_
 pub use burn_std::{
     AllocationProperty, BoolDType, BoolStore, Bytes, DType, DataError, DeviceHandle, Distribution,
     DistributionSampler, DistributionSamplerKind, Element, ElementAdd, ElementConversion,
-    ElementEq, ElementOrdered, ElementRandom, FloatDType, IntDType, Scalar, SplitPolicy,
-    TensorData, Tolerance, bf16, distribution, element, f16, stream::StreamId,
+    ElementEq, ElementOrdered, ElementRandom, FloatDType, IntDType, IntRange, RandomKey, Scalar,
+    SplitPolicy, TensorData, Tolerance, bf16, distribution, element, f16, stream::StreamId,
 };
 
 /// Shape definition.
@@ -55,88 +75,44 @@ pub mod quantization;
 #[cfg(feature = "cubecl")]
 pub mod cubecl;
 
-#[cfg(any(
-    feature = "cubecl-wgpu",
-    feature = "cubecl-metal",
-    feature = "cubecl-vulkan",
-    feature = "cubecl-webgpu"
-))]
-mod cube_wgpu {
+// Not gated on the `cubecl-*` runtime features: a build gets its cubecl runtime from whichever
+// crate asked for one, which need not be this one — `burn-cubecl` compiles with no runtime feature
+// of its own and still needs this impl. So the impl is its own feature, and a crate that needs
+// `cubecl::Device` to be a burn device says so.
+#[cfg(feature = "cubecl-device")]
+mod cube_device {
     use crate::backend::DeviceOps;
     use burn_std::{BoolStore, DType, DeviceSettings};
-    use cubecl::wgpu::WgpuDevice;
+    use cubecl::{Device, RuntimeId};
+    use cubecl::{
+        features::TypeUsage,
+        ir::{ElemType, UIntKind},
+    };
 
-    impl DeviceOps for WgpuDevice {
-        #[cfg(not(any(feature = "cubecl-metal", feature = "cubecl-vulkan")))]
+    impl DeviceOps for Device {
         fn defaults(&self) -> DeviceSettings {
+            // Cargo features make native compilers available, but automatic devices can still
+            // fall back to WGSL. Only use byte-sized bools when this device can store and convert
+            // them; WGSL needs a word. Other runtimes continue to use a byte.
+            let bool_store = match self.runtime() {
+                RuntimeId::Wgpu => {
+                    let usage = self
+                        .client()
+                        .properties()
+                        .type_usage(ElemType::UInt(UIntKind::U8));
+                    if usage.is_superset(TypeUsage::Buffer | TypeUsage::Conversion) {
+                        BoolStore::U8
+                    } else {
+                        BoolStore::U32
+                    }
+                }
+                _ => BoolStore::U8,
+            };
+
             DeviceSettings::new(
                 DType::F32,
                 DType::I32,
-                DType::Bool(BoolStore::U32),
-                Default::default(),
-            )
-        }
-
-        #[cfg(any(feature = "cubecl-metal", feature = "cubecl-vulkan"))]
-        fn defaults(&self) -> DeviceSettings {
-            DeviceSettings::new(
-                DType::F32,
-                DType::I32,
-                DType::Bool(BoolStore::U8),
-                Default::default(),
-            )
-        }
-    }
-}
-
-#[cfg(feature = "cubecl-cuda")]
-mod cube_cuda {
-    use crate::backend::DeviceOps;
-    use burn_std::{BoolStore, DType, DeviceSettings};
-    use cubecl::cuda::CudaDevice;
-
-    impl DeviceOps for CudaDevice {
-        fn defaults(&self) -> DeviceSettings {
-            DeviceSettings::new(
-                DType::F32,
-                DType::I32,
-                DType::Bool(BoolStore::U8),
-                Default::default(),
-            )
-        }
-    }
-}
-
-#[cfg(feature = "cubecl-cpu")]
-mod cube_cpu {
-    use crate::backend::DeviceOps;
-    use burn_std::{BoolStore, DType, DeviceSettings};
-    use cubecl::cpu::CpuDevice;
-
-    impl DeviceOps for CpuDevice {
-        fn defaults(&self) -> DeviceSettings {
-            DeviceSettings::new(
-                DType::F32,
-                DType::I32,
-                DType::Bool(BoolStore::U8),
-                Default::default(),
-            )
-        }
-    }
-}
-
-#[cfg(feature = "cubecl-hip")]
-mod cube_hip {
-    use crate::backend::DeviceOps;
-    use burn_std::{BoolStore, DType, DeviceSettings};
-    use cubecl::hip::AmdDevice;
-
-    impl DeviceOps for AmdDevice {
-        fn defaults(&self) -> DeviceSettings {
-            DeviceSettings::new(
-                DType::F32,
-                DType::I32,
-                DType::Bool(BoolStore::U8),
+                DType::Bool(bool_store),
                 Default::default(),
             )
         }

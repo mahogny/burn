@@ -1,13 +1,14 @@
-use burn_backend::Shape;
+use alloc::borrow::Cow;
+use burn_backend::{Shape, TensorMetadata};
 use cubecl::prelude::SequenceArg;
 use cubecl::{
     prelude::*,
     std::{FastDivmod, FastDivmodInt},
 };
 
-use crate::{CubeRuntime, tensor::CubeTensor};
+use crate::tensor::CubeTensor;
 
-pub fn shape_divmod<R: CubeRuntime>(tensor: &CubeTensor<R>) -> SequenceArg<R, FastDivmod<usize>> {
+pub fn shape_divmod(tensor: &CubeTensor) -> SequenceArg<FastDivmod<usize>> {
     let mut arg = SequenceArg::new();
     for dim in tensor.meta.shape().iter() {
         arg.push(*dim);
@@ -15,10 +16,10 @@ pub fn shape_divmod<R: CubeRuntime>(tensor: &CubeTensor<R>) -> SequenceArg<R, Fa
     arg
 }
 
-pub fn shape_divmod_range<R: CubeRuntime>(
-    tensor: &CubeTensor<R>,
+pub fn shape_divmod_range(
+    tensor: &CubeTensor,
     range: core::ops::Range<usize>,
-) -> SequenceArg<R, FastDivmod<usize>> {
+) -> SequenceArg<FastDivmod<usize>> {
     let mut arg = SequenceArg::new();
     let shape = &tensor.meta.shape;
     for i in range {
@@ -27,11 +28,7 @@ pub fn shape_divmod_range<R: CubeRuntime>(
     arg
 }
 
-pub fn split_dim<R: CubeRuntime>(
-    mut tensor: CubeTensor<R>,
-    dim: usize,
-    shape: &[usize],
-) -> CubeTensor<R> {
+pub fn split_dim(mut tensor: CubeTensor, dim: usize, shape: &[usize]) -> CubeTensor {
     let mut stride = tensor.meta.strides()[dim];
     tensor.meta.remove(dim);
 
@@ -43,10 +40,18 @@ pub fn split_dim<R: CubeRuntime>(
     tensor
 }
 
-pub fn broadcast_shape<R: CubeRuntime>(tensors: &[&CubeTensor<R>]) -> Shape {
-    let rank = tensors[0].meta.num_dims();
+/// The shape the logical shapes of `tensors` broadcast to.
+pub fn broadcast_shape<const N: usize>(tensors: &[&CubeTensor; N]) -> Shape {
+    // Rows are read in place; only a storage-tiled tensor builds its logical shape.
+    let shapes = tensors
+        .each_ref()
+        .map(|tensor| match tensor.meta.is_tiled() {
+            false => Cow::Borrowed(tensor.meta.shape()),
+            true => Cow::Owned(tensor.shape()),
+        });
+    let rank = shapes[0].num_dims();
     debug_assert!(
-        tensors.iter().all(|it| it.meta.num_dims() == rank),
+        shapes.iter().all(|shape| shape.num_dims() == rank),
         "Broadcast tensors must have the same rank"
     );
 
@@ -55,8 +60,8 @@ pub fn broadcast_shape<R: CubeRuntime>(tensors: &[&CubeTensor<R>]) -> Shape {
         // Every size that is not 1 must agree, and that shared size (0 included) is the result.
         // Taking the max would be wrong when a 0 meets a 1: max picks 1 and drops the 0.
         let mut broadcast = 1;
-        for tensor in tensors {
-            let size = tensor.meta.shape()[dim];
+        for shape in &shapes {
+            let size = shape[dim];
             if size != 1 {
                 debug_assert!(
                     broadcast == 1 || broadcast == size,
@@ -69,29 +74,6 @@ pub fn broadcast_shape<R: CubeRuntime>(tensors: &[&CubeTensor<R>]) -> Shape {
     });
 
     Shape::from(dims)
-}
-
-pub fn broadcast_strides<R: CubeRuntime>(
-    reference: &CubeTensor<R>,
-    tensor: &CubeTensor<R>,
-) -> SequenceArg<R, usize> {
-    if reference.meta.shape() != tensor.meta.shape() {
-        tensor
-            .meta
-            .strides()
-            .iter()
-            .zip(
-                tensor
-                    .meta
-                    .shape()
-                    .iter()
-                    .zip(reference.meta.shape().iter()),
-            )
-            .map(|(stride, (shape, ref_shape))| if *shape == *ref_shape { *stride } else { 0 })
-            .collect()
-    } else {
-        tensor.meta.strides().iter().copied().collect()
-    }
 }
 
 #[cube]
@@ -118,12 +100,12 @@ pub(crate) trait RequiredAddrType {
     fn required_address_type(&self) -> AddressType;
 }
 
-impl<R: CubeRuntime> RequiredAddrType for CubeTensor<R> {
+impl RequiredAddrType for CubeTensor {
     fn required_address_type(&self) -> AddressType {
         self.required_address_type()
     }
 }
-impl<R: CubeRuntime> RequiredAddrType for Option<CubeTensor<R>> {
+impl RequiredAddrType for Option<CubeTensor> {
     fn required_address_type(&self) -> AddressType {
         self.as_ref()
             .map(|it| it.required_address_type())

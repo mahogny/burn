@@ -7,8 +7,8 @@ use crate::engine::{codegen::ir::QuantSchemeFuse, scoring::Scoring};
 use burn_backend::cubecl::dtype_to_elem_type;
 use burn_fusion::{FuserProperties, FuserStatus, OperationFuser};
 use burn_ir::{
-    BaseOperationIr, BinaryOpIr, FloatOperationIr, IntOperationIr, NumericOperationIr, OperationIr,
-    ScalarOpIr, TensorIr, UnaryOpIr,
+    BaseOperationIr, BinaryOpIr, BoolOperationIr, FloatOperationIr, IntOperationIr,
+    NumericOperationIr, OperationIr, ScalarOpIr, TensorIr, UnaryOpIr,
 };
 use burn_std::{
     DType, Shape,
@@ -20,7 +20,7 @@ use cubecl::ir::ElemType;
 ///
 ///
 /// This fuser doesn't create a ready-to-execute kernel, but rather generates a
-/// [trace](FuseTrace) that be used with a [runner](super::trace::TraceRunner).
+/// [trace](FuseTrace) that be used with a [runner](super::launch::runner::TraceRunner).
 ///
 /// Since this fuser supports fusing multiple blocks, you can fuse any compute-bound operations
 /// with the combination of fuse-on-read and fuse-on-write strategy.
@@ -30,11 +30,14 @@ use cubecl::ir::ElemType;
 /// It is responsible to translate [OperationIr] into [FuseOp] and it uses the [TraceFuser]
 /// to actually fuse the [FuseOp] when possible.
 #[derive(Debug, Clone)]
-pub(crate) struct TraceOperationFuser {
+pub struct TraceOperationFuser {
     pub(crate) fuser: TryTraceFuser,
     scoring: Scoring,
     pub(crate) settings: FuseSettings,
     pub(crate) current_output_shape: Shape,
+    /// Whether an operation that indexes its inputs through the reference layout was fused
+    /// into the current block, which fixes the reference to that operation's output shape.
+    reference_fixed: bool,
     status: FuserStatus,
     pub(crate) num_ops: usize,
     pub(crate) num_views: usize,
@@ -42,6 +45,25 @@ pub(crate) struct TraceOperationFuser {
 }
 
 impl TraceOperationFuser {
+    /// Checks if the [operation](OperationIr) can be fused with the current fuser.
+    pub fn can_fuse(&self, op: &OperationIr) -> bool {
+        let len_previous = self.len();
+        let mut fuser_cloned = self.clone();
+
+        fuser_cloned.fuse(op);
+        let len_after = fuser_cloned.len();
+
+        len_after > len_previous
+    }
+}
+
+impl TraceOperationFuser {
+    /// Updates the maximum binding budget for both this fuser and its inner [`TryTraceFuser`].
+    pub(crate) fn set_max_bindings(&mut self, max_bindings: u32) {
+        self.max_bindings = max_bindings;
+        self.fuser.set_max_bindings(max_bindings);
+    }
+
     /// Emits a `Full`-level fusion log explaining why the fuser transitioned to `Closed`.
     /// `prev_num_ops` is the number of ops already fused before the rejected op.
     fn log_closed(&self, op: &OperationIr, prev_num_ops: usize, reason: &'static str) {
@@ -59,17 +81,6 @@ impl TraceOperationFuser {
                 "[fuser] closed on {op_short} ({reason}); had {prev_num_ops} ops, est_bindings={est}/{max}"
             )
         });
-    }
-
-    /// Checks if the [operation](OperationIr) can be fused with the current fuser.
-    pub(crate) fn can_fuse(&self, op: &OperationIr) -> bool {
-        let len_previous = self.len();
-        let mut fuser_cloned = self.clone();
-
-        fuser_cloned.fuse(op);
-        let len_after = fuser_cloned.len();
-
-        len_after > len_previous
     }
 }
 
@@ -135,6 +146,15 @@ impl OperationFuser<FuseTrace> for TraceOperationFuser {
                     return;
                 }
             }
+            OperationIr::Bool(BoolOperationIr::Or(desc)) => {
+                if !self.fuse_binary_ops(desc, |lhs, rhs, out| {
+                    FuseOp::BoolOr(BinaryFuseArgs { lhs, rhs, out })
+                }) {
+                    self.status = FuserStatus::Closed;
+                    self.log_closed(op, prev_num_ops, "bool fuse rejected");
+                    return;
+                }
+            }
             OperationIr::BaseBool(ops) => {
                 if !self.fuse_base(ops) {
                     self.status = FuserStatus::Closed;
@@ -169,6 +189,7 @@ impl OperationFuser<FuseTrace> for TraceOperationFuser {
         self.status = FuserStatus::Open;
         self.fuser = TryTraceFuser::new(self.max_bindings, self.settings);
         self.current_output_shape = Shape::new([]);
+        self.reference_fixed = false;
     }
 
     fn status(&self) -> FuserStatus {
@@ -200,6 +221,7 @@ impl TraceOperationFuser {
             num_views: 0,
             max_bindings,
             current_output_shape: Shape::new([]),
+            reference_fixed: false,
             status: FuserStatus::Open,
         }
     }
@@ -261,7 +283,7 @@ impl TraceOperationFuser {
     /// # Returns
     ///
     /// None if it's impossible to create a next block with the given arguments. Otherwise, the
-    /// corresponding [arguments](Arg) to the given tensors are returned.
+    /// corresponding [arguments](FuseArg) to the given tensors are returned.
     pub fn next_block<const N: usize>(
         &mut self,
         arguments: [&TensorIr; N],
@@ -271,6 +293,7 @@ impl TraceOperationFuser {
         let block_pos = self.fuser.fuser.num_previous_blocks();
         let current_output_shape =
             core::mem::replace(&mut self.current_output_shape, Shape::new([]));
+        self.reference_fixed = false;
 
         self.fuser.fuser.next_block(current_output_shape, settings);
 
@@ -399,7 +422,7 @@ impl TraceOperationFuser {
                 })
             }
             BaseOperationIr::Select(desc) => {
-                if !self.output_is_compatible(&desc.out) {
+                if !self.output_is_reference(&desc.out) {
                     return false;
                 }
 
@@ -419,7 +442,7 @@ impl TraceOperationFuser {
                 })
             }
             BaseOperationIr::Cat(desc) => {
-                if !self.output_is_compatible(&desc.out) {
+                if !self.output_is_reference(&desc.out) {
                     return false;
                 }
 
@@ -489,6 +512,9 @@ impl TraceOperationFuser {
 
     fn fuse_float(&mut self, ops: &FloatOperationIr) -> bool {
         match ops {
+            FloatOperationIr::IsNan(desc) => self.fuse_unary_ops(desc, |input, out| {
+                FuseOp::IsNan(UnaryFuseArgs { input, out })
+            }),
             FloatOperationIr::Exp(desc) => {
                 self.fuse_unary_ops(desc, |input, out| FuseOp::Exp(UnaryFuseArgs { input, out }))
             }
@@ -501,6 +527,9 @@ impl TraceOperationFuser {
             FloatOperationIr::Log1p(desc) => self.fuse_unary_ops(desc, |input, out| {
                 FuseOp::Log1p(UnaryFuseArgs { input, out })
             }),
+            FloatOperationIr::Expm1(desc) => self.fuse_unary_ops(desc, |input, out| {
+                FuseOp::Expm1(UnaryFuseArgs { input, out })
+            }),
             FloatOperationIr::Cos(desc) => {
                 self.fuse_unary_ops(desc, |input, out| FuseOp::Cos(UnaryFuseArgs { input, out }))
             }
@@ -509,6 +538,12 @@ impl TraceOperationFuser {
             }
             FloatOperationIr::PowfScalar(desc) => self.fuse_scalar_ops(desc, |lhs, rhs, out| {
                 FuseOp::Powf(BinaryFuseArgs { lhs, rhs, out })
+            }),
+            FloatOperationIr::Fmod(desc) => self.fuse_binary_ops(desc, |lhs, rhs, out| {
+                FuseOp::Fmod(BinaryFuseArgs { lhs, rhs, out })
+            }),
+            FloatOperationIr::FmodScalar(desc) => self.fuse_scalar_ops(desc, |lhs, rhs, out| {
+                FuseOp::Fmod(BinaryFuseArgs { lhs, rhs, out })
             }),
             FloatOperationIr::Tanh(desc) => self.fuse_unary_ops(desc, |input, out| {
                 FuseOp::Tanh(UnaryFuseArgs { input, out })
@@ -560,6 +595,25 @@ impl TraceOperationFuser {
 
     fn fuse_int(&mut self, ops: &IntOperationIr) -> bool {
         match ops {
+            IntOperationIr::Arange(desc) => {
+                if !self.output_is_reference(&desc.out) {
+                    return false;
+                }
+
+                self.fuser.fuse(|build| {
+                    let dtype = desc.out.dtype;
+                    let work_dtype = if dtype.size() > 4 {
+                        DType::U64
+                    } else {
+                        DType::U32
+                    };
+                    let start = build.scalar(&desc.start, dtype);
+                    let step = build.scalar(&desc.step, work_dtype);
+                    let out = build.output(&desc.out)?;
+                    build.fuse_operation(FuseOp::Arange { start, step, out });
+                    Some(())
+                })
+            }
             IntOperationIr::IntoFloat(desc) => {
                 self.fuse_unary_op(&desc.input, &desc.out, |input, out| {
                     FuseOp::Assign(UnaryFuseArgs { input, out })
@@ -610,6 +664,20 @@ impl TraceOperationFuser {
 
     fn fuse_numeric(&mut self, op: &NumericOperationIr) -> bool {
         match op {
+            NumericOperationIr::PowiScalar(desc) if desc.lhs.dtype.is_float() => {
+                if !self.output_is_compatible(&desc.out) {
+                    return false;
+                }
+
+                self.fuser.fuse(|build| {
+                    let lhs = build.input(&desc.lhs)?;
+                    // The exponent must not be rounded to the base's float dtype.
+                    let rhs = build.scalar(&desc.rhs, DType::I32);
+                    let out = build.output(&desc.out)?;
+                    build.fuse_operation(FuseOp::Powi(BinaryFuseArgs { lhs, rhs, out }));
+                    Some(())
+                })
+            }
             NumericOperationIr::Add(desc) => self.fuse_binary_ops(desc, |lhs, rhs, out| {
                 FuseOp::Add(BinaryFuseArgs { lhs, rhs, out })
             }),
@@ -634,6 +702,10 @@ impl TraceOperationFuser {
             NumericOperationIr::DivScalar(desc) => self.fuse_scalar_ops(desc, |lhs, rhs, out| {
                 FuseOp::Div(BinaryFuseArgs { lhs, rhs, out })
             }),
+            NumericOperationIr::Sign(desc) if desc.input.dtype.is_float() => self
+                .fuse_unary_ops(desc, |input, out| {
+                    FuseOp::Sign(UnaryFuseArgs { input, out })
+                }),
             NumericOperationIr::Abs(desc) => {
                 self.fuse_unary_ops(desc, |input, out| FuseOp::Abs(UnaryFuseArgs { input, out }))
             }
@@ -771,6 +843,21 @@ impl TraceOperationFuser {
         })
     }
 
+    /// Whether `out` can be the reference of the current block, and fix it if so.
+    ///
+    /// An operation that computes the coordinates it reads from the reference layout, such as
+    /// `cat` and `select`, is only correct when its output is the reference: a smaller output
+    /// would be indexed as if it had the reference's shape. The reference then stays fixed, so
+    /// no later operation can make the output a broadcast of a wider one.
+    fn output_is_reference(&mut self, out: &TensorIr) -> bool {
+        if !self.output_is_compatible(out) || self.current_output_shape != out.shape {
+            return false;
+        }
+        self.reference_fixed = true;
+
+        true
+    }
+
     fn output_is_compatible(&mut self, out: &TensorIr) -> bool {
         if self.current_output_shape.is_empty() {
             self.current_output_shape.clone_from(&out.shape);
@@ -817,6 +904,12 @@ impl TraceOperationFuser {
         }
 
         if should_update {
+            // An indexed operation computes its coordinates from the reference layout, so the
+            // reference can't grow past its output.
+            if self.reference_fixed {
+                return false;
+            }
+
             // For now forced to have exact shape.
             if updated != out.shape {
                 return false;
@@ -859,19 +952,23 @@ impl TryTraceFuser {
         }
     }
 
+    fn set_max_bindings(&mut self, max_bindings: u32) {
+        self.max_bindings = max_bindings;
+    }
+
     fn fuse(&mut self, add_ops: impl FnOnce(&mut TraceFuser) -> Option<()>) -> bool {
         if self.fuser.num_ops_fused() > self.max_ops {
             return false;
         }
 
-        // Always allow the first operation to be added.
+        // Optimization to avoid cloning the fuser when adding the first operation
         if !self.added_ops {
             self.added_ops = true;
 
             if add_ops(&mut self.fuser).is_none() {
                 return false;
             }
-            return true;
+            return self.fuser.estimate_bindings() <= self.max_bindings;
         }
 
         let mut cloned = self.fuser.clone();
@@ -889,5 +986,87 @@ impl TryTraceFuser {
 
     fn finish(&mut self, shape: Shape) -> FuseTrace {
         self.fuser.finish(shape)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn_ir::{TensorId, TensorStatus};
+
+    const MAX_BINDINGS: u32 = 8;
+    /// `estimate_bindings` counts one binding per input, one for output
+    /// and one for metadata. So a `cat` for `n` inputs is estimated as needing
+    /// `n + 2` bindings.
+    const CAT_OVERHEAD: usize = 2;
+    const MAX_CAT_INPUTS: usize = MAX_BINDINGS as usize - CAT_OVERHEAD;
+
+    /// A single op can exceed `max_bindings` on its own (here a `cat` with many inputs), so the
+    /// binding check must also apply to the first op of a kernel.
+    /// Regression test for https://github.com/tracel-ai/burn/issues/6049.
+    #[test]
+    fn cat_exceeding_max_bindings_is_not_fused() {
+        let num_inputs = MAX_CAT_INPUTS + 1;
+        let mut fuser = TraceOperationFuser::new(MAX_BINDINGS, FuseSettings::default());
+        fuse_n_inputs_with_cat(num_inputs, &mut fuser);
+        assert_eq!(
+            fuser.len(),
+            0,
+            "a cat of {num_inputs} inputs (estimated {} bindings) should be rejected with max_bindings = {MAX_BINDINGS}",
+            num_inputs + CAT_OVERHEAD
+        );
+    }
+
+    /// Control for `cat_exceeding_max_bindings_is_not_fused`: The same `cat` fuses
+    /// when it fits. A rejection comes from the binding check, not from the op itself
+    #[test]
+    fn cat_within_max_bindings_is_fused() {
+        let num_inputs = MAX_CAT_INPUTS - 1;
+        let mut fuser = TraceOperationFuser::new(MAX_BINDINGS, FuseSettings::default());
+        fuse_n_inputs_with_cat(num_inputs, &mut fuser);
+        assert_eq!(
+            fuser.len(),
+            1,
+            "a cat of {num_inputs} inputs (estimated {} bindings) should be accepted with max_bindings = {MAX_BINDINGS}",
+            num_inputs + CAT_OVERHEAD
+        );
+    }
+
+    /// Control for `cat_exceeding_max_bindings_is_not_fused`: The same `cat` fuses
+    /// when it fits. A rejection comes from the binding check, not from the op itself
+    #[test]
+    fn cat_at_max_bindings_is_fused() {
+        let num_inputs = MAX_CAT_INPUTS;
+        let mut fuser = TraceOperationFuser::new(MAX_BINDINGS, FuseSettings::default());
+        fuse_n_inputs_with_cat(num_inputs, &mut fuser);
+        assert_eq!(
+            fuser.len(),
+            1,
+            "a cat of {num_inputs} inputs (estimated {} bindings) should be accepted with max_bindings = {MAX_BINDINGS}",
+            num_inputs + CAT_OVERHEAD
+        );
+    }
+
+    fn fuse_n_inputs_with_cat(n: usize, fuser: &mut TraceOperationFuser) {
+        let inputs: Vec<TensorIr> = (0..n as u64)
+            .map(|i| tensor(i, &[1], TensorStatus::ReadOnly))
+            .collect();
+        let output = tensor(n as u64, &[n], TensorStatus::NotInit);
+
+        let op = OperationIr::BaseFloat(BaseOperationIr::Cat(burn_ir::CatOpIr {
+            tensors: inputs,
+            dim: 0,
+            out: output,
+        }));
+        fuser.fuse(&op);
+    }
+
+    fn tensor(id: u64, shape: &[usize], status: TensorStatus) -> TensorIr {
+        TensorIr {
+            id: TensorId::new(id),
+            shape: Shape::from(shape),
+            status,
+            dtype: DType::F32,
+        }
     }
 }

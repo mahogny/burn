@@ -1,3 +1,6 @@
+use crate::modules::bounds::{self, Windows};
+use burn::instrument::{Bounds, compute};
+use burn::tensor::module::avg_pool_output_size;
 use burn_core as burn;
 
 use crate::PaddingConfig2d;
@@ -5,7 +8,7 @@ use burn::config::Config;
 use burn::module::Module;
 use burn::module::{Content, DisplaySettings, ModuleDisplay};
 use burn::tensor::Tensor;
-use burn::tensor::ops::PadMode;
+use burn::tensor::ops::AvgPoolOptions;
 
 use burn::tensor::module::avg_pool2d;
 
@@ -90,6 +93,34 @@ impl AvgPool2dConfig {
 }
 
 impl AvgPool2d {
+    /// The options the pool runs with, its padding resolved against `input`'s size.
+    fn options(&self, input: &Tensor<4>) -> AvgPoolOptions<2> {
+        let [_batch_size, _channels_in, height_in, width_in] = input.dims();
+        let (padding_height, padding_width) = self.padding.calculate_padding_2d_pairs(
+            height_in,
+            width_in,
+            &self.kernel_size,
+            &self.stride,
+        );
+
+        AvgPoolOptions::new(self.kernel_size)
+            .with_stride(self.stride)
+            .with_padding_pairs([padding_height, padding_width])
+            .with_count_include_pad(self.count_include_pad)
+            .with_ceil_mode(self.ceil_mode)
+    }
+
+    /// None where the pool cannot size its output, which it rejects.
+    fn bounds(&self, input: &Tensor<4>) -> Option<Bounds> {
+        let options = self.options(input);
+        let output_size = avg_pool_output_size(bounds::spatial(input), &options)?;
+        Some(
+            Windows::avg_pool(&options)
+                .over(input, output_size)
+                .resampling(input),
+        )
+    }
+
     /// Applies the forward pass on the input tensor.
     ///
     /// See [avg_pool2d](burn::tensor::module::avg_pool2d) for more information.
@@ -98,49 +129,17 @@ impl AvgPool2d {
     ///
     /// - input: `[batch_size, channels, height_in, width_in]`
     /// - output: `[batch_size, channels, height_out, width_out]`
+    #[compute(bounds = Self::bounds)]
     pub fn forward(&self, input: Tensor<4>) -> Tensor<4> {
-        let [_batch_size, _channels_in, height_in, width_in] = input.dims();
-
-        // Calculate padding as pairs - handles Same, Valid, and Explicit uniformly
-        let ((top, bottom), (left, right)) = self.padding.calculate_padding_2d_pairs(
-            height_in,
-            width_in,
-            &self.kernel_size,
-            &self.stride,
-        );
-
-        // TODO: Move asymmetric padding to functional level via PoolOptions
-        // See: https://github.com/tracel-ai/burn/issues/4362
-        // Handle asymmetric padding by applying explicit pad operation first
-        if top != bottom || left != right {
-            // Burn's pad takes (left, right, top, bottom) for the last two dimensions
-            let padded = input.pad((left, right, top, bottom), PadMode::Constant(0.0));
-            // Use zero padding for the pool operation since we already padded
-            avg_pool2d(
-                padded,
-                self.kernel_size,
-                self.stride,
-                [0, 0],
-                self.count_include_pad,
-                self.ceil_mode,
-            )
-        } else {
-            // Symmetric padding
-            avg_pool2d(
-                input,
-                self.kernel_size,
-                self.stride,
-                [top, left],
-                self.count_include_pad,
-                self.ceil_mode,
-            )
-        }
+        let options = self.options(&input);
+        avg_pool2d(input, options)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use burn::tensor::{Device, TensorData, Tolerance};
     use rstest::rstest;
 
     #[test]
@@ -200,6 +199,83 @@ mod tests {
         // Height: 4 + 1 + 3 = 8, output = (8 - 3) / 1 + 1 = 6
         // Width: 5 + 2 + 4 = 11, output = (11 - 3) / 1 + 1 = 9
         assert_eq!(output.dims(), [1, 2, 6, 9]);
+    }
+
+    #[test]
+    fn asymmetric_padding_excludes_pad_from_average() {
+        let device = Default::default();
+        let input = Tensor::<1>::from_data(
+            [
+                1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+                16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0, 24.0, 25.0,
+            ],
+            &device,
+        )
+        .reshape([1, 1, 5, 5]);
+        let pool = AvgPool2dConfig::new([2, 2])
+            .with_strides([2, 2])
+            .with_padding(PaddingConfig2d::Explicit(0, 0, 1, 1))
+            .with_count_include_pad(false)
+            .init();
+
+        let output = pool.forward(input);
+        let expected =
+            TensorData::from([[[[4.0f32, 6.0, 7.5], [14.0, 16.0, 17.5], [21.5, 23.5, 25.0]]]]);
+
+        output.to_data().assert_eq(&expected, true);
+    }
+
+    #[test]
+    fn fully_padded_windows_are_finite_and_count_flag_is_preserved() {
+        let device = Default::default();
+        let input = Tensor::from_data([[[[4.0f32]]]], &device);
+
+        let include_pad = AvgPool2dConfig::new([2, 2])
+            .with_strides([1, 1])
+            .with_padding(PaddingConfig2d::Explicit(2, 0, 0, 1))
+            .with_count_include_pad(true)
+            .init()
+            .forward(input.clone());
+        include_pad
+            .to_data()
+            .assert_eq(&TensorData::from([[[[0.0f32], [1.0]]]]), true);
+
+        let exclude_pad = AvgPool2dConfig::new([2, 2])
+            .with_strides([1, 1])
+            .with_padding(PaddingConfig2d::Explicit(2, 0, 0, 1))
+            .with_count_include_pad(false)
+            .init()
+            .forward(input);
+        exclude_pad
+            .to_data()
+            .assert_eq(&TensorData::from([[[[0.0f32], [4.0]]]]), true);
+    }
+
+    #[test]
+    fn asymmetric_padding_excludes_pad_from_gradients() {
+        let device = Device::default().autodiff();
+        let input = Tensor::ones([1, 1, 5, 5], &device).require_grad();
+        let pool = AvgPool2dConfig::new([2, 2])
+            .with_strides([2, 2])
+            .with_padding(PaddingConfig2d::Explicit(0, 0, 1, 1))
+            .with_count_include_pad(false)
+            .init();
+
+        let output = pool.forward(input.clone());
+        let gradients = output.sum().backward();
+        let expected = TensorData::from([[[
+            [0.25f32, 0.25, 0.25, 0.25, 0.5],
+            [0.25, 0.25, 0.25, 0.25, 0.5],
+            [0.25, 0.25, 0.25, 0.25, 0.5],
+            [0.25, 0.25, 0.25, 0.25, 0.5],
+            [0.5, 0.5, 0.5, 0.5, 1.0],
+        ]]]);
+
+        input
+            .grad(&gradients)
+            .unwrap()
+            .to_data()
+            .assert_approx_eq::<f32>(&expected, Tolerance::default());
     }
 
     #[test]

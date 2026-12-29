@@ -3,43 +3,40 @@ use crate::optim::{
     reduce::{ReduceFuser, ReduceFuserInfo, ReduceSettings},
     reduce_broadcasted::{
         ReduceBlockOptimInfo, ReduceBroadcastedOptimization, ReduceBroadcastedOptimizationInfo,
-        fuser::{
-            block::{ReduceBlockFuser, ReduceBlockFusionAnalysis, ReduceBroadcastedStatus},
-            full::ReduceBroadcastedFullFuser,
-            full_analyzer::FullFuserAnalyzer,
-        },
+        fuser::block::{ReduceBlockFuser, ReduceBlockFusionAnalysis, ReduceBroadcastedStatus},
     },
 };
 use burn_fusion::{FuserProperties, FuserStatus, OperationFuser};
 use burn_ir::OperationIr;
-use cubecl::Runtime;
 use std::sync::Arc;
 
 /// Fuses element wise operations around a reduce operation.
-pub struct ReduceBroadcastedFuser<R: Runtime> {
-    blocks: Vec<ReduceBlockFuser<R>>,
-    fuser_default: ReduceFuser<R>,
+pub struct ReduceBroadcastedFuser {
+    blocks: Vec<ReduceBlockFuser>,
+    fuser_default: ReduceFuser,
     num_ops: usize,
     state: ReduceBroadcastedStatus,
-    max_bindings: u32,
+    /// Whether nothing was fused or finished since the last reset, so a reset has nothing to undo.
+    /// The stream resets every fuser after each block it executes, and rebuilding the blocks
+    /// clones the default reduce fuser.
+    fresh: bool,
 }
 
-impl<R: Runtime> Clone for ReduceBroadcastedFuser<R> {
+impl Clone for ReduceBroadcastedFuser {
     fn clone(&self) -> Self {
         Self {
             blocks: self.blocks.clone(),
             fuser_default: self.fuser_default.clone(),
             num_ops: self.num_ops,
             state: self.state.clone(),
-            max_bindings: self.max_bindings,
+            fresh: self.fresh,
         }
     }
 }
 
-impl<R: Runtime> ReduceBroadcastedFuser<R> {
-    pub fn new(device: R::Device) -> Self {
+impl ReduceBroadcastedFuser {
+    pub fn new(device: cubecl::Device) -> Self {
         let fuser = ReduceFuser::new(device, ReduceSettings::Always);
-        let max_bindings = fuser.fuser.max_bindings;
         let block = ReduceBlockFuser::new(fuser.clone());
 
         Self {
@@ -47,48 +44,31 @@ impl<R: Runtime> ReduceBroadcastedFuser<R> {
             fuser_default: fuser,
             num_ops: 0,
             state: ReduceBroadcastedStatus::Starting,
-            max_bindings,
+            fresh: true,
         }
     }
 
-    /// Checks whether the full fuser and all fallback blocks together account for every
-    /// operation that has been registered across all blocks.
-    ///
-    /// This is a dry-run consistency check: it simulates finishing all blocks without
-    /// mutating any state, then verifies two invariants:
-    ///
-    /// 1. **Full fuser coverage** — the number of operations absorbed by the
-    ///    [`ReduceBroadcastedFullFuser`] matches the total operation count.
-    /// 2. **Fallback coverage** — the sum of operations across all fallback
-    ///    [`ReduceBlockOptimInfo`] entries also matches the total operation count.
-    ///
-    /// If either invariant fails, the fuser's state should be marked as
-    /// [`ReduceBroadcastedStatus::Abort`] because the optimization would produce
-    /// incorrect results.
+    /// Whether the blocks, finished, account for every operation registered across them: a
+    /// dry run that mutates nothing. Where they don't, the optimization would drop operations, so
+    /// the fuser closes instead.
     fn is_consistent(&self) -> bool {
-        let analyzer = FullFuserAnalyzer::new(&self.blocks);
-        let mut full = ReduceBroadcastedFullFuser::new(self.max_bindings, analyzer);
         let mut num_ops = 0;
-        let fallbacks = self
+        let blocks = self
             .blocks
             .clone()
             .iter_mut()
-            .map(|block| block.finish(&mut num_ops, &mut full))
+            .map(|block| block.finish(&mut num_ops))
             .collect::<Vec<_>>();
 
-        let mut num_ops_fallback = 0;
-
-        for f in fallbacks.iter() {
-            num_ops_fallback += match f {
+        let num_ops_blocks: usize = blocks
+            .iter()
+            .map(|block| match block {
                 ReduceBlockOptimInfo::Reduce(info) => info.len,
                 ReduceBlockOptimInfo::Elemwise(info) => info.num_ops_fused(),
-            };
-        }
+            })
+            .sum();
 
-        let full_fuser_covers_all = full.num_ops_fused() == num_ops;
-        let fallbacks_cover_all = num_ops_fallback == num_ops;
-
-        full_fuser_covers_all && fallbacks_cover_all
+        num_ops_blocks == num_ops
     }
 
     /// Fuses without checking consistency and the current state.
@@ -136,8 +116,9 @@ impl<R: Runtime> ReduceBroadcastedFuser<R> {
     }
 }
 
-impl<R: Runtime> OperationFuser<CubeOptimization<R>> for ReduceBroadcastedFuser<R> {
+impl OperationFuser<CubeOptimization> for ReduceBroadcastedFuser {
     fn fuse(&mut self, operation: &OperationIr) {
+        self.fresh = false;
         if matches!(
             &self.state,
             ReduceBroadcastedStatus::Closed | ReduceBroadcastedStatus::Abort
@@ -160,29 +141,28 @@ impl<R: Runtime> OperationFuser<CubeOptimization<R>> for ReduceBroadcastedFuser<
         }
     }
 
-    fn finish(&mut self) -> CubeOptimization<R> {
-        let analyzer = FullFuserAnalyzer::new(&self.blocks);
-        let mut full = ReduceBroadcastedFullFuser::new(self.max_bindings, analyzer);
+    fn finish(&mut self) -> CubeOptimization {
+        self.fresh = false;
         let mut num_ops = 0;
-        let fallbacks = self
+        let blocks = self
             .blocks
             .iter_mut()
-            .map(|block| block.finish(&mut num_ops, &mut full))
+            .map(|block| block.finish(&mut num_ops))
             .collect::<Vec<_>>();
 
-        let broadcasted = Arc::new(full.finish());
-        let info = Arc::new(ReduceBroadcastedOptimizationInfo {
-            fallbacks,
-            broadcasted,
-        });
+        let info = Arc::new(ReduceBroadcastedOptimizationInfo { blocks });
         CubeOptimization::new(ReduceBroadcastedOptimization { info, num_ops })
     }
 
     fn reset(&mut self) {
+        if self.fresh {
+            return;
+        }
         let block = ReduceBlockFuser::new(self.fuser_default.clone());
         self.blocks = vec![block];
         self.num_ops = 0;
         self.state = ReduceBroadcastedStatus::Starting;
+        self.fresh = true;
     }
 
     fn status(&self) -> FuserStatus {
@@ -218,7 +198,7 @@ impl<R: Runtime> OperationFuser<CubeOptimization<R>> for ReduceBroadcastedFuser<
         self.num_ops
     }
 
-    fn clone_dyn(&self) -> Box<dyn OperationFuser<CubeOptimization<R>>> {
+    fn clone_dyn(&self) -> Box<dyn OperationFuser<CubeOptimization>> {
         Box::new(self.clone())
     }
 }
@@ -232,12 +212,10 @@ mod tests {
 
     use super::*;
 
-    type Run = cubecl::TestRuntime;
-
     #[test]
     fn reduce_broadcast_workflow_1() {
-        let device: <Run as Runtime>::Device = Default::default();
-        let mut fuser = ReduceBroadcastedFuser::<Run>::new(device);
+        let device: cubecl::Device = Default::default();
+        let mut fuser = ReduceBroadcastedFuser::new(device);
         let (tensor1_out, tensor1) = tensor(0, &[1, 2], TensorStatus::ReadWrite);
         let (tensor2_out, tensor2) = tensor(1, &[1, 0], TensorStatus::ReadWrite);
 
@@ -314,8 +292,8 @@ mod tests {
 
     #[test]
     fn reduce_broadcast_workflow_2() {
-        let device: <Run as Runtime>::Device = Default::default();
-        let mut fuser = ReduceBroadcastedFuser::<Run>::new(device);
+        let device: cubecl::Device = Default::default();
+        let mut fuser = ReduceBroadcastedFuser::new(device);
         let (tensor1_out, tensor1) = tensor(0, &[1, 2], TensorStatus::ReadWrite);
         // An existing tensor
         let (_tensor2_out, mut tensor2) = tensor(2, &[1, 2], TensorStatus::ReadOnly);

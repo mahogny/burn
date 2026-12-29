@@ -7,27 +7,20 @@ use crate::engine::trace::{FuseResources, RegisterTensor, TensorView};
 use burn_fusion::stream::Context;
 use burn_ir::{TensorIr, TensorStatus};
 use burn_std::quantization::params_shape;
-use cubecl::Runtime;
-use std::marker::PhantomData;
 
 /// Fetch and register [input handles](HandleInput). Also identifies potential inputs that
-/// can be used inplace and/or as the [reference layout](super::super::ir::RefLayout).
-pub struct InputPlanner<'a, R: Runtime> {
+/// can be used inplace and/or as the [reference layout](crate::engine::codegen::ir::RefLayout).
+pub struct InputPlanner<'a> {
     resources: &'a FuseResources,
     blocks: &'a Vec<FuseBlock>,
-    _r: PhantomData<R>,
 }
 
-impl<'a, R: Runtime> InputPlanner<'a, R> {
+impl<'a> InputPlanner<'a> {
     pub fn new(resources: &'a FuseResources, blocks: &'a Vec<FuseBlock>) -> Self {
-        Self {
-            resources,
-            blocks,
-            _r: PhantomData,
-        }
+        Self { resources, blocks }
     }
 
-    pub fn run(self, context: &mut Context<CubeFusionHandle<R>>, plan: &mut LaunchPlan<'a, R>) {
+    pub fn run(self, context: &mut Context<CubeFusionHandle>, plan: &mut LaunchPlan<'a>) {
         for (pos, input) in self.resources.inputs.iter().enumerate() {
             match input {
                 RegisterTensor::Normal(tensor_relative, precision) => {
@@ -39,9 +32,12 @@ impl<'a, R: Runtime> InputPlanner<'a, R> {
                     // a clone in the container during planning made `can_mut()` always
                     // false, disabling every in-place alias. On execution failure the
                     // handle is restored by [FuseTraceLauncher::rollback](super::base).
+                    // A fused kernel reads its inputs as rows, so a storage-tiled one is laid
+                    // back in rows first.
                     let handle = context
                         .handles
-                        .get_handle(&tensor_global.id, &tensor_relative.status);
+                        .get_handle(&tensor_global.id, &tensor_relative.status)
+                        .untile(tensor_global.shape.clone());
 
                     let mut new_strides = handle.strides.clone();
 
@@ -107,10 +103,10 @@ impl<'a, R: Runtime> InputPlanner<'a, R> {
 
     fn analyze(
         &self,
-        plan: &mut LaunchPlan<'a, R>,
+        plan: &mut LaunchPlan<'a>,
         pos: usize,
         tensor_relative: &'a TensorIr,
-        handle: &CubeFusionHandle<R>,
+        handle: &CubeFusionHandle,
     ) {
         if !self
             .resources
@@ -135,10 +131,10 @@ impl<'a, R: Runtime> InputPlanner<'a, R> {
     /// Analyzes if the given tensor can be used inplace in one of the block.
     fn analyze_normal(
         &self,
-        plan: &mut LaunchPlan<'a, R>,
+        plan: &mut LaunchPlan<'a>,
         pos: usize,
         tensor_relative: &'a TensorIr,
-        handle: &CubeFusionHandle<R>,
+        handle: &CubeFusionHandle,
     ) {
         enum BlockInplaceSelection {
             Notinit,
@@ -174,7 +170,12 @@ impl<'a, R: Runtime> InputPlanner<'a, R> {
                 // TODO: Autotune trials run on forked contexts whose extra handle clone
                 // makes `can_mut()` false, so trials never alias: the tuner measures the
                 // non-aliased kernel while the winner then executes the aliased one.
-                if self.blocks[idx].settings.inplace && handle.handle.can_mut() {
+                // Whether another clone of the handle is still alive depends on timing, and a
+                // capture's recorded run must allocate exactly what its planning runs did.
+                if self.blocks[idx].settings.inplace
+                    && handle.handle.can_mut()
+                    && !handle.client.is_capturing()
+                {
                     block_plan.potential_inplaces.push(PotentialInplace {
                         input_pos: pos,
                         tensor_relative,

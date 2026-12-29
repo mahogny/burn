@@ -6,12 +6,12 @@
 //! client's cached optimization — it turns a recurring computation (e.g. a model block per step)
 //! into one registration plus cheap replays.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use burn_std::sync::Arc;
 
 use burn_backend::Slice;
 use burn_ir::{
-    BackendIr, GraphBindings, GraphIr, IrVisitorMut, OperationIr, ScalarIr, TensorId, TensorIr,
+    GraphBindings, GraphIr, IrBackend, IrVisitorMut, OperationIr, ScalarIr, TensorId, TensorIr,
 };
 use hashbrown::HashMap;
 use portable_atomic::{AtomicU64, Ordering};
@@ -101,7 +101,7 @@ impl Graph {
     /// operations directly into their interpreter without first allocating a second operation
     /// vector. Non-executing consumers use [`bind`](Self::bind) to collect
     /// the same traversal.
-    fn for_each_bound_operation(
+    pub(crate) fn for_each_bound_operation(
         &self,
         bindings: GraphBindings,
         mut visit: impl FnMut(OperationIr),
@@ -131,7 +131,7 @@ impl Graph {
     ///
     /// This is the executing counterpart of [`bind`](Self::bind): it hands
     /// each bound operation to [`TensorInterpreter::register_op`] in its original order.
-    pub fn replay<B: BackendIr>(
+    pub fn replay<B: IrBackend>(
         &self,
         interpreter: &mut TensorInterpreter<B>,
         bindings: GraphBindings,
@@ -182,7 +182,10 @@ impl IrVisitorMut for BindingVisitor<'_> {
 mod tests {
     use super::*;
     use burn_backend::{DType, Shape, Slice};
-    use burn_ir::{BaseOperationIr, CustomOpIr, ScalarIr, SliceOpIr, TensorStatus};
+    use burn_ir::{
+        BaseOperationIr, CustomOpIr, NumericOperationIr, PadModeIr, PadOpIr, ScalarIr, SliceOpIr,
+        TensorStatus,
+    };
 
     fn tensor(id: u64, shape: [usize; 2]) -> TensorIr {
         TensorIr {
@@ -283,5 +286,85 @@ mod tests {
         };
         assert_eq!(first_head.outputs[0].id, first_tail.inputs[0].id);
         assert_ne!(first_head.outputs[0].id, second_head.outputs[0].id);
+    }
+
+    #[test]
+    fn bind_resolves_random_keys() {
+        use burn_backend::{Distribution, RandomKey};
+        use burn_ir::{FloatOperationIr, RandomOpIr};
+
+        let graph = Graph::new(vec![
+            OperationIr::Float(
+                DType::F32,
+                FloatOperationIr::Random(RandomOpIr::create(
+                    [0].into(),
+                    DType::F32,
+                    Distribution::Default,
+                    RandomKey::new(0),
+                    || TensorId::new(0),
+                )),
+            ),
+            OperationIr::NumericInt(
+                DType::I32,
+                NumericOperationIr::IntRandom(RandomOpIr::create(
+                    [0].into(),
+                    DType::I32,
+                    Distribution::Default,
+                    RandomKey::new(1),
+                    || TensorId::new(1),
+                )),
+            ),
+        ]);
+        let bound = graph.bind(GraphBindings {
+            tensors: vec![],
+            shapes: vec![12],
+            scalars: vec![ScalarIr::UInt(7), ScalarIr::UInt(19)],
+            ranges: vec![],
+        });
+        let keys: Vec<RandomKey> = bound
+            .operations
+            .iter()
+            .map(|op| match op {
+                OperationIr::Float(_, FloatOperationIr::Random(desc))
+                | OperationIr::NumericInt(_, NumericOperationIr::IntRandom(desc)) => desc.key(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(keys, [RandomKey::new(7), RandomKey::new(19)]);
+    }
+
+    #[test]
+    fn bind_resolves_pad_constant_scalar() {
+        let relative_input = tensor(0, [0, 1]);
+        let relative_output = tensor(1, [2, 3]);
+        let graph = Graph::new(vec![OperationIr::NumericFloat(
+            DType::F32,
+            NumericOperationIr::Pad(PadOpIr {
+                input: relative_input.clone(),
+                out: relative_output.clone(),
+                padding: vec![(1, 0), (0, 2)],
+                mode: PadModeIr::Constant(ScalarIr::UInt(0)),
+            }),
+        )]);
+
+        let bound = graph.bind(GraphBindings {
+            tensors: vec![
+                (relative_input.id, TensorId::new(100)),
+                (relative_output.id, TensorId::new(101)),
+            ],
+            shapes: vec![2, 3, 3, 5],
+            scalars: vec![ScalarIr::Float(6.5)],
+            ranges: vec![],
+        });
+
+        let OperationIr::NumericFloat(_, NumericOperationIr::Pad(desc)) = &bound.operations[0]
+        else {
+            panic!("expected bound pad operation");
+        };
+        assert_eq!(desc.input.id, TensorId::new(100));
+        assert_eq!(desc.out.id, TensorId::new(101));
+        assert_eq!(desc.input.shape, Shape::new([2, 3]));
+        assert_eq!(desc.out.shape, Shape::new([3, 5]));
+        assert_eq!(desc.mode, PadModeIr::Constant(ScalarIr::Float(6.5)));
     }
 }

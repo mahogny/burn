@@ -1,27 +1,29 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+//! The CUDA runtime for [Burn](https://github.com/tracel-ai/burn)'s CubeCL backend, for NVIDIA
+//! GPUs.
+//!
+//! Applications enable Burn's `cuda` feature and create a device with `Device::cuda(index)`;
+//! they do not need this crate directly. [`Cuda`] is the backend type under the name of this
+//! runtime: every CubeCL runtime shares the same backend, and a tensor's device says which one it
+//! runs on.
+//!
+//! The CUDA driver is loaded at runtime, so building does not require the CUDA toolkit.
+//!
+//! # Feature flags
+//!
+//! - `std` (default): standard library support.
+//! - `fusion` (default): kernel fusion.
+//! - `autotune` (default): benchmark kernel variants at runtime and keep the fastest.
+
 extern crate alloc;
 
-use burn_cubecl::CubeBackend;
 pub use cubecl::cuda::CudaDevice;
-use cubecl::{
-    cuda::CudaRuntime,
-    throughput::{ThroughputKey, ThroughputValue},
-};
 
-#[cfg(not(feature = "fusion"))]
-pub type Cuda = CubeBackend<CudaRuntime>;
-
-#[cfg(feature = "fusion")]
-pub type Cuda = burn_fusion::Fusion<CubeBackend<CudaRuntime>>;
-
-/// Measure peak throughput on a CUDA `device` for each of the given `keys`.
-pub fn device_throughput(
-    device: &CudaDevice,
-    keys: &[ThroughputKey],
-) -> alloc::vec::Vec<ThroughputValue> {
-    cubecl::std::throughput::device_throughput::<CudaRuntime>(device, keys)
-}
+/// The cubecl backend, under the name of the runtime this crate compiles in.
+/// Every cubecl backend is the same type — a tensor's device is what says which
+/// runtime it runs on.
+pub type Cuda = burn_cubecl::Cube;
 
 #[cfg(all(test, not(target_os = "macos")))]
 mod tests {
@@ -31,9 +33,11 @@ mod tests {
     #[test]
     fn should_support_dtypes() {
         type B = Cuda;
-        let device = CudaDevice::default();
-        let scheme = device.defaults().quantization.scheme;
+        let device = cubecl::Device::Cuda(CudaDevice::default());
+        let defaults = device.defaults();
+        let scheme = defaults.quantization.scheme;
 
+        assert!(B::supports_dtype(&device, DType::F64));
         assert!(B::supports_dtype(&device, DType::F32));
         assert!(B::supports_dtype(&device, DType::Flex32));
         assert!(B::supports_dtype(&device, DType::F16));
@@ -46,10 +50,8 @@ mod tests {
         assert!(B::supports_dtype(&device, DType::U32));
         assert!(B::supports_dtype(&device, DType::U16));
         assert!(B::supports_dtype(&device, DType::U8));
-        assert!(B::supports_dtype(&device, DType::Bool(BoolStore::Native)));
+        assert!(!B::supports_dtype(&device, DType::Bool(BoolStore::Native)));
+        assert!(B::supports_dtype(&device, defaults.bool_dtype.into()));
         assert!(B::supports_dtype(&device, DType::QFloat(scheme)));
-
-        // Currently not registered in supported types
-        assert!(!B::supports_dtype(&device, DType::F64));
     }
 }

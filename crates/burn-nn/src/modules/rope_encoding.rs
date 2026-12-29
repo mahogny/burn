@@ -1,10 +1,11 @@
+use burn::instrument::{self, Bounds, compute};
 use burn_core as burn;
 
 use alloc::vec;
 use burn::config::Config;
 use burn::module::{Content, DisplaySettings, Module, ModuleDisplay};
 use burn::tensor::Int;
-use burn::tensor::{Device, Tensor};
+use burn::tensor::{Device, Tensor, assert_shape};
 use core::ops::Range;
 
 #[cfg(not(feature = "std"))]
@@ -132,6 +133,21 @@ impl ModuleDisplay for RotaryEncoding {
 
 #[allow(clippy::single_range_in_vec_init)]
 impl RotaryEncoding {
+    /// The floor for a rotation alone: read the input and the frequencies of its positions once,
+    /// write the output once. The rotation is a pass over the same bytes, so no arithmetic is
+    /// declared. None below rank 2, which the rotation rejects.
+    fn bounds<const D: usize>(&self, x: &Tensor<D>) -> Option<Bounds> {
+        let [_, d_model, components] = self.freq_complex.dims();
+        let positions = x.dims()[D.checked_sub(2)?];
+        let frequencies = positions * d_model * components * self.freq_complex.dtype().size();
+        Some(Bounds {
+            read: instrument::tensor_bytes(x) + frequencies as u64,
+            write: instrument::tensor_bytes(x),
+            flops: 0,
+            fp4_flops: 0,
+        })
+    }
+
     /// Applies rotary positional encoding to a tensor of dimensions (..., seq_len, d_model)
     ///
     /// # Arguments:
@@ -143,7 +159,7 @@ impl RotaryEncoding {
     /// Output tensor with the same shape as input tensor after applying rotary encoding.
     ///
     /// # Panics
-    /// If the input tensor does not have at least 2 dimensions for sequence length and hidden dimension.
+    /// If the input has fewer than 2 dimensions or its last axis is not `d_model`.
     pub fn forward<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
         self.apply(x, 0)
     }
@@ -160,19 +176,18 @@ impl RotaryEncoding {
     /// Output tensor with the same shape as input tensor after applying rotary encoding.
     ///
     /// # Panics
-    /// If the input tensor does not have at least 2 dimensions for sequence length and hidden dimension.
+    /// If the input has fewer than 2 dimensions or its last axis is not `d_model`.
+    #[compute(bounds = self.bounds(&x))]
     pub fn apply<const D: usize>(&self, x: Tensor<D>, start: usize) -> Tensor<D> {
-        assert!(
-            D >= 2,
-            "Input tensor must have at least 2 dimensions for sequence length and hidden dimension"
-        );
+        let [_, d_model, _] = self.freq_complex.dims();
+        assert_shape!(x, [.., _, d_model]);
 
         let device = x.device();
         let input_shape = x.shape();
 
         // Extract the sequence length and embedding dimension, other dimensions are kept generic
         // to allow both 3D and 4D tensors i.e. batch_size or (batch_size, num_heads)
-        let (seq_len, d_model) = (x.dims()[D - 2], x.dims()[D - 1]);
+        let seq_len = x.dims()[D - 2];
         let dummy_dim_size = input_shape.num_elements() / (seq_len * d_model);
 
         // Create a dummy tensor with signed ones based on the 2D rotation matrix
@@ -284,6 +299,48 @@ mod tests {
     use super::*;
     use burn::tensor::Tolerance;
     type FT = f32;
+
+    /// A rotation reads the frequencies of the positions it rotates, not the whole table.
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_rotation_reads_the_frequencies_of_its_positions() {
+        let device = Default::default();
+        let rope = RotaryEncodingConfig::new(10, 4).init(&device);
+        let x = Tensor::<3>::zeros([2, 3, 4], &device);
+
+        let recorded = crate::recording::recorded(|| {
+            rope.forward(x);
+        });
+
+        assert_eq!(recorded.lines(), ["rotary encoding"]);
+        assert_eq!(
+            recorded.declared("rotary encoding"),
+            Some(Bounds {
+                read: (2 * 3 * 4 + 3 * 4 * 2) * 4,
+                write: 2 * 3 * 4 * 4,
+                flops: 0,
+                fp4_flops: 0,
+            })
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "assert_shape!(x, [.., _, d_model]): axis 2 expected 4, got 6")]
+    fn input_d_model_must_match() {
+        let device = Default::default();
+        let rotary_encoding = RotaryEncodingConfig::new(10, 4).init(&device);
+        let _ = rotary_encoding.forward(Tensor::<3>::zeros([1, 5, 6], &device));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "assert_shape!(x, [.., _, d_model]): expected rank at least 2, got 1"
+    )]
+    fn input_rank_must_be_at_least_two() {
+        let device = Default::default();
+        let rotary_encoding = RotaryEncodingConfig::new(10, 4).init(&device);
+        let _ = rotary_encoding.forward(Tensor::<1>::zeros([4], &device));
+    }
 
     #[test]
     fn test_rotary_encoding_forward() {
@@ -565,9 +622,21 @@ mod tests {
     #[test]
     fn test_rotary_encoding_shift_multiple() {
         let device = Default::default();
+        let input =
+            Tensor::<3>::from_floats([[[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]], &device);
+        let expected_output = RotaryEncodingConfig::new(10, 4)
+            .init(&device)
+            .apply(input.clone(), 5);
+
+        // The second shift keeps part of a window that no longer starts at 0.
         let mut rotary_encoding = RotaryEncodingConfig::new(4, 4).init(&device);
         rotary_encoding.shift(2);
         rotary_encoding.shift(5);
+
+        rotary_encoding
+            .apply(input, 0)
+            .into_data()
+            .assert_approx_eq::<FT>(&expected_output.into_data(), Tolerance::default());
     }
 
     #[test]

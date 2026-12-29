@@ -39,13 +39,18 @@ impl<M: LearnerModel> SingleDeviceValidEpoch<M> {
         let model = learner.model().valid();
 
         let mut iterator = self.dataloader.iter();
+        interrupter.fail_on_error(processor.process_valid(LearnerEvent::StartSplit {
+            epoch_number: epoch,
+            progress: iterator.progress(),
+        }));
         let mut iteration = 0;
 
-        while let Some(item) = iterator.next() {
+        while !interrupter.should_stop() {
+            let Some(item) = iterator.next() else { break };
             let item = match item {
                 Ok(item) => item,
                 Err(err) => {
-                    interrupter.stop(Some(&format!("dataset error during validation: {err}")));
+                    interrupter.fail(err);
                     break;
                 }
             };
@@ -55,12 +60,21 @@ impl<M: LearnerModel> SingleDeviceValidEpoch<M> {
             let item = InferenceStep::step(&model, item);
             let item = TrainingItem::new(item, progress, Some(iteration), None);
 
-            processor.process_valid(LearnerEvent::ProcessedItem(item));
+            interrupter.fail_on_error(processor.process_valid(LearnerEvent::ProcessedItem(item)));
 
             if interrupter.should_stop() {
                 break;
             }
         }
+        interrupter.fail_on_error(processor.flush());
+
+        let mut progress = iterator.progress();
+        if !interrupter.should_stop() {
+            progress.resolve_total();
+        }
+        interrupter
+            .fail_on_error(processor.process_valid(LearnerEvent::EndSplit { epoch, progress }));
+        interrupter.fail_on_error(processor.flush());
     }
 }
 
@@ -89,20 +103,24 @@ impl<M: LearnerModel> SingleDeviceTrainEpoch<M> {
 
         // Single device / dataloader
         let mut iterator = self.dataloader.iter();
+        interrupter.fail_on_error(processor.process_train(LearnerEvent::StartSplit {
+            epoch_number: epoch,
+            progress: iterator.progress(),
+        }));
         let mut iteration = 0;
         let mut accumulator = GradientsAccumulator::new();
         let mut accumulation_current = 0;
 
-        while let Some(item) = iterator.next() {
-            let item = match item {
-                Ok(item) => item,
-                Err(err) => {
-                    interrupter.stop(Some(&format!("dataset error during training: {err}")));
+        while !interrupter.should_stop() {
+            let item = match iterator.next() {
+                Some(Ok(item)) => item,
+                None => break,
+                Some(Err(err)) => {
+                    interrupter.fail(err);
                     break;
                 }
             };
             iteration += 1;
-            learner.lr_step();
             log::info!("Iteration {iteration}");
 
             let progress = iterator.progress();
@@ -116,11 +134,29 @@ impl<M: LearnerModel> SingleDeviceTrainEpoch<M> {
                     if accumulation <= accumulation_current {
                         let grads = accumulator.grads();
 
+                        learner.lr_step();
                         learner.optimizer_step(grads);
+                        interrupter.fail_on_error(processor.process_train(
+                            LearnerEvent::OptimizerStep(
+                                crate::metric::optimizer::OptimizerStepOutput::new(
+                                    learner.lr_current(),
+                                ),
+                            ),
+                        ));
                         accumulation_current = 0;
                     }
                 }
-                None => learner.optimizer_step(item.grads),
+                None => {
+                    learner.lr_step();
+                    learner.optimizer_step(item.grads);
+                    interrupter.fail_on_error(processor.process_train(
+                        LearnerEvent::OptimizerStep(
+                            crate::metric::optimizer::OptimizerStepOutput::new(
+                                learner.lr_current(),
+                            ),
+                        ),
+                    ));
+                }
             }
 
             let item = TrainingItem::new(
@@ -130,11 +166,29 @@ impl<M: LearnerModel> SingleDeviceTrainEpoch<M> {
                 Some(learner.lr_current()),
             );
 
-            processor.process_train(LearnerEvent::ProcessedItem(item));
+            interrupter.fail_on_error(processor.process_train(LearnerEvent::ProcessedItem(item)));
 
             if interrupter.should_stop() {
                 break;
             }
         }
+        // Drain pending reports before deciding whether to apply the final window.
+        interrupter.fail_on_error(processor.flush());
+        if accumulation_current > 0 && !interrupter.should_stop() {
+            let grads = accumulator.grads();
+            learner.lr_step();
+            learner.optimizer_step(grads);
+            interrupter.fail_on_error(processor.process_train(LearnerEvent::OptimizerStep(
+                crate::metric::optimizer::OptimizerStepOutput::new(learner.lr_current()),
+            )));
+        }
+
+        let mut progress = iterator.progress();
+        if !interrupter.should_stop() {
+            progress.resolve_total();
+        }
+        interrupter
+            .fail_on_error(processor.process_train(LearnerEvent::EndSplit { epoch, progress }));
+        interrupter.fail_on_error(processor.flush());
     }
 }

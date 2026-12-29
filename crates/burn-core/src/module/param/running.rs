@@ -1,19 +1,12 @@
 use super::ParamId;
 use crate::module::{
-    AutodiffModule, Content, Module, ModuleDisplay, ModuleDisplayDefault, ModuleMapper,
-    ModuleVisitor, Param,
+    Content, Module, ModuleDisplay, ModuleDisplayDefault, ModuleMapper, ModuleVisitor, Param,
 };
 
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
-#[cfg(target_has_atomic = "ptr")]
-use alloc::sync::Arc;
-
-#[cfg(not(target_has_atomic = "ptr"))]
-use portable_atomic_util::Arc;
-
-use burn_std::sync::Mutex;
+use burn_std::sync::{Arc, Mutex};
 use burn_tensor::{Device, Tensor};
 
 #[cfg(feature = "std")]
@@ -29,12 +22,16 @@ mod threading {
 
 #[cfg(not(feature = "std"))]
 mod threading {
-    pub(super) use burn_std::sync::ThreadId;
     pub(super) use hashbrown::HashMap;
+
+    /// Without `std` there is no thread id, and no_std targets are assumed to be single-threaded,
+    /// so every update is recorded under this one key.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(super) struct ThreadId;
 
     #[inline(always)]
     pub(super) fn get_thread_current_id() -> ThreadId {
-        panic!("Current thread id is not available")
+        ThreadId
     }
 }
 
@@ -45,7 +42,8 @@ use threading::*;
 ///
 /// # Note
 ///
-/// The state value is the average of all updates on all threads.
+/// The state value is the average of all updates on all threads. Without `std`, targets are assumed
+/// to be single-threaded, and every update is recorded as coming from the same thread.
 #[derive(Clone, Debug)]
 pub struct RunningState<V> {
     id: ParamId,
@@ -79,17 +77,17 @@ impl<const D: usize> Module for RunningState<Tensor<D>> {
     }
 
     fn map<M: ModuleMapper>(self, mapper: &mut M) -> Self {
-        // A module can have pending updates (for example, BatchNorm statistics
-        // produced by a constructor's shape-probing forward pass). Flush them
-        // before a mapper replaces the visible value so a later `valid()` does
-        // not overwrite freshly loaded checkpoint state with stale updates.
+        // Flush pending updates first, so a later `valid()` does not overwrite the value the
+        // mapper installs (such as a loaded checkpoint) with stale statistics.
         self.sync();
         let mut tensor = self.value.lock();
         let param = Param::initialized(self.id, tensor.clone());
         let param_out = mapper.map_float(param);
         let (_, tensor_out, _) = param_out.consume();
 
-        *tensor = tensor_out;
+        // Running state is a buffer, not an optimizer target. Mappers may transform its value,
+        // but must not make it require gradients.
+        *tensor = tensor_out.set_require_grad(false);
         core::mem::drop(tensor);
 
         self
@@ -117,6 +115,24 @@ impl<const D: usize> Module for RunningState<Tensor<D>> {
         }
 
         devices
+    }
+
+    fn materialize(self) -> Self {
+        self
+    }
+
+    fn valid(&self) -> Self {
+        self.sync();
+        let value = self.value();
+
+        RunningState::with_id(self.id, value.without_autodiff())
+    }
+
+    fn train(self) -> Self {
+        self.sync();
+        let value = self.value();
+
+        RunningState::with_id(self.id, Tensor::from_inner(value))
     }
 }
 
@@ -218,22 +234,6 @@ impl<const D: usize> RunningState<Tensor<D>> {
             let mut value_old = self.value.lock();
             *value_old = value;
         }
-    }
-}
-
-impl<const D: usize> AutodiffModule for RunningState<Tensor<D>> {
-    fn valid(&self) -> Self {
-        self.sync();
-        let value = self.value();
-
-        RunningState::with_id(self.id, value.no_grad())
-    }
-
-    fn from_inner(module: Self) -> Self {
-        module.sync();
-        let value = module.value();
-
-        RunningState::with_id(module.id, Tensor::from_inner(value))
     }
 }
 

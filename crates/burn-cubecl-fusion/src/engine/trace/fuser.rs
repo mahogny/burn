@@ -10,12 +10,13 @@ use super::{FuseTrace, RegisteredTensors};
 use crate::engine::trace::{TensorView, block::QuantInput};
 use burn_fusion::stream::ScalarId;
 use burn_ir::{ScalarIr, TensorIr};
+use burn_std::quantization::inner_level;
 use burn_std::{DType, Shape};
 
 #[derive(Clone, Debug)]
 /// It is responsible to create a [trace](FuseTrace) composed of multiple [blocks](super::block::FuseBlock).
 ///
-/// It mostly handles the [resources](KernelResources) needed by the generated fused kernel, and
+/// It mostly handles the [resources](FuseResources) needed by the generated fused kernel, and
 /// delegates most of the work to the [block builder](FuseBlockBuilder).
 pub struct TraceFuser {
     settings: FuseSettings,
@@ -192,7 +193,7 @@ impl TraceFuser {
         let (precision, precision_scales) = match tensor.dtype {
             DType::QFloat(scheme) => (
                 FuseType::from_quant_scheme(scheme)?,
-                FuseType::from_scale_dtype(scheme.scale_dtype())?,
+                FuseType::from_scale_dtype(inner_level(&scheme).dtype)?,
             ),
             _ => return None,
         };

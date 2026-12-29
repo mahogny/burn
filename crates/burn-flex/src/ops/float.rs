@@ -2,23 +2,50 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use burn_backend::RandomKey;
 use burn_backend::{
-    DType, Distribution, ExecutionError, FloatDType, Scalar, TensorData, TensorMetadata,
+    DType, Distribution, Element, ExecutionError, FloatDType, Scalar, TensorData, TensorMetadata,
     ops::{FloatTensorOps, GridSampleOptions, IntTensorOps},
     tensor::{BoolTensor, Device, FloatTensor, IntTensor},
 };
 use burn_std::{Bytes, IntDType, Shape, Slice, bf16, f16};
-#[cfg(not(feature = "std"))]
-#[allow(unused_imports)]
-use num_traits::Float;
+use num_traits::{Float, ToPrimitive};
 
 use crate::Layout;
-use num_traits::ToPrimitive;
-
 use crate::ops::binary::{BinaryOp, binary_op, scalar_op};
 use crate::ops::matmul;
 use crate::ops::unary;
 use crate::{Flex, FlexTensor};
+
+/// Python/PyTorch-style remainder: result has same sign as divisor.
+#[inline]
+fn remainder_float<T: Float>(a: T, b: T) -> T {
+    let r = a % b;
+    if r != T::zero() && (r < T::zero()) != (b < T::zero()) {
+        r + b
+    } else {
+        r
+    }
+}
+
+fn powi_float<T: Float>(base: T, exponent: i32) -> T {
+    // Keep the exponent integer: native powi can lower to powf on some targets.
+    let magnitude = exponent.unsigned_abs() as usize;
+    if exponent < 0 {
+        // Computing base^magnitude first can overflow even when its reciprocal is
+        // representable (e.g. 2^-149 in f32). Invert the half power instead.
+        // Taking 1/base first would amplify its rounding error for large exponents.
+        let reciprocal = num_traits::pow(base, magnitude / 2).recip();
+        let result = reciprocal * reciprocal;
+        if magnitude & 1 == 1 {
+            result / base
+        } else {
+            result
+        }
+    } else {
+        num_traits::pow(base, magnitude)
+    }
+}
 
 impl FloatTensorOps<Flex> for Flex {
     fn float_from_data(data: TensorData, _device: &Device<Flex>) -> FloatTensor<Flex> {
@@ -30,9 +57,10 @@ impl FloatTensorOps<Flex> for Flex {
         distribution: Distribution,
         _device: &Device<Flex>,
         dtype: FloatDType,
+        key: RandomKey,
     ) -> FloatTensor<Flex> {
-        let mut seed = crate::backend::SEED.lock();
-        let mut rng = seed.take().unwrap_or_else(crate::backend::get_seeded_rng);
+        use burn_std::rand::SeedableRng;
+        let mut rng = crate::backend::FlexRng::seed_from_u64(key.seed());
         let data = match dtype {
             FloatDType::F64 => TensorData::random::<f64, _, _>(shape, distribution, &mut rng),
             FloatDType::F32 | FloatDType::Flex32 => {
@@ -41,7 +69,6 @@ impl FloatTensorOps<Flex> for Flex {
             FloatDType::F16 => TensorData::random::<f16, _, _>(shape, distribution, &mut rng),
             FloatDType::BF16 => TensorData::random::<bf16, _, _>(shape, distribution, &mut rng),
         };
-        *seed = Some(rng);
         FlexTensor::from_data(data)
     }
 
@@ -166,24 +193,21 @@ impl FloatTensorOps<Flex> for Flex {
 
     fn float_remainder(lhs: FloatTensor<Flex>, rhs: FloatTensor<Flex>) -> FloatTensor<Flex> {
         // Python/PyTorch-style remainder: result has same sign as divisor
-        binary_op(
-            lhs,
-            rhs,
-            |a, b| ((a % b) + b) % b,
-            |a, b| ((a % b) + b) % b,
-            None,
-        )
+        binary_op(lhs, rhs, remainder_float, remainder_float, None)
     }
 
     fn float_remainder_scalar(lhs: FloatTensor<Flex>, rhs: Scalar) -> FloatTensor<Flex> {
-        let rhs_val = rhs.to_f64().unwrap();
         // Python/PyTorch-style remainder: result has same sign as divisor
-        scalar_op(
-            lhs,
-            rhs_val,
-            |a, b| ((a % b) + b) % b,
-            |a, b| ((a % b) + b) % b,
-        )
+        scalar_op(lhs, rhs.to_f64().unwrap(), remainder_float, remainder_float)
+    }
+
+    fn float_fmod(lhs: FloatTensor<Flex>, rhs: FloatTensor<Flex>) -> FloatTensor<Flex> {
+        // Rust's `%` on floats is C's fmod: result has same sign as dividend
+        binary_op(lhs, rhs, |a, b| a % b, |a, b| a % b, None)
+    }
+
+    fn float_fmod_scalar(lhs: FloatTensor<Flex>, rhs: Scalar) -> FloatTensor<Flex> {
+        scalar_op(lhs, rhs.to_f64().unwrap(), |a, b| a % b, |a, b| a % b)
     }
 
     fn float_matmul(lhs: FloatTensor<Flex>, rhs: FloatTensor<Flex>) -> FloatTensor<Flex> {
@@ -282,26 +306,89 @@ impl FloatTensorOps<Flex> for Flex {
         }
     }
 
-    fn float_scatter_add(
+    fn float_scatter(
         dim: usize,
         tensor: FloatTensor<Flex>,
         indices: IntTensor<Flex>,
         value: FloatTensor<Flex>,
+        update: burn_backend::tensor::IndexingUpdateOp,
     ) -> FloatTensor<Flex> {
-        match tensor.dtype() {
-            DType::F32 => {
-                crate::ops::gather_scatter::scatter_add::<f32>(tensor, dim, indices, value)
-            }
-            DType::F64 => {
-                crate::ops::gather_scatter::scatter_add::<f64>(tensor, dim, indices, value)
-            }
-            DType::F16 => {
-                crate::ops::gather_scatter::scatter_add::<f16>(tensor, dim, indices, value)
-            }
-            DType::BF16 => {
-                crate::ops::gather_scatter::scatter_add::<bf16>(tensor, dim, indices, value)
-            }
-            _ => panic!("float_scatter_add: unsupported dtype {:?}", tensor.dtype()),
+        match update {
+            burn_backend::tensor::IndexingUpdateOp::Assign => match tensor.dtype() {
+                DType::F32 => {
+                    crate::ops::gather_scatter::scatter_assign::<f32>(tensor, dim, indices, value)
+                }
+                DType::F64 => {
+                    crate::ops::gather_scatter::scatter_assign::<f64>(tensor, dim, indices, value)
+                }
+                DType::F16 => {
+                    crate::ops::gather_scatter::scatter_assign::<f16>(tensor, dim, indices, value)
+                }
+                DType::BF16 => {
+                    crate::ops::gather_scatter::scatter_assign::<bf16>(tensor, dim, indices, value)
+                }
+                _ => panic!("float_scatter: unsupported dtype {:?}", tensor.dtype()),
+            },
+            burn_backend::tensor::IndexingUpdateOp::Add => match tensor.dtype() {
+                DType::F32 => {
+                    crate::ops::gather_scatter::scatter_add::<f32>(tensor, dim, indices, value)
+                }
+                DType::F64 => {
+                    crate::ops::gather_scatter::scatter_add::<f64>(tensor, dim, indices, value)
+                }
+                DType::F16 => {
+                    crate::ops::gather_scatter::scatter_add::<f16>(tensor, dim, indices, value)
+                }
+                DType::BF16 => {
+                    crate::ops::gather_scatter::scatter_add::<bf16>(tensor, dim, indices, value)
+                }
+                _ => panic!("float_scatter: unsupported dtype {:?}", tensor.dtype()),
+            },
+            burn_backend::tensor::IndexingUpdateOp::Mul => match tensor.dtype() {
+                DType::F32 => {
+                    crate::ops::gather_scatter::scatter_mul::<f32>(tensor, dim, indices, value)
+                }
+                DType::F64 => {
+                    crate::ops::gather_scatter::scatter_mul::<f64>(tensor, dim, indices, value)
+                }
+                DType::F16 => {
+                    crate::ops::gather_scatter::scatter_mul::<f16>(tensor, dim, indices, value)
+                }
+                DType::BF16 => {
+                    crate::ops::gather_scatter::scatter_mul::<bf16>(tensor, dim, indices, value)
+                }
+                _ => panic!("float_scatter: unsupported dtype {:?}", tensor.dtype()),
+            },
+            burn_backend::tensor::IndexingUpdateOp::Min => match tensor.dtype() {
+                DType::F32 => {
+                    crate::ops::gather_scatter::scatter_min::<f32>(tensor, dim, indices, value)
+                }
+                DType::F64 => {
+                    crate::ops::gather_scatter::scatter_min::<f64>(tensor, dim, indices, value)
+                }
+                DType::F16 => {
+                    crate::ops::gather_scatter::scatter_min::<f16>(tensor, dim, indices, value)
+                }
+                DType::BF16 => {
+                    crate::ops::gather_scatter::scatter_min::<bf16>(tensor, dim, indices, value)
+                }
+                _ => panic!("float_scatter: unsupported dtype {:?}", tensor.dtype()),
+            },
+            burn_backend::tensor::IndexingUpdateOp::Max => match tensor.dtype() {
+                DType::F32 => {
+                    crate::ops::gather_scatter::scatter_max::<f32>(tensor, dim, indices, value)
+                }
+                DType::F64 => {
+                    crate::ops::gather_scatter::scatter_max::<f64>(tensor, dim, indices, value)
+                }
+                DType::F16 => {
+                    crate::ops::gather_scatter::scatter_max::<f16>(tensor, dim, indices, value)
+                }
+                DType::BF16 => {
+                    crate::ops::gather_scatter::scatter_max::<bf16>(tensor, dim, indices, value)
+                }
+                _ => panic!("float_scatter: unsupported dtype {:?}", tensor.dtype()),
+            },
         }
     }
 
@@ -352,26 +439,104 @@ impl FloatTensorOps<Flex> for Flex {
         }
     }
 
-    fn float_select_add(
+    fn float_select_assign(
         tensor: FloatTensor<Flex>,
         dim: usize,
         indices: IntTensor<Flex>,
         value: FloatTensor<Flex>,
+        update: burn_backend::tensor::IndexingUpdateOp,
     ) -> FloatTensor<Flex> {
-        match tensor.dtype() {
-            DType::F32 => {
-                crate::ops::gather_scatter::select_add::<f32>(tensor, dim, indices, value)
-            }
-            DType::F64 => {
-                crate::ops::gather_scatter::select_add::<f64>(tensor, dim, indices, value)
-            }
-            DType::F16 => {
-                crate::ops::gather_scatter::select_add::<f16>(tensor, dim, indices, value)
-            }
-            DType::BF16 => {
-                crate::ops::gather_scatter::select_add::<bf16>(tensor, dim, indices, value)
-            }
-            _ => panic!("float_select_add: unsupported dtype {:?}", tensor.dtype()),
+        match update {
+            burn_backend::tensor::IndexingUpdateOp::Assign => match tensor.dtype() {
+                DType::F32 => {
+                    crate::ops::gather_scatter::select_assign::<f32>(tensor, dim, indices, value)
+                }
+                DType::F64 => {
+                    crate::ops::gather_scatter::select_assign::<f64>(tensor, dim, indices, value)
+                }
+                DType::F16 => {
+                    crate::ops::gather_scatter::select_assign::<f16>(tensor, dim, indices, value)
+                }
+                DType::BF16 => {
+                    crate::ops::gather_scatter::select_assign::<bf16>(tensor, dim, indices, value)
+                }
+                _ => panic!(
+                    "float_select_assign: unsupported dtype {:?}",
+                    tensor.dtype()
+                ),
+            },
+            burn_backend::tensor::IndexingUpdateOp::Add => match tensor.dtype() {
+                DType::F32 => {
+                    crate::ops::gather_scatter::select_add::<f32>(tensor, dim, indices, value)
+                }
+                DType::F64 => {
+                    crate::ops::gather_scatter::select_add::<f64>(tensor, dim, indices, value)
+                }
+                DType::F16 => {
+                    crate::ops::gather_scatter::select_add::<f16>(tensor, dim, indices, value)
+                }
+                DType::BF16 => {
+                    crate::ops::gather_scatter::select_add::<bf16>(tensor, dim, indices, value)
+                }
+                _ => panic!(
+                    "float_select_assign: unsupported dtype {:?}",
+                    tensor.dtype()
+                ),
+            },
+            burn_backend::tensor::IndexingUpdateOp::Mul => match tensor.dtype() {
+                DType::F32 => {
+                    crate::ops::gather_scatter::select_mul::<f32>(tensor, dim, indices, value)
+                }
+                DType::F64 => {
+                    crate::ops::gather_scatter::select_mul::<f64>(tensor, dim, indices, value)
+                }
+                DType::F16 => {
+                    crate::ops::gather_scatter::select_mul::<f16>(tensor, dim, indices, value)
+                }
+                DType::BF16 => {
+                    crate::ops::gather_scatter::select_mul::<bf16>(tensor, dim, indices, value)
+                }
+                _ => panic!(
+                    "float_select_assign: unsupported dtype {:?}",
+                    tensor.dtype()
+                ),
+            },
+            burn_backend::tensor::IndexingUpdateOp::Min => match tensor.dtype() {
+                DType::F32 => {
+                    crate::ops::gather_scatter::select_min::<f32>(tensor, dim, indices, value)
+                }
+                DType::F64 => {
+                    crate::ops::gather_scatter::select_min::<f64>(tensor, dim, indices, value)
+                }
+                DType::F16 => {
+                    crate::ops::gather_scatter::select_min::<f16>(tensor, dim, indices, value)
+                }
+                DType::BF16 => {
+                    crate::ops::gather_scatter::select_min::<bf16>(tensor, dim, indices, value)
+                }
+                _ => panic!(
+                    "float_select_assign: unsupported dtype {:?}",
+                    tensor.dtype()
+                ),
+            },
+            burn_backend::tensor::IndexingUpdateOp::Max => match tensor.dtype() {
+                DType::F32 => {
+                    crate::ops::gather_scatter::select_max::<f32>(tensor, dim, indices, value)
+                }
+                DType::F64 => {
+                    crate::ops::gather_scatter::select_max::<f64>(tensor, dim, indices, value)
+                }
+                DType::F16 => {
+                    crate::ops::gather_scatter::select_max::<f16>(tensor, dim, indices, value)
+                }
+                DType::BF16 => {
+                    crate::ops::gather_scatter::select_max::<bf16>(tensor, dim, indices, value)
+                }
+                _ => panic!(
+                    "float_select_assign: unsupported dtype {:?}",
+                    tensor.dtype()
+                ),
+            },
         }
     }
 
@@ -528,63 +693,94 @@ impl FloatTensorOps<Flex> for Flex {
         let max32 = max.to_f32().unwrap();
         let min64 = min.to_f64().unwrap();
         let max64 = max.to_f64().unwrap();
+        // A NaN bound gives NaN, agreeing with `clamp_min`/`clamp_max` below and
+        // with PyTorch. Otherwise `min > max` panics as `f32::clamp` does, on the
+        // bounds in the precision the tensor uses, but checked once here: the
+        // check inside `f32::clamp` runs per element and keeps the loop from
+        // vectorizing. The comparisons below are the ones `f32::clamp` makes, so
+        // NaN inputs and signed zeros come out the same.
+        if min64.is_nan() || max64.is_nan() {
+            return unary::unary_op(tensor, |_: f32| f32::NAN, |_: f64| f64::NAN);
+        }
+        let ordered = match tensor.dtype() {
+            DType::F64 => min64 <= max64,
+            _ => min32 <= max32,
+        };
+        assert!(
+            ordered,
+            "clamp: min > max. min = {min64:?}, max = {max64:?}"
+        );
         unary::unary_op(
             tensor,
-            move |x: f32| x.clamp(min32, max32),
-            move |x: f64| x.clamp(min64, max64),
+            move |x: f32| {
+                if x < min32 {
+                    min32
+                } else if x > max32 {
+                    max32
+                } else {
+                    x
+                }
+            },
+            move |x: f64| {
+                if x < min64 {
+                    min64
+                } else if x > max64 {
+                    max64
+                } else {
+                    x
+                }
+            },
         )
     }
 
     fn float_clamp_min(tensor: FloatTensor<Flex>, min: Scalar) -> FloatTensor<Flex> {
         let min32 = min.to_f32().unwrap();
         let min64 = min.to_f64().unwrap();
+        // `max` returns the non-NaN operand, which would map NaN to the bound.
+        // Testing `is_nan` first lets NaN propagate, as PyTorch does.
         unary::unary_op(
             tensor,
-            move |x: f32| x.max(min32),
-            move |x: f64| x.max(min64),
+            move |x: f32| if x.is_nan() || x > min32 { x } else { min32 },
+            move |x: f64| if x.is_nan() || x > min64 { x } else { min64 },
         )
     }
 
     fn float_clamp_max(tensor: FloatTensor<Flex>, max: Scalar) -> FloatTensor<Flex> {
         let max32 = max.to_f32().unwrap();
         let max64 = max.to_f64().unwrap();
+        // `min` returns the non-NaN operand, which would map NaN to the bound.
+        // Testing `is_nan` first lets NaN propagate, as PyTorch does.
         unary::unary_op(
             tensor,
-            move |x: f32| x.min(max32),
-            move |x: f64| x.min(max64),
+            move |x: f32| if x.is_nan() || x < max32 { x } else { max32 },
+            move |x: f64| if x.is_nan() || x < max64 { x } else { max64 },
         )
     }
 
-    // Uses `copysign` rather than a `> 0.0` / `< 0.0` branch chain. The branch
-    // chain is compiled into a lookup from a `[2 x float]` constant pool at -O2
-    // and above, and some backends (notably Xtensa) have no instruction
-    // selection pattern for a PC-relative reference to a constant pool, so the
-    // whole crate fails to compile for those targets. One scalar constant
-    // leaves the pool with nothing to hold.
+    // Builds +-1 from the sign bit and the bits of 1.0 rather than a `> 0.0` /
+    // `< 0.0` branch chain. The branch chain is compiled into a lookup from a
+    // `[2 x float]` constant pool at -O2 and above, and some backends (notably
+    // Xtensa) have no instruction selection pattern for a PC-relative
+    // reference to a constant pool, so the whole crate fails to compile for
+    // those targets. The bit form needs no float constant besides 0.0, and
+    // unlike a `libm::copysignf` call it inlines, so the loop vectorizes.
     //
-    // The zero branch is load bearing: `copysign(1.0, -0.0)` is `-1.0`, not
-    // `0.0`, so negative zero must be caught before it reaches there. `-0.0 ==
-    // 0.0` under IEEE 754, so one comparison covers both signed zeros, matching
-    // the previous fall-through.
+    // NaN and both zeros give 0, so they are checked first.
     fn float_sign(tensor: FloatTensor<Flex>) -> FloatTensor<Flex> {
         unary::unary_op(
             tensor,
             |x: f32| {
-                if x.is_nan() {
-                    x
-                } else if x == 0.0 {
+                if x.is_nan() || x == 0.0 {
                     0.0
                 } else {
-                    libm::copysignf(1.0, x)
+                    f32::from_bits((x.to_bits() & 0x8000_0000) | 0x3f80_0000)
                 }
             },
             |x: f64| {
-                if x.is_nan() {
-                    x
-                } else if x == 0.0 {
+                if x.is_nan() || x == 0.0 {
                     0.0
                 } else {
-                    libm::copysign(1.0, x)
+                    f64::from_bits((x.to_bits() & 0x8000_0000_0000_0000) | 0x3ff0_0000_0000_0000)
                 }
             },
         )
@@ -751,49 +947,82 @@ impl FloatTensorOps<Flex> for Flex {
         let tensor = tensor.to_contiguous();
         let shape = tensor.layout().shape().clone();
 
-        // Convert to f64 intermediate, then to target
-        let f64_values: Vec<f64> = match src_dtype {
-            DType::F32 => {
-                let src: &[f32] = tensor.storage();
-                src.iter().map(|&v| v as f64).collect()
+        fn cast_slice<Src: Element + bytemuck::Pod, Dst: Element + bytemuck::Pod>(
+            src: &[Src],
+        ) -> Vec<Dst> {
+            use core::any::TypeId;
+            if TypeId::of::<Src>() == TypeId::of::<f64>()
+                && TypeId::of::<Dst>() == TypeId::of::<f16>()
+            {
+                let f64_slice: &[f64] = bytemuck::cast_slice(src);
+                let mut out = vec![Dst::default(); src.len()];
+                let f16_slice: &mut [f16] = bytemuck::cast_slice_mut(&mut out);
+                for (dst, &v) in f16_slice.iter_mut().zip(f64_slice.iter()) {
+                    *dst = f16::from_f64(v);
+                }
+                return out;
             }
-            DType::F64 => {
-                let src: &[f64] = tensor.storage();
-                src.to_vec()
+            if TypeId::of::<Src>() == TypeId::of::<f64>()
+                && TypeId::of::<Dst>() == TypeId::of::<bf16>()
+            {
+                let f64_slice: &[f64] = bytemuck::cast_slice(src);
+                let mut out = vec![Dst::default(); src.len()];
+                let bf16_slice: &mut [bf16] = bytemuck::cast_slice_mut(&mut out);
+                for (dst, &v) in bf16_slice.iter_mut().zip(f64_slice.iter()) {
+                    *dst = bf16::from_f64(v);
+                }
+                return out;
             }
-            DType::F16 => {
-                let src: &[f16] = tensor.storage();
-                src.iter().map(|&v| v.to_f32() as f64).collect()
-            }
-            DType::BF16 => {
-                let src: &[bf16] = tensor.storage();
-                src.iter().map(|&v| v.to_f32() as f64).collect()
-            }
-            _ => panic!("float_cast: unsupported source dtype {:?}", src_dtype),
-        };
+            src.iter().map(|&v| Dst::from_elem(v)).collect()
+        }
 
-        // Convert from f64 to target dtype
-        match target_dtype {
-            DType::F32 => {
-                let result: Vec<f32> = f64_values.iter().map(|&v| v as f32).collect();
-                let bytes = Bytes::from_elems(result);
-                FlexTensor::new(bytes, Layout::contiguous(shape), DType::F32)
-            }
-            DType::F64 => {
-                let bytes = Bytes::from_elems(f64_values);
-                FlexTensor::new(bytes, Layout::contiguous(shape), DType::F64)
-            }
-            DType::F16 => {
-                let result: Vec<f16> = f64_values.iter().map(|&v| f16::from_f64(v)).collect();
-                let bytes = Bytes::from_elems(result);
-                FlexTensor::new(bytes, Layout::contiguous(shape), DType::F16)
-            }
-            DType::BF16 => {
-                let result: Vec<bf16> = f64_values.iter().map(|&v| bf16::from_f64(v)).collect();
-                let bytes = Bytes::from_elems(result);
-                FlexTensor::new(bytes, Layout::contiguous(shape), DType::BF16)
-            }
-            _ => panic!("float_cast: unsupported target dtype {:?}", target_dtype),
+        macro_rules! cast_from {
+            ($src_ty:ty) => {{
+                let src: &[$src_ty] = tensor.storage();
+                match target_dtype {
+                    DType::F32 => {
+                        let result = cast_slice::<$src_ty, f32>(src);
+                        FlexTensor::new(
+                            Bytes::from_elems(result),
+                            Layout::contiguous(shape),
+                            DType::F32,
+                        )
+                    }
+                    DType::F64 => {
+                        let result = cast_slice::<$src_ty, f64>(src);
+                        FlexTensor::new(
+                            Bytes::from_elems(result),
+                            Layout::contiguous(shape),
+                            DType::F64,
+                        )
+                    }
+                    DType::F16 => {
+                        let result = cast_slice::<$src_ty, f16>(src);
+                        FlexTensor::new(
+                            Bytes::from_elems(result),
+                            Layout::contiguous(shape),
+                            DType::F16,
+                        )
+                    }
+                    DType::BF16 => {
+                        let result = cast_slice::<$src_ty, bf16>(src);
+                        FlexTensor::new(
+                            Bytes::from_elems(result),
+                            Layout::contiguous(shape),
+                            DType::BF16,
+                        )
+                    }
+                    _ => panic!("float_cast: unsupported target dtype {:?}", target_dtype),
+                }
+            }};
+        }
+
+        match src_dtype {
+            DType::F32 => cast_from!(f32),
+            DType::F64 => cast_from!(f64),
+            DType::F16 => cast_from!(f16),
+            DType::BF16 => cast_from!(bf16),
+            _ => panic!("float_cast: unsupported source dtype {:?}", src_dtype),
         }
     }
 
@@ -807,6 +1036,10 @@ impl FloatTensorOps<Flex> for Flex {
 
     fn float_log1p(tensor: FloatTensor<Flex>) -> FloatTensor<Flex> {
         unary::log1p(tensor)
+    }
+
+    fn float_expm1(tensor: FloatTensor<Flex>) -> FloatTensor<Flex> {
+        unary::expm1(tensor)
     }
 
     fn float_powf(lhs: FloatTensor<Flex>, rhs: FloatTensor<Flex>) -> FloatTensor<Flex> {
@@ -875,6 +1108,12 @@ impl FloatTensorOps<Flex> for Flex {
     }
 
     fn float_atan2(lhs: FloatTensor<Flex>, rhs: FloatTensor<Flex>) -> FloatTensor<Flex> {
+        #[cfg(feature = "simd")]
+        let (lhs, rhs) =
+            match crate::ops::binary::simd_zip_map::<f32, _>(lhs, rhs, crate::simd::Atan2) {
+                Ok(out) => return out,
+                Err(operands) => operands,
+            };
         binary_op(
             lhs,
             rhs,
@@ -1009,13 +1248,7 @@ impl FloatTensorOps<Flex> for Flex {
         descending: bool,
         indices_dtype: burn_std::IntDType,
     ) -> (FloatTensor<Flex>, IntTensor<Flex>) {
-        let (values, indices) = crate::ops::sort::sort_with_indices(tensor, dim, descending);
-        let indices = if indices.dtype() != DType::from(indices_dtype) {
-            Flex::int_cast(indices, indices_dtype)
-        } else {
-            indices
-        };
-        (values, indices)
+        crate::ops::sort::sort_with_indices(tensor, dim, descending, indices_dtype)
     }
 
     fn float_argsort(
@@ -1024,12 +1257,7 @@ impl FloatTensorOps<Flex> for Flex {
         descending: bool,
         out_dtype: burn_std::IntDType,
     ) -> IntTensor<Flex> {
-        let indices = crate::ops::sort::argsort(tensor, dim, descending);
-        if indices.dtype() != DType::from(out_dtype) {
-            Flex::int_cast(indices, out_dtype)
-        } else {
-            indices
-        }
+        crate::ops::sort::argsort(tensor, dim, descending, out_dtype)
     }
 
     fn float_powi(lhs: FloatTensor<Flex>, rhs: IntTensor<Flex>) -> FloatTensor<Flex> {
@@ -1044,8 +1272,26 @@ impl FloatTensorOps<Flex> for Flex {
             2 => Self::float_mul(lhs.clone(), lhs),
             -1 => Self::float_recip(lhs),
             -2 => Self::float_recip(Self::float_mul(lhs.clone(), lhs)),
-            _ => Self::float_powf_scalar_impl(lhs, rhs),
+            _ => Self::float_powi_scalar_impl(lhs, rhs),
         }
+    }
+
+    fn float_powi_scalar_impl(lhs: FloatTensor<Flex>, rhs: Scalar) -> FloatTensor<Flex> {
+        let exponent = rhs.to_f64().unwrap();
+        if f64::from(exponent as i32) != exponent {
+            return Self::float_powf_scalar_impl(lhs, rhs);
+        }
+        let exponent = exponent as i32;
+        #[cfg(feature = "simd")]
+        let lhs = match unary::simd_map_float(lhs, crate::simd::PowI(exponent)) {
+            Ok(out) => return out,
+            Err(lhs) => *lhs,
+        };
+        unary::unary_op(
+            lhs,
+            |x| powi_float(x, exponent),
+            |x| powi_float(x, exponent),
+        )
     }
 
     fn float_powf_scalar(tensor: FloatTensor<Flex>, value: Scalar) -> FloatTensor<Flex> {
@@ -1080,6 +1326,12 @@ impl FloatTensorOps<Flex> for Flex {
     }
 
     fn float_hypot(lhs: FloatTensor<Flex>, rhs: FloatTensor<Flex>) -> FloatTensor<Flex> {
+        #[cfg(feature = "simd")]
+        let (lhs, rhs) =
+            match crate::ops::binary::simd_zip_map::<f32, _>(lhs, rhs, crate::simd::Hypot) {
+                Ok(out) => return out,
+                Err(operands) => operands,
+            };
         binary_op(
             lhs,
             rhs,
@@ -1103,6 +1355,88 @@ mod tests {
     use burn_backend::TensorData;
 
     use crate::Flex;
+
+    #[test]
+    fn powi_scalar_preserves_f32_subnormal() {
+        use burn_backend::ops::FloatTensorOps;
+
+        let tensor = crate::FlexTensor::from_data(TensorData::from([2.0f32]));
+        Flex::float_powi_scalar(tensor, (-149).into())
+            .into_data()
+            .assert_eq(&TensorData::from([f32::from_bits(1)]), true);
+    }
+
+    #[test]
+    fn powi_scalar_preserves_f64_subnormal() {
+        use burn_backend::ops::FloatTensorOps;
+
+        let tensor = crate::FlexTensor::from_data(TensorData::from([2.0f64]));
+        Flex::float_powi_scalar(tensor, (-1074).into())
+            .into_data()
+            .assert_eq(&TensorData::from([f64::from_bits(1)]), true);
+    }
+
+    /// The SIMD path must give `powi_float`'s bits for exponents the scalar
+    /// dispatch doesn't special-case, of both signs and odd and even.
+    #[cfg(feature = "simd")]
+    #[test]
+    fn powi_simd_matches_scalar_bitwise() {
+        use super::powi_float;
+        use crate::simd::{PowI, map_to_vec};
+
+        let f32_in: alloc::vec::Vec<f32> = (-40..=40)
+            .map(|i| i as f32 * 0.37)
+            .chain([
+                0.0,
+                -0.0,
+                1e-30,
+                1e30,
+                f32::from_bits(1),
+                f32::INFINITY,
+                f32::NAN,
+            ])
+            .collect();
+        let f64_in: alloc::vec::Vec<f64> = f32_in.iter().map(|&x| f64::from(x) * 1.1).collect();
+        for n in [3, 4, 5, 7, 31, 100, -3, -4, -5, -7, -31, -100, i32::MIN] {
+            let out = map_to_vec(&f32_in, PowI(n));
+            for (&x, &y) in f32_in.iter().zip(&out) {
+                let expected = powi_float(x, n);
+                assert!(
+                    y.to_bits() == expected.to_bits() || (y.is_nan() && expected.is_nan()),
+                    "f32 {x:e}^{n} = {y:e}, scalar gives {expected:e}"
+                );
+            }
+            let out = map_to_vec(&f64_in, PowI(n));
+            for (&x, &y) in f64_in.iter().zip(&out) {
+                let expected = powi_float(x, n);
+                assert!(
+                    y.to_bits() == expected.to_bits() || (y.is_nan() && expected.is_nan()),
+                    "f64 {x:e}^{n} = {y:e}, scalar gives {expected:e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "min > max")]
+    fn clamp_panics_when_min_exceeds_max() {
+        use burn_backend::ops::FloatTensorOps;
+
+        let tensor = crate::FlexTensor::from_data(TensorData::from([0.5f32]));
+        Flex::float_clamp(tensor, 1.0.into(), 0.0.into());
+    }
+
+    /// Bounds that differ in f64 but round to the same f32 are ordered for an
+    /// f32 tensor, as they were for `f32::clamp`.
+    #[test]
+    fn clamp_checks_bounds_in_the_tensor_precision() {
+        use burn_backend::ops::FloatTensorOps;
+
+        let tensor = crate::FlexTensor::from_data(TensorData::from([0.5f32, 2.0]));
+        Flex::float_clamp(tensor, 1.000_000_01f64.into(), 1.0.into())
+            .into_data()
+            .assert_eq(&TensorData::from([1.0f32, 1.0]), true);
+    }
 
     #[test]
     fn test_float_into_int_i32() {
@@ -1194,12 +1528,12 @@ mod tests {
 
     #[test]
     fn test_float_random_f64() {
-        use burn_backend::{DType, FloatDType, ops::FloatTensorOps};
+        use burn_backend::{DType, FloatDType, RandomKey, ops::FloatTensorOps};
 
         let shape = burn_std::Shape::from(vec![100]);
         let dist = burn_backend::Distribution::Uniform(0.0, 1.0);
         let device = crate::FlexDevice;
-        let t = Flex::float_random(shape, dist, &device, FloatDType::F64);
+        let t = Flex::float_random(shape, dist, &device, FloatDType::F64, RandomKey::new(42));
         assert_eq!(t.dtype(), DType::F64);
         let data: Vec<f64> = t.into_data().try_into_vec().unwrap();
         assert!(data.iter().all(|&v| (0.0..=1.0).contains(&v)));
@@ -1207,12 +1541,12 @@ mod tests {
 
     #[test]
     fn test_float_random_f16() {
-        use burn_backend::{DType, FloatDType, ops::FloatTensorOps};
+        use burn_backend::{DType, FloatDType, RandomKey, ops::FloatTensorOps};
 
         let shape = burn_std::Shape::from(vec![100]);
         let dist = burn_backend::Distribution::Uniform(0.0, 1.0);
         let device = crate::FlexDevice;
-        let t = Flex::float_random(shape, dist, &device, FloatDType::F16);
+        let t = Flex::float_random(shape, dist, &device, FloatDType::F16, RandomKey::new(42));
         assert_eq!(t.dtype(), DType::F16);
     }
 }

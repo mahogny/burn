@@ -1,15 +1,15 @@
-//! Legacy WebSocket tensor transfer, carried over the `burn_communication` data service.
+//! WebSocket tensor transfer, carried over the `burn_communication` data service.
 
 use std::sync::Arc;
 
 use burn_backend::TensorData;
-use burn_ir::BackendIr;
+use burn_ir::IrBackend;
 
 use crate::server::transfer::TensorTransfer;
 use crate::shared::TransferCapability;
 use crate::{PeerAddr, PeerId};
 
-pub(crate) struct WebSocketTransfer<B: BackendIr> {
+pub(crate) struct WebSocketTransfer<B: IrBackend> {
     pub(crate) inner: Arc<
         burn_communication::external_comm::ExternalCommService<
             B,
@@ -18,7 +18,7 @@ pub(crate) struct WebSocketTransfer<B: BackendIr> {
     >,
 }
 
-impl<B: BackendIr> Clone for WebSocketTransfer<B> {
+impl<B: IrBackend> Clone for WebSocketTransfer<B> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -26,7 +26,7 @@ impl<B: BackendIr> Clone for WebSocketTransfer<B> {
     }
 }
 
-impl<B: BackendIr> TensorTransfer<B> for WebSocketTransfer<B> {
+impl<B: IrBackend> TensorTransfer<B> for WebSocketTransfer<B> {
     async fn expose_data(
         &self,
         data: TensorData,
@@ -35,7 +35,7 @@ impl<B: BackendIr> TensorTransfer<B> for WebSocketTransfer<B> {
         _target: PeerId,
     ) {
         self.inner
-            .expose_data(data, max_downloads, capability_to_legacy_id(capability))
+            .expose_data(data, max_downloads, capability_to_websocket_id(capability))
             .await;
     }
 
@@ -55,20 +55,27 @@ impl<B: BackendIr> TensorTransfer<B> for WebSocketTransfer<B> {
             }
         };
         self.inner
-            .download_tensor(address, capability_to_legacy_id(capability))
+            .download_tensor(address, capability_to_websocket_id(capability))
             .await
     }
 
     async fn fail(&self, _capability: TransferCapability, _target: PeerId, reason: String) {
-        log::error!("Legacy WebSocket tensor transfer failed before exposure: {reason}");
+        log::error!("WebSocket tensor transfer failed before exposure: {reason}");
+    }
+
+    async fn withdraw(&self, capability: TransferCapability) {
+        self.inner
+            .exposed_tensors
+            .lock()
+            .await
+            .remove(&capability_to_websocket_id(capability));
     }
 }
 
-fn capability_to_legacy_id(
+fn capability_to_websocket_id(
     capability: TransferCapability,
 ) -> burn_communication::external_comm::TensorTransferId {
-    // WebSocket is a compatibility transport without authenticated peer identity. Preserve its old
-    // transfer service while deriving a collision-resistant-enough rendezvous key from the
-    // capability. Iroh uses the complete capability and enforces the destination identity.
-    capability.legacy_id().into()
+    // The data service keys transfers by 64 bits, and WebSocket has no authenticated peer identity
+    // to bind a capability to. Iroh uses the complete capability and the destination's identity.
+    capability.websocket_id().into()
 }

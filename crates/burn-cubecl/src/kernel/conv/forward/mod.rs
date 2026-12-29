@@ -1,7 +1,8 @@
+pub mod depthwise;
 pub mod implicit_gemm;
 
 #[cfg(feature = "autotune")]
-pub mod tune;
+mod tune;
 
 #[cfg(feature = "autotune")]
-pub(crate) use tune::*;
+pub(crate) use tune::{ConvForwardCall, conv_forward_race};

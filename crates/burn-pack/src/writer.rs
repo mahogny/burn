@@ -1,14 +1,16 @@
 use super::base::{
     Error, FORMAT_VERSION, HEADER_SIZE, Header, MAGIC_NUMBER, Metadata, Scalar, TENSOR_ALIGNMENT,
-    TensorDescriptor, aligned_data_section_start,
+    TensorDescriptor, aligned_data_section_start, validate_tensor_byte_len,
 };
 use super::tensor::Tensor;
+#[cfg(feature = "std")]
+use crate::atomic::AtomicFile;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use burn_std::{Bytes, DType, Shape};
+use burn_std::Bytes;
 
 #[cfg(feature = "std")]
 use std::fs::File;
@@ -51,6 +53,12 @@ pub struct Writer {
     pub(crate) metadata: BTreeMap<String, String>,
     /// Typed scalars keyed by name
     pub(crate) scalars: BTreeMap<String, Scalar>,
+    /// Automatically append the canonical extension to extensionless file paths.
+    #[cfg(feature = "std")]
+    auto_extension: bool,
+    /// Replace an existing file at the destination on file writes.
+    #[cfg(feature = "std")]
+    overwrite: bool,
 }
 
 impl Writer {
@@ -60,6 +68,10 @@ impl Writer {
             tensors,
             metadata: BTreeMap::new(),
             scalars: BTreeMap::new(),
+            #[cfg(feature = "std")]
+            auto_extension: true,
+            #[cfg(feature = "std")]
+            overwrite: true,
         }
     }
 
@@ -72,6 +84,33 @@ impl Writer {
     /// Builder pattern: add a typed scalar and return self.
     pub fn with_scalar(mut self, key: &str, value: Scalar) -> Self {
         self.scalars.insert(key.to_string(), value);
+        self
+    }
+
+    /// Enable or disable automatic extension appending for file writes.
+    ///
+    /// When enabled (the default), [`write_to_file`](Self::write_to_file) and
+    /// [`write_to_file_in_place`](Self::write_to_file_in_place) append the canonical
+    /// [`crate::EXTENSION`] when the requested path has no extension. When disabled,
+    /// both methods use the requested path exactly as provided.
+    #[cfg(feature = "std")]
+    pub fn auto_extension(mut self, enable: bool) -> Self {
+        self.auto_extension = enable;
+        self
+    }
+
+    /// Allow or refuse replacing an existing file on file writes.
+    ///
+    /// When enabled (the default), [`write_to_file`](Self::write_to_file) and
+    /// [`write_to_file_in_place`](Self::write_to_file_in_place) replace whatever is at the
+    /// destination. When disabled, both return [`Error::AlreadyExists`] instead. The check is
+    /// not a separate step that another writer could slip past: `write_to_file_in_place`
+    /// makes it when it creates the file, and `write_to_file` when it publishes the finished
+    /// one (see [`AtomicFile::commit_new`] for the one exception, filesystems without hard
+    /// links).
+    #[cfg(feature = "std")]
+    pub fn overwrite(mut self, enable: bool) -> Self {
+        self.overwrite = enable;
         self
     }
 
@@ -96,8 +135,9 @@ impl Writer {
     /// On failure the buffer's contents are unspecified: a deferred [`Tensor`] produces its bytes
     /// during the write, so an entry that fails partway leaves everything before it already
     /// copied in. Callers reusing a buffer across writes cannot treat an error as "nothing
-    /// happened". [`write_to_file_atomic`](Self::write_to_file_atomic) has no such caveat;
-    /// [`write_to_file`](Self::write_to_file) has the same one, on the destination itself.
+    /// happened". [`write_to_file`](Self::write_to_file) has no such caveat;
+    /// [`write_to_file_in_place`](Self::write_to_file_in_place) has the same one, on the
+    /// destination itself.
     ///
     /// # Arguments
     ///
@@ -135,37 +175,18 @@ impl Writer {
         Ok(Bytes::from_bytes_vec(buffer))
     }
 
-    /// Write directly to a file, replacing its contents in place.
-    ///
-    /// If `path` has no extension, the canonical [`crate::EXTENSION`] (`.bpk`) is appended.
-    ///
-    /// The file is truncated as soon as writing starts, so a failure partway through leaves it
-    /// truncated. That only matters when a tensor's bytes can fail to materialize, which for
-    /// resident tensors they cannot: the write fails only if the disk does. Callers holding
-    /// [`deferred`](Tensor::deferred) tensors, whose providers run mid-write, want
-    /// [`write_to_file_atomic`](Self::write_to_file_atomic) instead.
-    #[cfg(feature = "std")]
-    pub fn write_to_file<P: AsRef<Path>>(self, path: P) -> Result<(), Error> {
-        let path = Self::resolve_path(path.as_ref());
-        let layout = self.plan()?;
-
-        let file = File::create(&path)
-            .map_err(|e| Error::IoError(format!("cannot create '{}': {e}", path.display())))?;
-        let mut sink = FileSink { file, path };
-
-        self.write_container(&layout, &mut sink)
-    }
-
     /// Write to a file without ever leaving a partial one at `path`.
     ///
-    /// If `path` has no extension, the canonical [`crate::EXTENSION`] (`.bpk`) is appended.
+    /// By default, the canonical [`crate::EXTENSION`] (`.bpk`) is appended when `path` has no
+    /// extension. Use [`auto_extension(false)`](Self::auto_extension) to preserve the path.
     ///
     /// The container is built in a scratch sibling of `path` and renamed into place only once
     /// every byte is on disk, so `path` either ends up holding a complete container or is left
-    /// exactly as it was. This is what [`deferred`](Tensor::deferred) tensors need: their bytes
-    /// are produced during the write, so a provider that fails partway through (or hands back a
-    /// different length than it declared) is an ordinary error, and it must not leave a
-    /// truncated file where a valid one used to be.
+    /// exactly as it was. A write can fail partway for reasons that have nothing to do with the
+    /// caller: the disk fills up, a quota is hit, the device reports an I/O error. It can also
+    /// fail because a [`deferred`](Tensor::deferred) tensor's provider, which runs during the
+    /// write, returns an error or hands back a different length than it declared. None of these
+    /// may leave a truncated file where a valid one used to be.
     ///
     /// That much holds everywhere, for failure at the process level: a returned error, a panic,
     /// the process being killed. The rename is a single call, so it either took effect or it
@@ -180,35 +201,85 @@ impl Writer {
     /// destination may hold the old container or the new one, and the finished scratch file may
     /// still be beside it.
     ///
-    /// Building alongside the destination has four consequences, which is why
-    /// [`write_to_file`](Self::write_to_file) does not do it:
+    /// With [`overwrite(false)`](Self::overwrite) the finished file is hard-linked into place
+    /// instead of renamed, and [`Error::AlreadyExists`] is returned if anything is at `path`
+    /// by then; see [`AtomicFile::commit_new`].
+    ///
+    /// Building alongside the destination has four consequences.
+    /// [`write_to_file_in_place`](Self::write_to_file_in_place) avoids them, at the cost of the
+    /// guarantee above:
     ///
     /// - The data is fsynced before the rename, so the call does not return until the bytes are
     ///   durable rather than merely handed to the page cache.
     /// - Overwriting needs room for a second copy. Re-saving a model over itself transiently
     ///   occupies twice its size, since the old file keeps its blocks until the rename.
-    /// - The destination is replaced rather than truncated, so its permissions, ownership and
-    ///   hard links do not carry over; the new file gets the process umask. A symlink at `path`
-    ///   is replaced by a regular file rather than followed.
+    /// - The destination is replaced rather than truncated, so its ownership and hard links do
+    ///   not carry over. Its permission bits do: on Unix an existing regular file's mode is
+    ///   copied onto the new file before the rename, so a `0600` container stays `0600` rather
+    ///   than reappearing at the process umask. (Windows has no mode to copy.) A symlink at
+    ///   `path` is replaced by a regular file rather than followed.
     /// - A hard kill (SIGKILL, OOM) skips the cleanup and strands the scratch file. Scratch
     ///   names are `<file_name>.<pid>-<n>.tmp` siblings of the resolved path (after any
     ///   extension is appended), so leftovers are identifiable and safe to delete once no
     ///   writer is running.
     #[cfg(feature = "std")]
-    pub fn write_to_file_atomic<P: AsRef<Path>>(self, path: P) -> Result<(), Error> {
-        let path = Self::resolve_path(path.as_ref());
+    pub fn write_to_file<P: AsRef<Path>>(self, path: P) -> Result<(), Error> {
+        let path = self.resolve_path(path.as_ref());
         let layout = self.plan()?;
-        let (scratch, mut sink) = ScratchFile::create(&path)?;
+        let overwrite = self.overwrite;
+        let (scratch, file) = AtomicFile::create(&path)?;
+        let mut sink = FileSink {
+            file,
+            path: scratch.path().to_path_buf(),
+        };
 
         self.write_container(&layout, &mut sink)?;
 
-        scratch.persist(sink, &path)
+        scratch.persist(sink, overwrite)
     }
 
-    /// Append the canonical extension when the caller left one off.
+    /// Write directly to a file, replacing its contents in place.
+    ///
+    /// By default, the canonical [`crate::EXTENSION`] (`.bpk`) is appended when `path` has no
+    /// extension. Use [`auto_extension(false)`](Self::auto_extension) to preserve the path.
+    /// With [`overwrite(false)`](Self::overwrite), an existing file is refused rather than
+    /// replaced.
+    ///
+    /// The file is truncated as soon as writing starts, so a failure partway through (a full
+    /// disk, an I/O error, a [`deferred`](Tensor::deferred) tensor's provider failing) leaves
+    /// it truncated, destroying whatever container was there before. Under `overwrite(false)`
+    /// that partial file is new, and it blocks a retry until removed.
+    ///
+    /// In exchange it skips the costs of [`write_to_file`](Self::write_to_file): no fsync, no
+    /// transient second copy, and an existing file keeps its inode, so its ownership and hard
+    /// links survive and a symlink at `path` is followed rather than replaced. Use it when
+    /// those matter more than keeping the previous container on failure.
     #[cfg(feature = "std")]
-    fn resolve_path(path: &Path) -> std::path::PathBuf {
-        if path.extension().is_none() {
+    pub fn write_to_file_in_place<P: AsRef<Path>>(self, path: P) -> Result<(), Error> {
+        let path = self.resolve_path(path.as_ref());
+        let layout = self.plan()?;
+
+        let file = File::options()
+            .write(true)
+            .truncate(true)
+            .create(self.overwrite)
+            .create_new(!self.overwrite)
+            .open(&path)
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    Error::AlreadyExists(path.display().to_string())
+                }
+                _ => Error::IoError(format!("cannot create '{}': {e}", path.display())),
+            })?;
+        let mut sink = FileSink { file, path };
+
+        self.write_container(&layout, &mut sink)
+    }
+
+    /// Apply the configured extension policy to a requested path.
+    #[cfg(feature = "std")]
+    fn resolve_path(&self, path: &Path) -> std::path::PathBuf {
+        if self.auto_extension && path.extension().is_none() {
             path.with_extension(crate::EXTENSION)
         } else {
             path.to_path_buf()
@@ -269,10 +340,10 @@ impl Writer {
         for tensor in &self.tensors {
             let name = &tensor.name;
             let dtype = tensor.dtype;
-            let shape = &tensor.shape;
+            let shape: Vec<u64> = tensor.shape.iter().map(|&size| size as u64).collect();
             let data_len = tensor.byte_len() as u64;
 
-            Self::check_byte_len(name, dtype, shape, data_len)?;
+            validate_tensor_byte_len(name, dtype, &shape, data_len)?;
 
             // Align the start offset for mmap zero-copy support.
             let aligned_start = align_offset(current_offset, TENSOR_ALIGNMENT);
@@ -291,7 +362,7 @@ impl Writer {
                     name.clone(),
                     TensorDescriptor {
                         dtype,
-                        shape: shape.iter().map(|&s| s as u64).collect(),
+                        shape,
                         data_offsets: (aligned_start, end),
                         param_id: tensor.param_id,
                     },
@@ -312,34 +383,6 @@ impl Writer {
         }
 
         Ok((tensors, placements, current_offset as usize))
-    }
-
-    /// Reject a `byte_len` that cannot describe the tensor the entry declares.
-    ///
-    /// A reader sizes a tensor's [`Bytes`] from the descriptor's shape and
-    /// dtype, so a length that disagrees with them produces a container that reads back
-    /// wrong rather than one that fails to write. Catching it during planning costs nothing
-    /// and keeps the mistake from reaching a file at all.
-    ///
-    /// Quantized data is the deliberate exception: values are bit-packed and the scales are
-    /// appended inline, so its length is not `num_elements * dtype.size()`. That layout
-    /// contract belongs to the quantization layer, and burn-pack deliberately does not
-    /// reimplement it - which is why [`Tensor::deferred`] takes a byte length the
-    /// producer supplies rather than something derived here.
-    fn check_byte_len(name: &str, dtype: DType, shape: &Shape, data_len: u64) -> Result<(), Error> {
-        if matches!(dtype, DType::QFloat(_)) {
-            return Ok(());
-        }
-
-        let expected = shape.num_elements() as u64 * dtype.size() as u64;
-        if data_len != expected {
-            return Err(Error::ValidationError(format!(
-                "tensor '{}' declares {} bytes but its shape {} and dtype {:?} need {}",
-                name, data_len, shape, dtype, expected
-            )));
-        }
-
-        Ok(())
     }
 
     /// Emit the full container — header, metadata, alignment padding, then tensor data
@@ -452,7 +495,7 @@ fn write_tensor_data(data: &Bytes, sink: &mut impl Sink) -> Result<(), Error> {
 /// Captures everything needed to emit the bytes: the serialized metadata, the
 /// header, where the aligned data section begins, and how large it is. Built once
 /// via [`Writer::plan`] and shared by `size`, `write_into`, `to_bytes`, `write_to_file` and
-/// `write_to_file_atomic`.
+/// `write_to_file_in_place`.
 struct Layout {
     metadata_bytes: Vec<u8>,
     /// Where each tensor's bytes go, in `Writer::tensors` order.
@@ -501,146 +544,20 @@ impl Sink for BufferSink<'_> {
     }
 }
 
-/// A scratch file next to the eventual destination, deleted unless it is persisted.
+/// Flushing a sink and publishing its scratch file at the destination.
 ///
-/// Gives [`Writer::write_to_file_atomic`] its all-or-nothing behaviour: the container is built
-/// here and only takes the destination's name once it is complete. Any earlier return
-/// drops the guard, which removes the partial file.
-///
-/// The scratch path is a sibling of the destination rather than a system temp file so that
-/// [`persist`](Self::persist) stays on one filesystem: never `EXDEV`, and atomic on POSIX.
-/// (Windows documents no atomicity guarantee when the rename replaces an existing file.)
+/// Lives here rather than on [`AtomicFile`] itself because it is what enforces the ordering
+/// the all-or-nothing guarantee rests on: persisting without first surrendering the file
+/// handle is unrepresentable, so the deferred-write-error check in [`FileSink::finish`]
+/// cannot be skipped and the handle is closed before publishing.
 #[cfg(feature = "std")]
-struct ScratchFile {
-    path: std::path::PathBuf,
-    persisted: bool,
-}
-
-#[cfg(feature = "std")]
-impl ScratchFile {
-    /// Create a scratch file alongside `destination` and open a sink onto it.
-    ///
-    /// The guard and its file are handed back together so neither can exist without the
-    /// other: no path is reserved that nothing will clean up, and no file is created that no
-    /// guard is watching.
-    ///
-    /// The file is opened with `create_new`, which refuses a path that already exists and
-    /// does not follow a symlink planted there - a plain `File::create` would truncate
-    /// whatever such a link points at. The scratch name is predictable (pid + counter), so a
-    /// stale leftover from a killed run, pid reuse, or a deliberately pre-created link all
-    /// surface as `AlreadyExists`, answered by moving on to the next counter value.
-    fn create(destination: &Path) -> Result<(Self, FileSink), Error> {
-        loop {
-            let path = Self::path_beside(destination)?;
-            match File::create_new(&path) {
-                Ok(file) => {
-                    let sink = FileSink {
-                        file,
-                        path: path.clone(),
-                    };
-                    return Ok((
-                        Self {
-                            path,
-                            persisted: false,
-                        },
-                        sink,
-                    ));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(Error::IoError(format!(
-                        "cannot create '{}': {e}",
-                        path.display()
-                    )));
-                }
-            }
-        }
-    }
-
-    /// Pick a scratch path alongside `destination`.
-    ///
-    /// The name carries the process id and a counter so concurrent writers for the same
-    /// destination pick distinct names; [`create`](Self::create)'s exclusive open is what
-    /// makes the rare collision harmless rather than this scheme's uniqueness.
-    fn path_beside(destination: &Path) -> Result<std::path::PathBuf, Error> {
-        use core::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-
-        let name = destination.file_name().ok_or_else(|| {
-            Error::IoError(format!(
-                "cannot write to '{}': not a file path",
-                destination.display()
-            ))
-        })?;
-
-        let mut scratch = name.to_os_string();
-        scratch.push(format!(
-            ".{}-{}.tmp",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-
-        Ok(destination.with_file_name(scratch))
-    }
-
-    /// Flush the completed container to disk and move it onto `destination`, replacing any
-    /// existing file there.
-    ///
-    /// Taking the sink is what enforces the ordering the all-or-nothing guarantee rests on:
-    /// persisting without first surrendering the file handle is unrepresentable, so the
-    /// deferred-write-error check in [`FileSink::finish`] cannot be skipped and the handle is
-    /// closed before the rename.
-    ///
-    /// On Unix the parent directory is synced after the rename, making the rename itself
-    /// durable: once this returns `Ok`, power loss cannot revert the destination to the old
-    /// container. (Windows has no portable directory sync; NTFS journals metadata on its own
-    /// schedule.) If that final sync fails, the error says so explicitly - the new container
-    /// is at the destination and intact, only its durability is unconfirmed - because the
-    /// generic rename error below would wrongly imply the save did not happen.
-    ///
-    /// On rename failure the finished container is deleted by the guard, so the error names
-    /// it: the bytes were written and then discarded, which is worth saying out loud.
-    fn persist(mut self, sink: FileSink, destination: &Path) -> Result<(), Error> {
+impl AtomicFile {
+    fn persist(mut self, sink: FileSink, overwrite: bool) -> Result<(), Error> {
         sink.finish()?;
-
-        std::fs::rename(&self.path, destination).map_err(|e| {
-            Error::IoError(format!(
-                "cannot move the completed container '{}' onto '{}': {e}",
-                self.path.display(),
-                destination.display()
-            ))
-        })?;
-        self.persisted = true;
-
-        #[cfg(unix)]
-        {
-            // An empty parent means a bare relative file name; the directory is the cwd.
-            let parent = match destination.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => parent,
-                _ => Path::new("."),
-            };
-            File::open(parent)
-                .and_then(|directory| directory.sync_all())
-                .map_err(|e| {
-                    Error::IoError(format!(
-                        "'{}' was saved, but syncing its directory failed, so the rename may \
-                         not survive power loss: {e}",
-                        destination.display()
-                    ))
-                })?;
-        }
-
-        Ok(())
-    }
-}
-
-#[cfg(feature = "std")]
-impl Drop for ScratchFile {
-    fn drop(&mut self) {
-        if !self.persisted {
-            // Best effort: the write already failed, and a leftover scratch file is a less
-            // useful thing to report than whatever went wrong.
-            let _ = std::fs::remove_file(&self.path);
+        if overwrite {
+            self.rename_onto()
+        } else {
+            self.link_onto()
         }
     }
 }
@@ -663,12 +580,12 @@ impl FileSink {
     /// This is the only place a deferred write error can still be caught. `File::flush` is a
     /// no-op because the handle is unbuffered, and dropping it discards whatever `close`
     /// reports, yet filesystems that allocate lazily (NFS over quota, a failing disk) report
-    /// exactly there. Without this, such a write would be renamed over a good container
-    /// while `write_to_file_atomic` returned `Ok`.
+    /// exactly there. Without this, such a write would be published over a good container
+    /// while `write_to_file` returned `Ok`.
     ///
-    /// It also orders durability: the data is on disk before the rename happens, so a crash
+    /// It also orders durability: the data is on disk before it is published, so a crash
     /// cannot leave the destination pointing at data that never reached the platter.
-    /// (Durability of the rename itself is [`ScratchFile::persist`]'s job.)
+    /// (Durability of the publish itself is [`AtomicFile`]'s job.)
     fn finish(self) -> Result<(), Error> {
         self.file.sync_all().map_err(|e| {
             Error::IoError(format!(
@@ -692,5 +609,114 @@ impl Sink for FileSink {
         self.file
             .write_all(data)
             .map_err(|e| Error::IoError(format!("cannot write to '{}': {e}", self.path.display())))
+    }
+}
+
+// Checks the peak-memory guarantee at the loop that provides it: `write_tensors` drops each
+// deferred tensor's bytes before it asks the next provider for its own. Every other test would
+// still pass if the writer collected all the bytes first and wrote them afterwards, so the
+// backing of each tensor logs when it is freed and each provider checks that log.
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use burn_std::{AllocationProperty, DType};
+    use std::sync::{Arc, Mutex};
+
+    const PAYLOAD: usize = 1024 * 1024;
+    const COUNT: usize = 4;
+
+    type FreedLog = Arc<Mutex<Vec<usize>>>;
+
+    /// Writes a container through one of the writer's sinks and returns its size in bytes.
+    type WriteFn = fn(Writer, &Path) -> usize;
+
+    /// The backing of one tensor's bytes. Records its index in the log when it is freed.
+    struct Tracked {
+        data: Vec<u8>,
+        index: usize,
+        freed: FreedLog,
+    }
+
+    impl AsRef<[u8]> for Tracked {
+        fn as_ref(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.freed.lock().unwrap().push(self.index);
+        }
+    }
+
+    /// Deferred tensors whose providers assert that every earlier tensor's bytes are already
+    /// freed, in write order, before they produce their own.
+    fn tracked_tensors(freed: &FreedLog) -> Vec<Tensor> {
+        (0..COUNT)
+            .map(|index| {
+                let freed = freed.clone();
+                Tensor::deferred(
+                    format!("t{index}"),
+                    DType::U8,
+                    vec![PAYLOAD],
+                    None,
+                    PAYLOAD,
+                    move || {
+                        let already_freed = freed.lock().unwrap().clone();
+                        assert_eq!(
+                            already_freed,
+                            (0..index).collect::<Vec<_>>(),
+                            "tensor t{index} was requested while an earlier tensor's bytes were \
+                             still live"
+                        );
+                        let backing = Tracked {
+                            data: vec![index as u8; PAYLOAD],
+                            index,
+                            freed: freed.clone(),
+                        };
+                        Ok(Bytes::from_shared(
+                            bytes::Bytes::from_owner(backing),
+                            AllocationProperty::Native,
+                        ))
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_tensor_is_freed_before_the_next_is_produced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.bpk");
+
+        // Every write path goes through `write_tensors`, with a different sink.
+        let writes: [(&str, WriteFn); 3] = [
+            ("write_to_file", |writer, path| {
+                writer.write_to_file(path).unwrap();
+                std::fs::metadata(path).unwrap().len() as usize
+            }),
+            ("write_to_file_in_place", |writer, path| {
+                writer.write_to_file_in_place(path).unwrap();
+                std::fs::metadata(path).unwrap().len() as usize
+            }),
+            ("into_bytes", |writer, _| writer.into_bytes().unwrap().len()),
+        ];
+
+        for (name, write) in writes {
+            let freed = FreedLog::default();
+            let written = write(Writer::new(tracked_tensors(&freed)), &path);
+
+            // Also guards against a vacuous pass: a backing is only logged once its provider
+            // has run.
+            assert_eq!(
+                *freed.lock().unwrap(),
+                (0..COUNT).collect::<Vec<_>>(),
+                "{name}: every tensor's bytes should be freed by the end of the write"
+            );
+            assert!(
+                written >= COUNT * PAYLOAD,
+                "{name}: all tensors should have been written"
+            );
+        }
     }
 }

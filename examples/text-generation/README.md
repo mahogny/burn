@@ -14,8 +14,7 @@ git clone https://github.com/tracel-ai/burn.git
 cd burn
 
 # Use the --release flag to really speed up training.
-export TORCH_CUDA_VERSION=cu128
-cargo run --example text-generation --release
+cargo run -p text-generation --example text-generation --release
 ```
 
 ## Mac users
@@ -25,5 +24,5 @@ git clone https://github.com/tracel-ai/burn.git
 cd burn
 
 # Use the --release flag to really speed up training.
-cargo run --example text-generation --release
+cargo run -p text-generation --example text-generation --release
 ```

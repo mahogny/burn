@@ -1,10 +1,18 @@
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use burn_backend::Backend;
 use burn_backend::{
     AutodiffBackend, Distribution, Scalar, TensorData, TensorMetadata, TensorPrimitive,
-    ops::{BoolTensorOps, FloatTensorOps, IntTensorOps, QTensorOps, TransactionPrimitive},
+    distributed::ReduceOperation,
+    ops::{
+        BoolTensorOps, CollectiveOps, FloatTensorOps, IntTensorOps, QTensorOps, ReadFuture,
+        TransactionPrimitive,
+    },
+    quantization::QuantPropagation,
 };
 use burn_dispatch::Dispatch;
-use burn_std::{DType, ExecutionError, IndexingUpdateOp, Shape, Slice};
+use burn_std::{DType, IndexingUpdateOp, IntDType, PadMode, Shape, Slice};
+use core::pin::Pin;
 
 use crate::{
     Device, Float,
@@ -17,6 +25,20 @@ fn from_q_primitive(prim: TensorPrimitive<Dispatch>) -> BridgeTensor {
         TensorPrimitive::Float(out) => BridgeTensor::float(out),
         TensorPrimitive::QFloat(out) => BridgeTensor::qfloat(out),
     }
+}
+
+fn quantized_matmul(
+    lhs: TensorPrimitive<Dispatch>,
+    rhs: TensorPrimitive<Dispatch>,
+) -> BridgeTensor {
+    let settings = burn_backend::get_or_init_device_settings::<Dispatch>(&lhs.device());
+    let out_dtype = match (settings.quantization.propagation, &lhs, &rhs) {
+        (QuantPropagation::Propagate, _, TensorPrimitive::QFloat(t))
+        | (QuantPropagation::Propagate, TensorPrimitive::QFloat(t), _) => t.dtype(),
+        (_, TensorPrimitive::Float(t), _) | (_, _, TensorPrimitive::Float(t)) => t.dtype(),
+        _ => settings.float_dtype.into(),
+    };
+    from_q_primitive(Dispatch::q_matmul(lhs, rhs, out_dtype))
 }
 
 macro_rules! q_bin_ops {
@@ -118,6 +140,7 @@ impl BasicOps for Float {
     }
 
     fn slice_assign(tensor: BridgeTensor, slices: &[Slice], value: BridgeTensor) -> BridgeTensor {
+        // Slice assign is ambiguous for QFloat, so both operands are dequantized first.
         BridgeTensor::float(Dispatch::float_slice_assign(
             tensor.into_float(),
             slices,
@@ -263,17 +286,17 @@ impl BasicOps for Float {
         }
     }
 
-    async fn into_data_async(tensor: BridgeTensor) -> Result<TensorData, ExecutionError> {
+    fn into_data_async(tensor: BridgeTensor) -> Pin<Box<dyn ReadFuture<TensorData>>> {
         let (kind, tensor) = tensor.into_parts();
         match kind {
-            BridgeKind::Float => Dispatch::float_into_data(tensor).await,
-            BridgeKind::QFloat => Dispatch::q_into_data(tensor).await,
+            BridgeKind::Float => Dispatch::float_into_data(tensor),
+            BridgeKind::QFloat => Dispatch::q_into_data(tensor),
             _ => panic!("Should be Float primitive kind"),
         }
     }
 
     fn from_data(data: TensorData, device: &Device, dtype: DType) -> BridgeTensor {
-        if matches!(data.dtype, DType::QFloat(_)) {
+        if matches!(data.dtype(), DType::QFloat(_)) {
             // When the source is QFloat, there is no conversion path possible.
             BridgeTensor::qfloat(Dispatch::q_from_data(data, device.as_dispatch()))
         } else if dtype.is_float() {
@@ -384,9 +407,48 @@ impl BasicOps for Float {
     fn unfold(tensor: BridgeTensor, dim: usize, size: usize, step: usize) -> BridgeTensor {
         BridgeTensor::float(Dispatch::float_unfold(tensor.into_float(), dim, size, step))
     }
+
+    fn all_gather(tensors: Vec<BridgeTensor>, dim: usize) -> Vec<BridgeTensor> {
+        match tensors.first().unwrap().kind() {
+            BridgeKind::Float => BridgeTensor::floats(Dispatch::float_all_gather(
+                BridgeTensor::into_dispatch_vec(tensors),
+                dim,
+            )),
+            _ => panic!("Should be Float primitive kind"),
+        }
+    }
+
+    fn all_to_all(
+        tensors: Vec<BridgeTensor>,
+        split_dim: usize,
+        concat_dim: usize,
+    ) -> Vec<BridgeTensor> {
+        match tensors.first().unwrap().kind() {
+            BridgeKind::Float => BridgeTensor::floats(Dispatch::float_all_to_all(
+                BridgeTensor::into_dispatch_vec(tensors),
+                split_dim,
+                concat_dim,
+            )),
+            _ => panic!("Should be Float primitive kind"),
+        }
+    }
+
+    fn broadcast(tensor: BridgeTensor, devices: &[Device]) -> Vec<BridgeTensor> {
+        match tensor.kind() {
+            BridgeKind::Float => BridgeTensor::floats(Dispatch::float_broadcast(
+                tensor.into(),
+                &Device::as_dispatch_vec(devices),
+            )),
+            _ => panic!("Should be Float primitive kind"),
+        }
+    }
 }
 
 impl Numeric for Float {
+    fn pad(tensor: BridgeTensor, padding: &[(usize, usize)], mode: PadMode) -> BridgeTensor {
+        BridgeTensor::float(Dispatch::float_pad(tensor.into_float(), padding, mode))
+    }
+
     fn add(lhs: BridgeTensor, rhs: BridgeTensor) -> BridgeTensor {
         q_bin_ops!(lhs, rhs, float_add, q_add)
     }
@@ -492,6 +554,20 @@ impl Numeric for Float {
                 TensorPrimitive::Float(out) => BridgeTensor::float(out),
                 TensorPrimitive::QFloat(out) => BridgeTensor::qfloat(out),
             },
+            _ => panic!("Should be Float primitive kind"),
+        }
+    }
+
+    fn sum_dims(tensor: BridgeTensor, dims: &[usize]) -> BridgeTensor {
+        let (kind, tensor) = tensor.into_parts();
+        match kind {
+            BridgeKind::Float => BridgeTensor::float(Dispatch::float_sum_dims(tensor, dims)),
+            // Quantized reductions have no multi-dimension form; one at a time.
+            BridgeKind::QFloat => dims
+                .iter()
+                .fold(BridgeTensor::qfloat(tensor), |tensor, &dim| {
+                    Self::sum_dim(tensor, dim)
+                }),
             _ => panic!("Should be Float primitive kind"),
         }
     }
@@ -604,6 +680,7 @@ impl Numeric for Float {
             distribution,
             device.as_dispatch(),
             dtype.into(),
+            Dispatch::next_random_key(device.as_dispatch()),
         ))
     }
 
@@ -625,17 +702,39 @@ impl Numeric for Float {
             (BridgeKind::Float, BridgeKind::Float) => {
                 BridgeTensor::float(Dispatch::float_matmul(lhs, rhs))
             }
-            (BridgeKind::Float, BridgeKind::QFloat) => from_q_primitive(Dispatch::q_matmul(
-                TensorPrimitive::Float(lhs),
-                TensorPrimitive::QFloat(rhs),
+            (BridgeKind::Float, BridgeKind::QFloat) => {
+                quantized_matmul(TensorPrimitive::Float(lhs), TensorPrimitive::QFloat(rhs))
+            }
+            (BridgeKind::QFloat, BridgeKind::Float) => {
+                quantized_matmul(TensorPrimitive::QFloat(lhs), TensorPrimitive::Float(rhs))
+            }
+            (BridgeKind::QFloat, BridgeKind::QFloat) => {
+                quantized_matmul(TensorPrimitive::QFloat(lhs), TensorPrimitive::QFloat(rhs))
+            }
+            _ => panic!("Should be Float primitive kind"),
+        }
+    }
+
+    fn all_reduce(tensors: Vec<BridgeTensor>, op: ReduceOperation) -> Vec<BridgeTensor> {
+        match tensors.first().unwrap().kind() {
+            BridgeKind::Float => BridgeTensor::floats(Dispatch::float_all_reduce(
+                BridgeTensor::into_dispatch_vec(tensors),
+                op,
             )),
-            (BridgeKind::QFloat, BridgeKind::Float) => from_q_primitive(Dispatch::q_matmul(
-                TensorPrimitive::QFloat(lhs),
-                TensorPrimitive::Float(rhs),
-            )),
-            (BridgeKind::QFloat, BridgeKind::QFloat) => from_q_primitive(Dispatch::q_matmul(
-                TensorPrimitive::QFloat(lhs),
-                TensorPrimitive::QFloat(rhs),
+            _ => panic!("Should be Float primitive kind"),
+        }
+    }
+
+    fn reduce_scatter(
+        tensors: Vec<BridgeTensor>,
+        dim: usize,
+        op: ReduceOperation,
+    ) -> Vec<BridgeTensor> {
+        match tensors.first().unwrap().kind() {
+            BridgeKind::Float => BridgeTensor::floats(Dispatch::float_reduce_scatter(
+                BridgeTensor::into_dispatch_vec(tensors),
+                dim,
+                op,
             )),
             _ => panic!("Should be Float primitive kind"),
         }
@@ -655,40 +754,41 @@ impl Ordered for Float {
         tensor: BridgeTensor,
         dim: usize,
         descending: bool,
+        indices_dtype: IntDType,
     ) -> (BridgeTensor, BridgeTensor) {
-        let settings = tensor.device_settings();
         let (kind, tensor) = tensor.into_parts();
         match kind {
             BridgeKind::Float => {
                 let (values, indices) =
-                    Dispatch::float_sort_with_indices(tensor, dim, descending, settings.int_dtype);
+                    Dispatch::float_sort_with_indices(tensor, dim, descending, indices_dtype);
                 (BridgeTensor::float(values), BridgeTensor::int(indices))
             }
             BridgeKind::QFloat => {
                 let (values, indices) =
-                    Dispatch::q_sort_with_indices(tensor, dim, descending, settings.int_dtype);
+                    Dispatch::q_sort_with_indices(tensor, dim, descending, indices_dtype);
                 (BridgeTensor::qfloat(values), BridgeTensor::int(indices))
             }
             _ => panic!("Should be Float primitive kind"),
         }
     }
 
-    fn argsort(tensor: BridgeTensor, dim: usize, descending: bool) -> BridgeTensor {
-        let settings = tensor.device_settings();
+    fn argsort(
+        tensor: BridgeTensor,
+        dim: usize,
+        descending: bool,
+        indices_dtype: IntDType,
+    ) -> BridgeTensor {
         let (kind, tensor) = tensor.into_parts();
         match kind {
             BridgeKind::Float => BridgeTensor::int(Dispatch::float_argsort(
                 tensor,
                 dim,
                 descending,
-                settings.int_dtype,
+                indices_dtype,
             )),
-            BridgeKind::QFloat => BridgeTensor::int(Dispatch::q_argsort(
-                tensor,
-                dim,
-                descending,
-                settings.int_dtype,
-            )),
+            BridgeKind::QFloat => {
+                BridgeTensor::int(Dispatch::q_argsort(tensor, dim, descending, indices_dtype))
+            }
             _ => panic!("Should be Float primitive kind"),
         }
     }
@@ -773,44 +873,42 @@ impl Ordered for Float {
         BridgeTensor::bool(Dispatch::float_lower_equal_elem(lhs, rhs, bool_dtype))
     }
 
-    fn argmax(tensor: BridgeTensor, dim: usize) -> BridgeTensor {
-        let settings = tensor.device_settings();
+    fn argmax(tensor: BridgeTensor, dim: usize, indices_dtype: IntDType) -> BridgeTensor {
         let (kind, tensor) = tensor.into_parts();
         match kind {
             BridgeKind::Float => {
-                BridgeTensor::int(Dispatch::float_argmax(tensor, dim, settings.int_dtype))
+                BridgeTensor::int(Dispatch::float_argmax(tensor, dim, indices_dtype))
+            }
+            BridgeKind::QFloat => BridgeTensor::int(Dispatch::q_argmax(tensor, dim, indices_dtype)),
+            _ => panic!("Should be Float primitive kind"),
+        }
+    }
+
+    fn argtopk(
+        tensor: BridgeTensor,
+        dim: usize,
+        k: usize,
+        indices_dtype: IntDType,
+    ) -> BridgeTensor {
+        let (kind, tensor) = tensor.into_parts();
+        match kind {
+            BridgeKind::Float => {
+                BridgeTensor::int(Dispatch::float_argtopk(tensor, dim, k, indices_dtype))
             }
             BridgeKind::QFloat => {
-                BridgeTensor::int(Dispatch::q_argmax(tensor, dim, settings.int_dtype))
+                BridgeTensor::int(Dispatch::q_argtopk(tensor, dim, k, indices_dtype))
             }
             _ => panic!("Should be Float primitive kind"),
         }
     }
 
-    fn argtopk(tensor: BridgeTensor, dim: usize, k: usize) -> BridgeTensor {
-        let settings = tensor.device_settings();
+    fn argmin(tensor: BridgeTensor, dim: usize, indices_dtype: IntDType) -> BridgeTensor {
         let (kind, tensor) = tensor.into_parts();
         match kind {
             BridgeKind::Float => {
-                BridgeTensor::int(Dispatch::float_argtopk(tensor, dim, k, settings.int_dtype))
+                BridgeTensor::int(Dispatch::float_argmin(tensor, dim, indices_dtype))
             }
-            BridgeKind::QFloat => {
-                BridgeTensor::int(Dispatch::q_argtopk(tensor, dim, k, settings.int_dtype))
-            }
-            _ => panic!("Should be Float primitive kind"),
-        }
-    }
-
-    fn argmin(tensor: BridgeTensor, dim: usize) -> BridgeTensor {
-        let settings = tensor.device_settings();
-        let (kind, tensor) = tensor.into_parts();
-        match kind {
-            BridgeKind::Float => {
-                BridgeTensor::int(Dispatch::float_argmin(tensor, dim, settings.int_dtype))
-            }
-            BridgeKind::QFloat => {
-                BridgeTensor::int(Dispatch::q_argmin(tensor, dim, settings.int_dtype))
-            }
+            BridgeKind::QFloat => BridgeTensor::int(Dispatch::q_argmin(tensor, dim, indices_dtype)),
             _ => panic!("Should be Float primitive kind"),
         }
     }
@@ -846,36 +944,39 @@ impl Ordered for Float {
         tensor: BridgeTensor,
         dim: usize,
         k: usize,
+        indices_dtype: IntDType,
     ) -> (BridgeTensor, BridgeTensor) {
-        let settings = tensor.device_settings();
         let (kind, tensor) = tensor.into_parts();
         match kind {
             BridgeKind::Float => {
                 let (values, indices) =
-                    Dispatch::float_topk_with_indices(tensor, dim, k, settings.int_dtype);
+                    Dispatch::float_topk_with_indices(tensor, dim, k, indices_dtype);
                 (BridgeTensor::float(values), BridgeTensor::int(indices))
             }
             BridgeKind::QFloat => {
                 let (values, indices) =
-                    Dispatch::q_topk_with_indices(tensor, dim, k, settings.int_dtype);
+                    Dispatch::q_topk_with_indices(tensor, dim, k, indices_dtype);
                 (BridgeTensor::qfloat(values), BridgeTensor::int(indices))
             }
             _ => panic!("Should be Float primitive kind"),
         }
     }
 
-    fn max_dim_with_indices(tensor: BridgeTensor, dim: usize) -> (BridgeTensor, BridgeTensor) {
-        let settings = tensor.device_settings();
+    fn max_dim_with_indices(
+        tensor: BridgeTensor,
+        dim: usize,
+        indices_dtype: IntDType,
+    ) -> (BridgeTensor, BridgeTensor) {
         let (kind, tensor) = tensor.into_parts();
         match kind {
             BridgeKind::Float => {
                 let (values, indices) =
-                    Dispatch::float_max_dim_with_indices(tensor, dim, settings.int_dtype);
+                    Dispatch::float_max_dim_with_indices(tensor, dim, indices_dtype);
                 (BridgeTensor::float(values), BridgeTensor::int(indices))
             }
             BridgeKind::QFloat => {
                 let (values, indices) =
-                    Dispatch::q_max_dim_with_indices(tensor, dim, settings.int_dtype);
+                    Dispatch::q_max_dim_with_indices(tensor, dim, indices_dtype);
                 (BridgeTensor::qfloat(values), BridgeTensor::int(indices))
             }
             _ => panic!("Should be Float primitive kind"),
@@ -900,18 +1001,21 @@ impl Ordered for Float {
         }
     }
 
-    fn min_dim_with_indices(tensor: BridgeTensor, dim: usize) -> (BridgeTensor, BridgeTensor) {
-        let settings = tensor.device_settings();
+    fn min_dim_with_indices(
+        tensor: BridgeTensor,
+        dim: usize,
+        indices_dtype: IntDType,
+    ) -> (BridgeTensor, BridgeTensor) {
         let (kind, tensor) = tensor.into_parts();
         match kind {
             BridgeKind::Float => {
                 let (values, indices) =
-                    Dispatch::float_min_dim_with_indices(tensor, dim, settings.int_dtype);
+                    Dispatch::float_min_dim_with_indices(tensor, dim, indices_dtype);
                 (BridgeTensor::float(values), BridgeTensor::int(indices))
             }
             BridgeKind::QFloat => {
                 let (values, indices) =
-                    Dispatch::q_min_dim_with_indices(tensor, dim, settings.int_dtype);
+                    Dispatch::q_min_dim_with_indices(tensor, dim, indices_dtype);
                 (BridgeTensor::qfloat(values), BridgeTensor::int(indices))
             }
             _ => panic!("Should be Float primitive kind"),
@@ -1042,6 +1146,10 @@ impl FloatMathOps for Float {
 
     fn log1p(tensor: BridgeTensor) -> BridgeTensor {
         BridgeTensor::float(Dispatch::float_log1p(tensor.into_float()))
+    }
+
+    fn expm1(tensor: BridgeTensor) -> BridgeTensor {
+        BridgeTensor::float(Dispatch::float_expm1(tensor.into_float()))
     }
 }
 

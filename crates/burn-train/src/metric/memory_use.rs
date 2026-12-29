@@ -1,6 +1,8 @@
-/// RAM use metric
+//! RAM use metric
+
 use super::{MetricAttributes, MetricMetadata, NumericAttributes};
 use crate::metric::{Metric, Numeric, NumericEntry, SerializedEntry};
+use burn_core::tensor::TensorReadError;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -12,7 +14,7 @@ pub struct CpuMemory {
     name: Arc<String>,
     last_refresh: Instant,
     refresh_frequency: Duration,
-    sys: System,
+    sys: Option<System>,
     ram_bytes_total: u64,
     ram_bytes_used: u64,
 }
@@ -23,7 +25,7 @@ impl Clone for CpuMemory {
             name: self.name.clone(),
             last_refresh: self.last_refresh,
             refresh_frequency: self.refresh_frequency,
-            sys: System::new(),
+            sys: System::new().ok(),
             ram_bytes_total: self.ram_bytes_total,
             ram_bytes_used: self.ram_bytes_used,
         }
@@ -37,7 +39,7 @@ impl CpuMemory {
             name: Arc::new("CPU Memory".into()),
             last_refresh: Instant::now(),
             refresh_frequency: Duration::from_millis(200),
-            sys: System::new(),
+            sys: System::new().ok(),
             ram_bytes_total: 0,
             ram_bytes_used: 0,
         };
@@ -46,14 +48,17 @@ impl CpuMemory {
     }
 
     fn refresh(&mut self) {
-        self.sys.refresh_memory();
         self.last_refresh = Instant::now();
+        let Some(sys) = self.sys.as_mut() else {
+            return;
+        };
+        sys.refresh_memory();
 
         // bytes of RAM available
-        self.ram_bytes_total = self.sys.total_memory();
+        self.ram_bytes_total = sys.total_memory();
 
         // bytes of RAM in use
-        self.ram_bytes_used = self.sys.used_memory();
+        self.ram_bytes_used = sys.used_memory();
     }
 }
 
@@ -66,7 +71,11 @@ impl Default for CpuMemory {
 impl Metric for CpuMemory {
     type Input = ();
 
-    fn update(&mut self, _item: &Self::Input, _metadata: &MetricMetadata) -> SerializedEntry {
+    fn update(
+        &mut self,
+        _item: &Self::Input,
+        _metadata: &MetricMetadata,
+    ) -> Result<SerializedEntry, TensorReadError> {
         if self.last_refresh.elapsed() >= self.refresh_frequency {
             self.refresh();
         }
@@ -74,7 +83,7 @@ impl Metric for CpuMemory {
         self.compute()
     }
 
-    fn compute(&mut self) -> SerializedEntry {
+    fn compute(&mut self) -> Result<SerializedEntry, TensorReadError> {
         let raw = bytes2gb(self.ram_bytes_used);
         let formatted = format!(
             "RAM Used: {:.2} / {:.2} Gb",
@@ -82,7 +91,7 @@ impl Metric for CpuMemory {
             bytes2gb(self.ram_bytes_total),
         );
 
-        SerializedEntry::new(formatted, raw.to_string())
+        Ok(SerializedEntry::new(formatted, raw.to_string()))
     }
 
     fn clear(&mut self) {}

@@ -1,28 +1,27 @@
-use super::optimization::ReduceOptimizationTuneArg;
+use super::optimization::{ReduceOptimizationInfo, ReduceOptimizationTuneArg, reduce_operation};
 use crate::{
     CubeFusionHandle,
-    engine::trace::TuneOutput,
-    tune::{FusionInputGen, TuneInput},
+    elector::InstalledElector,
+    engine::trace::{FuseTrace, TuneOutput},
+    tune::{ComposedCandidate, FusedLauncher, LaunchTarget},
 };
-use burn_backend::cubecl::dtype_to_elem_type;
+use burn_backend::cubecl::dtype_to_storage_type;
 use burn_fusion::stream::Context;
+use burn_ir::{TensorId, TensorIr};
 use cubecl::{
-    AutotuneKey, CubeTuneId, Runtime,
-    tune::{LocalTuner, Tunable, TunableSet, TuneGroup, local_tuner},
+    AutotuneKey, CubeTuneId,
+    tile::Geometry,
+    tune::{LocalTuner, local_tuner},
 };
-use cubek::reduce::{
-    launch::{RoutineStrategy, tune_key::ReduceAutotuneKey},
-    routines::{BlueprintStrategy, cube::CubeStrategy, plane::PlaneStrategy, unit::UnitStrategy},
-};
+use cubek::reduce::{ReduceElements, ReduceKey};
+use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 
-/// Autotune key for standard fused reduction operations.
-///
-/// Records metadata about the fusion graph (IO and ops) alongside
-/// the core reduction parameters to ensure stable kernel selection.
+/// Autotune key for standard fused reduction operations: the reduce's own key, as the backend's reduce
+/// autotune states it, beside what the trace fuses around it.
 #[derive(Hash, Eq, PartialEq, Debug, Clone, Serialize, Deserialize, AutotuneKey)]
 pub struct FusedReduceAutotuneKey {
-    reduce_key: ReduceAutotuneKey,
+    reduce_key: ReduceKey,
     #[autotune(anchor)]
     fuse_num_reads: usize,
     #[autotune(anchor)]
@@ -31,143 +30,104 @@ pub struct FusedReduceAutotuneKey {
     fuse_num_ops: usize,
 }
 
-/// Executes autotuning for fused reduction operations.
-///
-/// This tuner evaluates different hardware-specific strategies (Plane, Cube, Unit)
-/// and assigns priorities based on the `vector_count` of the reduction.
-pub fn fused_reduce_autotune<R: Runtime>(
-    arg: ReduceOptimizationTuneArg<R>,
-    context: &mut Context<CubeFusionHandle<R>>,
+/// Run the fused reduce: the routine the backend's reduce autotune elected for the unfused reduce,
+/// reading through the trace's read block, then the write block, or the fallback, whichever the
+/// autotune measured faster for its key.
+pub fn fused_reduce_autotune(
+    arg: ReduceOptimizationTuneArg,
+    context: &mut Context<CubeFusionHandle>,
 ) {
     static TUNER: LocalTuner<FusedReduceAutotuneKey, CubeTuneId> = local_tuner!();
+    const CANDIDATE: ComposedCandidate =
+        ComposedCandidate::new("fused_reduce_fallback", "fused_reduce_tile");
 
-    let tunables = TUNER.init(|| {
-        const PRIORITY_MAX: i8 = 2;
-        const PRIORITY_MIN: i8 = 1;
+    // Until the backend's reduce autotune has elected a routine for the unfused reduce, the fused launch
+    // has nothing to run. The fallback runs alone, outside a round, and its unfused reduce settles
+    // that election; a round raced before it would settle the fused key on the fallback for good.
+    let reduce_key = reduce_key(&arg.info, &context.tensors);
+    if InstalledElector::global()
+        .elect_reduce(&arg.info.client, &arg.info.device, &reduce_key)
+        .is_none()
+    {
+        arg.execute_fallback(context);
+        return;
+    }
 
-        let mut set = TunableSet::new(create_key::<R>, FusionInputGen);
-        let group = TuneGroup::<FusedReduceAutotuneKey>::new("fused_reduce", |_key| PRIORITY_MAX);
-
-        // Fallback implementation for robustness.
-        set = set.with(Tunable::new("fused_reduce_fallback", tune_fallback::<R>));
-
-        // Define properties to categorize hardware strategies.
-        enum ReduceProps {
-            GreatWithLowReduceCount,
-            GreatWithHighReduceCount,
-            Balanced,
-        }
-
-        let strategies = [
-            (
-                "fused_unit",
-                RoutineStrategy::Unit(BlueprintStrategy::Inferred(UnitStrategy)),
-                ReduceProps::GreatWithHighReduceCount,
-            ),
-            (
-                "fused_plane",
-                RoutineStrategy::Plane(BlueprintStrategy::Inferred(PlaneStrategy {
-                    independent: true,
-                })),
-                ReduceProps::Balanced,
-            ),
-            (
-                "fused_cube",
-                RoutineStrategy::Cube(BlueprintStrategy::Inferred(CubeStrategy {
-                    // Two steps reduction doesn't work with fuse-on-write, we can't activate plane
-                    // when using the cube algo.
-                    use_planes: false,
-                })),
-                ReduceProps::GreatWithLowReduceCount,
-            ),
-        ];
-
-        for (name, strategy, props) in strategies {
-            let tunable = Tunable::new(name, move |input| tune_reduce::<R>(input, &strategy))
-                .group(&group, move |key| match props {
-                    ReduceProps::GreatWithLowReduceCount => {
-                        if key.reduce_key.vector_count < 128 {
-                            PRIORITY_MAX
-                        } else {
-                            PRIORITY_MIN
-                        }
-                    }
-                    ReduceProps::GreatWithHighReduceCount => {
-                        if key.reduce_key.vector_count > 64 {
-                            PRIORITY_MAX
-                        } else {
-                            PRIORITY_MIN
-                        }
-                    }
-                    ReduceProps::Balanced => PRIORITY_MAX,
-                });
-
-            set = set.with(tunable);
-        }
-
-        set
-    });
-
-    TUNER.execute(
-        &CubeTuneId::new(&arg.info.client, &arg.info.device),
-        &arg.info.client.clone(),
-        tunables,
-        TuneInput::new(context, arg),
+    let client = arg.info.client.clone();
+    let device = arg.info.device.clone();
+    CANDIDATE.execute(
+        &TUNER,
+        &client,
+        &device,
+        context,
+        ReduceFusedLauncher { arg, reduce_key },
     );
 }
 
-/// Creates the autotune key by extracting tensor metadata and fusion block statistics.
-pub(crate) fn create_key<R: Runtime>(
-    input: &TuneInput<R, ReduceOptimizationTuneArg<R>>,
-) -> FusedReduceAutotuneKey {
-    let opt = input.optimization();
-    assert!(
-        input.is_original(),
-        "Forked context not supported for key generation"
-    );
-    let tensors = input.tensors();
-
-    let input_tensor = tensors.get(&opt.info.reduce.op.input.id).unwrap();
-    let out_tensor = tensors.get(&opt.info.reduce.op.out.id).unwrap();
-    let acc = opt.info.reduce.acc.into_elem();
-
-    let key = ReduceAutotuneKey::generate(
-        dtype_to_elem_type(input_tensor.dtype),
-        dtype_to_elem_type(out_tensor.dtype),
-        acc,
-        &input_tensor.shape,
-        opt.info.reduce.axis == input_tensor.shape.rank() - 1,
-        opt.info.reduce.axis,
-    );
-
-    // Assume the fusion contains at least a read and a write block.
-    let read_block = &opt.info.trace.blocks[0];
-    let write_block = &opt.info.trace.blocks[1];
-
-    FusedReduceAutotuneKey::new(
-        key,
-        read_block.reads.len() + write_block.reads.len(),
-        read_block.writes.len() + write_block.writes.len(),
-        read_block.ops.len() + write_block.ops.len(),
-    )
+/// [`FusedLauncher`] adapter racing a fused tile reduce against its unfused fallback.
+struct ReduceFusedLauncher {
+    arg: ReduceOptimizationTuneArg,
+    reduce_key: ReduceKey,
 }
 
-/// Executes a fused reduction optimization.
-fn tune_reduce<R: Runtime>(
-    input: TuneInput<R, ReduceOptimizationTuneArg<R>>,
-    strategy: &RoutineStrategy,
-) -> Result<TuneOutput<R>, String> {
-    input
-        .execute(|ctx, opt| opt.execute_fused(ctx, strategy.clone()))
-        .map_err(|e| format!("{e:?}"))
+impl FusedLauncher for ReduceFusedLauncher {
+    type Key = FusedReduceAutotuneKey;
+
+    fn trace(&self) -> &FuseTrace {
+        &self.arg.info.trace
+    }
+
+    fn key(&self, _context: &Context<CubeFusionHandle>) -> FusedReduceAutotuneKey {
+        // Assume the fusion contains at least a read and a write block.
+        let read_block = &self.arg.info.trace.blocks[0];
+        let write_block = &self.arg.info.trace.blocks[1];
+
+        FusedReduceAutotuneKey::new(
+            self.reduce_key.clone(),
+            read_block.reads.len() + write_block.reads.len(),
+            read_block.writes.len() + write_block.writes.len(),
+            read_block.ops.len() + write_block.ops.len(),
+        )
+    }
+
+    fn launch_fused(
+        &self,
+        context: &mut Context<CubeFusionHandle>,
+        _target: LaunchTarget,
+    ) -> Result<TuneOutput, String> {
+        self.arg
+            .execute_fused(context)
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    fn launch_fallback(&self, context: &mut Context<CubeFusionHandle>) -> TuneOutput {
+        self.arg.execute_fallback(context)
+    }
 }
 
-/// Executes the fallback path for a reduction optimization.
-fn tune_fallback<R: Runtime>(
-    input: TuneInput<R, ReduceOptimizationTuneArg<R>>,
-) -> Result<TuneOutput<R>, String> {
-    input.execute(|ctx, opt| {
-        opt.execute_fallback(ctx);
-    });
-    Ok(TuneOutput::UnChecked(std::marker::PhantomData))
+/// The unfused reduce's key, as the backend's reduce autotune states it: the problem the operands
+/// state, not the widths they are read at.
+///
+/// Assumes both the reduce input and output tensors are registered in `tensors`.
+fn reduce_key(info: &ReduceOptimizationInfo, tensors: &HashMap<TensorId, TensorIr>) -> ReduceKey {
+    let reduce = &info.reduce;
+    let input = &tensors[&reduce.op.input.id];
+    let out = &tensors[&reduce.op.out.id];
+    let key = ReduceKey::stated(
+        &Geometry::row_major(&input.shape),
+        &Geometry::row_major(&out.shape),
+        reduce.axis,
+        reduce_operation(reduce.inst),
+        ReduceElements {
+            input: dtype_to_storage_type(input.dtype),
+            accumulator: reduce.acc.into_elem(),
+            out: dtype_to_storage_type(out.dtype),
+        },
+    );
+    // The unfused reduce and the fused launch both give cubek scratch, which its key tells apart
+    // from a call given none.
+    ReduceKey {
+        has_workspace: true,
+        ..key
+    }
 }

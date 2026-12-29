@@ -1,5 +1,5 @@
 #![allow(clippy::single_range_in_vec_init)]
-use super::{ConvOptions, ConvTransposeOptions};
+use super::{ConvOptions, ConvTransposeOptions, PadMode};
 use crate::{Backend, TensorMetadata, tensor::FloatTensor};
 use burn_std::{MetadataError, Shape, Slice};
 
@@ -7,6 +7,42 @@ use alloc::{vec, vec::Vec};
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
 use num_traits::Float as _;
+
+/// Explicitly pads an input when convolution padding is asymmetric.
+///
+/// Backends whose native convolution operation only supports symmetric padding can use this
+/// helper to apply the per-side padding to the input and reset the returned convolution options
+/// to zero padding. Symmetric options and their input are returned unchanged.
+pub fn pad_asymmetric_conv_input<B: Backend, const N: usize>(
+    x: FloatTensor<B>,
+    options: ConvOptions<N>,
+) -> (FloatTensor<B>, ConvOptions<N>) {
+    if !options.is_asymmetric() {
+        return (x, options);
+    }
+
+    let mut padding = vec![(0, 0); N + 2];
+    padding[2..].copy_from_slice(&options.padding);
+    let x = B::float_pad(x, &padding, PadMode::Constant(0.0));
+    let options = ConvOptions::new(options.stride, [0; N], options.dilation, options.groups);
+
+    (x, options)
+}
+
+fn crop_asymmetric_input_grad<B: Backend, const N: usize>(
+    grad: FloatTensor<B>,
+    input_shape: &Shape,
+    padding: &[(usize, usize); N],
+) -> FloatTensor<B> {
+    let mut ranges = input_shape
+        .iter()
+        .map(|&size| Slice::from(0..size))
+        .collect::<Vec<_>>();
+    for (dim, (begin, _)) in padding.iter().enumerate() {
+        ranges[dim + 2] = Slice::from(*begin..*begin + input_shape[dim + 2]);
+    }
+    B::float_slice(grad, &ranges)
+}
 
 /// Calculate the expected output shape `[batch_size, channels_out, spatial_dims, ..]` for a pooling operation.
 pub fn calculate_pool_output_shape<const N: usize>(
@@ -45,7 +81,7 @@ pub fn calculate_conv_output_shape<const N: usize>(
     in_shape: &Shape,
     weight_shape: &Shape,
     stride: &[usize; N],
-    padding: &[usize; N],
+    padding: &[(usize, usize); N],
     dilation: &[usize; N],
 ) -> Result<Shape, MetadataError> {
     if weight_shape.rank() != N + 2 {
@@ -67,8 +103,13 @@ pub fn calculate_conv_output_shape<const N: usize>(
     let mut out_shape = in_shape.clone();
     // Spatial dims
     for (i, size_i) in out_shape[2..].iter_mut().enumerate() {
-        *size_i =
-            calculate_conv_output_size(kernel_size[i], stride[i], padding[i], dilation[i], *size_i);
+        *size_i = calculate_conv_output_size_asymmetric(
+            kernel_size[i],
+            stride[i],
+            padding[i],
+            dilation[i],
+            *size_i,
+        );
     }
     // Output channels
     out_shape[1] = weight_shape[0];
@@ -146,14 +187,31 @@ pub fn calculate_conv_output_size(
     dilation: usize,
     size_in: usize,
 ) -> usize {
-    (size_in + 2 * padding - dilation * (kernel_size - 1) - 1) / stride + 1
+    calculate_conv_output_size_asymmetric(
+        kernel_size,
+        stride,
+        (padding, padding),
+        dilation,
+        size_in,
+    )
+}
+
+/// Calculate the expected output size with explicit `(begin, end)` padding.
+pub fn calculate_conv_output_size_asymmetric(
+    kernel_size: usize,
+    stride: usize,
+    padding: (usize, usize),
+    dilation: usize,
+    size_in: usize,
+) -> usize {
+    (size_in + padding.0 + padding.1 - dilation * (kernel_size - 1) - 1) / stride + 1
 }
 
 /// Calculate the expected output sizes when doing a convolution operation.
 pub fn calculate_conv_output_sizes(
     kernel_size: &[usize],
     stride: &[usize],
-    padding: &[usize],
+    padding: &[(usize, usize)],
     dilation: &[usize],
     size_in: &[usize],
 ) -> Vec<usize> {
@@ -161,7 +219,13 @@ pub fn calculate_conv_output_sizes(
         .iter()
         .enumerate()
         .map(|(i, size_in)| {
-            calculate_conv_output_size(kernel_size[i], stride[i], padding[i], dilation[i], *size_in)
+            calculate_conv_output_size_asymmetric(
+                kernel_size[i],
+                stride[i],
+                padding[i],
+                dilation[i],
+                *size_in,
+            )
         })
         .collect()
 }
@@ -174,9 +238,15 @@ pub fn calculate_conv_output_sizes(
 /// * `stride` - Stride of the pooling operation
 /// * `padding` - Padding applied to input
 /// * `dilation` - Dilation of the pooling kernel
-/// * `size_in` - Input size (height or width)
+/// * `size_in` - Input size for one spatial dimension
 /// * `ceil_mode` - If true, use ceiling instead of floor for output size calculation.
-///   This allows the last pooling window to go out-of-bounds if needed.
+///   This allows the last pooling window to go out-of-bounds if needed, as long as it
+///   starts inside the input or left padding (matches PyTorch and ONNX).
+///
+/// # Panics
+///
+/// Panics when the padded input is strictly smaller than the kernel and the ceil overhang
+/// condition is not met.
 pub fn calculate_pool_output_size(
     kernel_size: usize,
     stride: usize,
@@ -185,14 +255,31 @@ pub fn calculate_pool_output_size(
     size_in: usize,
     ceil_mode: bool,
 ) -> usize {
-    let numerator = size_in + 2 * padding - dilation * (kernel_size - 1) - 1;
-    if ceil_mode {
-        // Ceiling division: (a + b - 1) / b
-        numerator.div_ceil(stride) + 1
+    let effective_kernel = dilation * (kernel_size - 1) + 1;
+    let padded = size_in + 2 * padding;
+
+    let mut out = if padded >= effective_kernel {
+        let numerator = padded - effective_kernel;
+        if ceil_mode {
+            numerator.div_ceil(stride) + 1
+        } else {
+            numerator / stride + 1
+        }
+    } else if ceil_mode && (effective_kernel - padded) < stride {
+        // Ceil mode still yields one window when the kernel overhangs the padded input by less than one stride.
+        1
     } else {
-        // Floor division (default)
-        numerator / stride + 1
+        panic!(
+            "calculate_pool_output_size: padded input ({padded}) is smaller than effective kernel size ({effective_kernel})"
+        );
+    };
+
+    // In ceil mode, drop the trailing window if it starts at or past the end of the input.
+    if ceil_mode && (out - 1) * stride >= size_in + padding {
+        out -= 1;
     }
+
+    out
 }
 
 /// Calculate the expected output size when doing a transposed convolution operation.
@@ -252,6 +339,23 @@ pub(crate) fn conv1d_x_backward<B: Backend>(
     output_grad: FloatTensor<B>,
     options: ConvOptions<1>,
 ) -> FloatTensor<B> {
+    if options.is_asymmetric() {
+        let input_shape = x.shape();
+        let padding = options.padding;
+        let (x, options) = pad_asymmetric_conv_input::<B, 1>(x, options);
+        let grad = conv1d_x_backward_symmetric::<B>(x, weight, output_grad, options);
+        return crop_asymmetric_input_grad::<B, 1>(grad, &input_shape, &padding);
+    }
+
+    conv1d_x_backward_symmetric::<B>(x, weight, output_grad, options)
+}
+
+fn conv1d_x_backward_symmetric<B: Backend>(
+    x: FloatTensor<B>,
+    weight: FloatTensor<B>,
+    output_grad: FloatTensor<B>,
+    options: ConvOptions<1>,
+) -> FloatTensor<B> {
     let weight_shape = weight.shape();
 
     let [_batch_size, _, length_in] = x.shape().dims();
@@ -261,7 +365,7 @@ pub(crate) fn conv1d_x_backward<B: Backend>(
     let padding_out = calculate_padding_out(
         kernel_size,
         options.stride[0],
-        options.padding[0],
+        options.padding_begin()[0],
         options.dilation[0],
         length_in,
         length_out,
@@ -273,7 +377,7 @@ pub(crate) fn conv1d_x_backward<B: Backend>(
         None,
         ConvTransposeOptions::new(
             options.stride,
-            options.padding,
+            options.padding_begin(),
             [padding_out],
             options.dilation,
             options.groups,
@@ -283,6 +387,20 @@ pub(crate) fn conv1d_x_backward<B: Backend>(
 
 /// Calculate the [1D convolution](crate::ops::ModuleOps::conv1d) backward pass, returning the gradient for `weight`.
 pub(crate) fn conv1d_weight_backward<B: Backend>(
+    x: FloatTensor<B>,
+    weight: FloatTensor<B>,
+    output_grad: FloatTensor<B>,
+    options: ConvOptions<1>,
+) -> FloatTensor<B> {
+    if options.is_asymmetric() {
+        let (x, options) = pad_asymmetric_conv_input::<B, 1>(x, options);
+        return conv1d_weight_backward_symmetric::<B>(x, weight, output_grad, options);
+    }
+
+    conv1d_weight_backward_symmetric::<B>(x, weight, output_grad, options)
+}
+
+fn conv1d_weight_backward_symmetric<B: Backend>(
     x: FloatTensor<B>,
     weight: FloatTensor<B>,
     output_grad: FloatTensor<B>,
@@ -326,6 +444,23 @@ pub(crate) fn conv2d_x_backward<B: Backend>(
     output_grad: FloatTensor<B>,
     options: ConvOptions<2>,
 ) -> FloatTensor<B> {
+    if options.is_asymmetric() {
+        let input_shape = x.shape();
+        let padding = options.padding;
+        let (x, options) = pad_asymmetric_conv_input::<B, 2>(x, options);
+        let grad = conv2d_x_backward_symmetric::<B>(x, weight, output_grad, options);
+        return crop_asymmetric_input_grad::<B, 2>(grad, &input_shape, &padding);
+    }
+
+    conv2d_x_backward_symmetric::<B>(x, weight, output_grad, options)
+}
+
+fn conv2d_x_backward_symmetric<B: Backend>(
+    x: FloatTensor<B>,
+    weight: FloatTensor<B>,
+    output_grad: FloatTensor<B>,
+    options: ConvOptions<2>,
+) -> FloatTensor<B> {
     let weight_shape = weight.shape();
 
     let [_batch_size, _channels_in, height_in, width_in] = x.shape().dims();
@@ -335,7 +470,7 @@ pub(crate) fn conv2d_x_backward<B: Backend>(
     let padding_1_out = calculate_padding_out(
         kernel_size_1,
         options.stride[0],
-        options.padding[0],
+        options.padding_begin()[0],
         options.dilation[0],
         height_in,
         height_out,
@@ -343,7 +478,7 @@ pub(crate) fn conv2d_x_backward<B: Backend>(
     let padding_2_out = calculate_padding_out(
         kernel_size_2,
         options.stride[1],
-        options.padding[1],
+        options.padding_begin()[1],
         options.dilation[1],
         width_in,
         width_out,
@@ -355,7 +490,7 @@ pub(crate) fn conv2d_x_backward<B: Backend>(
         None,
         ConvTransposeOptions::new(
             options.stride,
-            options.padding,
+            options.padding_begin(),
             [padding_1_out, padding_2_out],
             options.dilation,
             options.groups,
@@ -365,6 +500,20 @@ pub(crate) fn conv2d_x_backward<B: Backend>(
 
 /// Calculate the [2D convolution](crate::ops::ModuleOps::conv2d) backward pass, returning the gradient for `weight`.
 pub(crate) fn conv2d_weight_backward<B: Backend>(
+    x: FloatTensor<B>,
+    weight: FloatTensor<B>,
+    output_grad: FloatTensor<B>,
+    options: ConvOptions<2>,
+) -> FloatTensor<B> {
+    if options.is_asymmetric() {
+        let (x, options) = pad_asymmetric_conv_input::<B, 2>(x, options);
+        return conv2d_weight_backward_symmetric::<B>(x, weight, output_grad, options);
+    }
+
+    conv2d_weight_backward_symmetric::<B>(x, weight, output_grad, options)
+}
+
+fn conv2d_weight_backward_symmetric<B: Backend>(
     x: FloatTensor<B>,
     weight: FloatTensor<B>,
     output_grad: FloatTensor<B>,
@@ -426,7 +575,7 @@ pub(crate) fn conv3d_x_backward<B: Backend>(
     let padding_1_out = calculate_padding_out(
         kernel_size_1,
         options.stride[0],
-        options.padding[0],
+        options.padding_begin()[0],
         options.dilation[0],
         depth_in,
         depth_out,
@@ -434,7 +583,7 @@ pub(crate) fn conv3d_x_backward<B: Backend>(
     let padding_2_out = calculate_padding_out(
         kernel_size_2,
         options.stride[1],
-        options.padding[1],
+        options.padding_begin()[1],
         options.dilation[1],
         height_in,
         height_out,
@@ -442,7 +591,7 @@ pub(crate) fn conv3d_x_backward<B: Backend>(
     let padding_3_out = calculate_padding_out(
         kernel_size_3,
         options.stride[2],
-        options.padding[2],
+        options.padding_begin()[2],
         options.dilation[2],
         width_in,
         width_out,
@@ -454,7 +603,7 @@ pub(crate) fn conv3d_x_backward<B: Backend>(
         None,
         ConvTransposeOptions::new(
             options.stride,
-            options.padding,
+            options.padding_begin(),
             [padding_1_out, padding_2_out, padding_3_out],
             options.dilation,
             options.groups,
@@ -771,6 +920,8 @@ pub(crate) fn conv1d_from_conv2d<B: Backend>(
     bias: Option<FloatTensor<B>>,
     options: ConvOptions<1>,
 ) -> FloatTensor<B> {
+    let (x, options) = pad_asymmetric_conv_input::<B, 1>(x, options);
+
     let [channels_out, _channels_in, kernel_size] = weight.shape().dims();
     let [batch_size, channels_in, length_in] = x.shape().dims();
 
@@ -786,7 +937,7 @@ pub(crate) fn conv1d_from_conv2d<B: Backend>(
         bias,
         ConvOptions::new(
             [options.stride[0], 1],
-            [options.padding[0], 0],
+            [options.padding_begin()[0], 0],
             [options.dilation[0], 1],
             options.groups,
         ),
@@ -839,7 +990,7 @@ fn conv1d_weight_grad_no_groups<B: Backend>(
         x_swapped,
         output_grad_swapped,
         None,
-        ConvOptions::new(options.dilation, options.padding, options.stride, 1),
+        ConvOptions::new(options.dilation, options.padding_begin(), options.stride, 1),
     );
     let mut weight_grad = B::float_swap_dims(weight_grad_swapped, 0, 1);
 
@@ -866,7 +1017,7 @@ fn conv2d_weight_grad_no_groups<B: Backend>(
         x_swapped,
         output_grad_swapped,
         None,
-        ConvOptions::new(options.dilation, options.padding, options.stride, 1),
+        ConvOptions::new(options.dilation, options.padding_begin(), options.stride, 1),
     );
     let mut weight_grad = B::float_swap_dims(weight_grad_swapped, 0, 1);
 
@@ -894,7 +1045,7 @@ fn conv3d_weight_grad_no_groups<B: Backend>(
         x_swapped,
         output_grad_swapped,
         None,
-        ConvOptions::new(options.dilation, options.padding, options.stride, 1),
+        ConvOptions::new(options.dilation, options.padding_begin(), options.stride, 1),
     );
     let mut weight_grad = B::float_swap_dims(weight_grad_swapped, 0, 1);
 
@@ -945,7 +1096,7 @@ fn conv1d_weight_grad_groups<B: Backend>(
             x,
             grad,
             None,
-            ConvOptions::new(options.dilation, options.padding, options.stride, 1),
+            ConvOptions::new(options.dilation, options.padding_begin(), options.stride, 1),
         );
         weight_grad_tmp = B::float_swap_dims(weight_grad_tmp, 0, 1);
         weight_grad = B::float_slice_assign(
@@ -996,7 +1147,7 @@ fn conv2d_weight_grad_groups<B: Backend>(
             x,
             grad,
             None,
-            ConvOptions::new(options.dilation, options.padding, options.stride, 1),
+            ConvOptions::new(options.dilation, options.padding_begin(), options.stride, 1),
         );
         weight_grad_tmp = B::float_swap_dims(weight_grad_tmp, 0, 1);
         let [_, _, kernel_size_1_tmp, kernel_size_2_tmp] = weight_grad_tmp.shape().dims();
@@ -1066,7 +1217,7 @@ fn conv3d_weight_grad_groups<B: Backend>(
             x,
             grad,
             None,
-            ConvOptions::new(options.dilation, options.padding, options.stride, 1),
+            ConvOptions::new(options.dilation, options.padding_begin(), options.stride, 1),
         );
         weight_grad_tmp = B::float_swap_dims(weight_grad_tmp, 0, 1);
         let [
@@ -1432,6 +1583,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_calculate_pool_output_size_ceil_mode_drops_window_in_padding() {
+        // PyTorch gives 3: a 4th window would start at index 6 (padded coords),
+        // in the trailing padding.
+        assert_eq!(calculate_pool_output_size(2, 2, 1, 1, 5, true), 3);
+
+        // With dilation 2 and stride 3: a 3rd window would start at padded index 6.
+        assert_eq!(calculate_pool_output_size(2, 3, 1, 2, 5, true), 2);
+
+        // No padding, kernel 1, stride 3: a 3rd window would start at 6, past the input.
+        assert_eq!(calculate_pool_output_size(1, 3, 0, 1, 5, true), 2);
+
+        // The last window starts inside the input, so it is kept.
+        assert_eq!(calculate_pool_output_size(3, 2, 1, 1, 6, true), 4);
+        assert_eq!(calculate_pool_output_size(3, 2, 0, 1, 6, true), 3);
+    }
+
+    #[test]
+    fn test_calculate_pool_output_size_ceil_mode_kernel_larger_than_input() {
+        // PyTorch gives 1: the single window starts at padded index 0, in the input
+        // without padding and in the left padding with padding 1.
+        assert_eq!(calculate_pool_output_size(3, 2, 0, 1, 2, true), 1);
+        assert_eq!(calculate_pool_output_size(4, 2, 1, 1, 2, true), 1);
+    }
+
+    #[test]
     fn test_calculate_output_size_1() {
         let kernel_size = 3;
         let stride = 1;
@@ -1518,7 +1694,7 @@ mod tests {
         // size in: [27, 3]
         // kernel size: [5, 3]
         let stride = [2, 1];
-        let padding = [3, 1];
+        let padding = [(3, 3), (1, 1)];
         let dilation = [2, 1];
         let shape = calculate_conv_output_shape(
             &Shape::new([12, 3, 27, 3]),
@@ -1529,5 +1705,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(shape, Shape::new([12, 8, 13, 3]))
+    }
+
+    #[test]
+    fn test_calculate_pool_output_size_discard_branch() {
+        // In PyTorch: MaxPool1d(kernel_size=2, stride=2, padding=1, ceil_mode=True)(torch.randn(1, 1, 5)) -> size 3
+        // Window 0: [-1, 0]
+        // Window 1: [1, 2]
+        // Window 2: [3, 4]
+        // Window 3: start=6 >= in(5) + pad(1) -> discarded
+        let out = calculate_pool_output_size(2, 2, 1, 1, 5, true);
+        assert_eq!(out, 3);
+
+        let out_floor = calculate_pool_output_size(2, 2, 1, 1, 5, false);
+        assert_eq!(out_floor, 3);
+    }
+
+    #[test]
+    fn test_calculate_pool_output_size_floor_no_discard_large_padding() {
+        // Floor mode never discards: in=4, k=2, s=1, p=2 -> (8 - 2) / 1 + 1 = 7.
+        let out_floor = calculate_pool_output_size(2, 1, 2, 1, 4, false);
+        assert_eq!(out_floor, 7);
+    }
+
+    #[test]
+    fn test_calculate_pool_output_size_ceil_mode_within_stride() {
+        // When deficit (3 - 2 = 1) < stride (2), ceil mode produces 1
+        let out_ceil_within_stride = calculate_pool_output_size(3, 2, 0, 1, 2, true);
+        assert_eq!(out_ceil_within_stride, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "padded input (1) is smaller than effective kernel size (3)")]
+    fn test_calculate_pool_output_size_degenerate_input_floor_panics() {
+        calculate_pool_output_size(3, 1, 0, 1, 1, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "padded input (1) is smaller than effective kernel size (3)")]
+    fn test_calculate_pool_output_size_degenerate_input_ceil_panics() {
+        calculate_pool_output_size(3, 1, 0, 1, 1, true);
     }
 }

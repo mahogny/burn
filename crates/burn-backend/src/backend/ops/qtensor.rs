@@ -1,15 +1,18 @@
+use super::ReadFuture;
 use alloc::vec::Vec;
 use burn_std::{
-    BoolDType, FloatDType, IntDType, Shape, Slice,
-    quantization::{QuantPropagation, QuantScheme},
+    BoolDType, DType, FloatDType, IntDType, Shape, Slice,
+    quantization::{QuantPropagation, QuantScheme, QuantizedBytes},
+    reader::try_read_sync,
 };
 
-use crate::{
-    Backend, ExecutionError, TensorData, TensorMetadata, TensorPrimitive, get_device_settings,
-};
+use crate::{Backend, TensorData, TensorMetadata, TensorPrimitive, get_or_init_device_settings};
 use crate::{
     Scalar,
-    quantization::{Calibration, QuantizationParametersPrimitive, compute_q_params, compute_range},
+    quantization::{
+        Calibration, QuantConversion, QuantJoin, QuantizationParametersPrimitive, compute_q_params,
+        compute_range, join, relevel,
+    },
     tensor::{BoolTensor, Device, FloatTensor, IntTensor, QuantizedTensor},
 };
 
@@ -37,7 +40,7 @@ macro_rules! dequant_op_quant {
         float_op $float_op:expr, $tensor:expr
     ) => {{
         let scheme = $tensor.scheme().clone();
-        let dtype = get_device_settings::<B>(&$tensor.device()).float_dtype;
+        let dtype = get_or_init_device_settings::<B>(&$tensor.device()).float_dtype;
 
         let tensor_f = Self::dequantize($tensor, dtype);
         #[allow(clippy::redundant_closure_call)]
@@ -59,7 +62,7 @@ macro_rules! dequant_op_flow {
     ) => {{
         // Heuristic: prioritize lhs scheme
         let scheme = $t1.scheme().clone();
-        let settings = get_device_settings::<B>(&$t1.device());
+        let settings = get_or_init_device_settings::<B>(&$t1.device());
         let dtype = settings.float_dtype;
         let propagation = settings.quantization.propagation;
 
@@ -80,7 +83,7 @@ macro_rules! dequant_op_flow {
         float_op $float_op:expr, $tensor:expr
     ) => {{
         let scheme = $tensor.scheme().clone();
-        let settings = get_device_settings::<B>(&$tensor.device());
+        let settings = get_or_init_device_settings::<B>(&$tensor.device());
         let dtype = settings.float_dtype;
         let propagation = settings.quantization.propagation;
 
@@ -114,9 +117,9 @@ macro_rules! dequant_op_flow {
 ///
 ///
 /// ## [`TensorPrimitive<B>`]
-/// If the method returns a `TensorPrimitive<B>` enum, the return type should align with propagation
-/// strategy specified in the quantization scheme. The output should remain quantized ([`TensorPrimitive::QFloat`])
-/// returned in floating-point form ([`TensorPrimitive::Float`]).
+/// Operations returning `TensorPrimitive<B>` can produce a quantized or floating-point tensor.
+/// An explicit output dtype selects the representation. Operations without one follow the
+/// device's quantization propagation setting.
 ///
 /// This distinction allows for fine-grained control over mixed-precision flows while still operating
 /// through a unified API.
@@ -148,6 +151,24 @@ pub trait QTensorOps<B: Backend> {
         Self::quantize(tensor, scheme, qparams)
     }
 
+    /// Moves a tensor that is already quantized to `scheme`, as [`QuantConversion::between`] its
+    /// scheme and `scheme` says: as it is under the same scheme, exactly from its block scales'
+    /// exponents where a coarser level is added over power-of-two scales, and otherwise decoded
+    /// and quantized again (as also where the host cannot read the tensor back synchronously).
+    fn q_quantize_dynamic(tensor: QuantizedTensor<B>, scheme: &QuantScheme) -> QuantizedTensor<B> {
+        match QuantConversion::between(&tensor.scheme(), scheme) {
+            QuantConversion::Copy => tensor,
+            QuantConversion::Relevel => {
+                let device = tensor.device();
+                match host_bytes::<B>(tensor.clone()) {
+                    Some(bytes) => from_host_bytes::<B>(relevel(bytes, *scheme), &device),
+                    None => requantize::<B>(tensor, scheme),
+                }
+            }
+            QuantConversion::Requantize => requantize::<B>(tensor, scheme),
+        }
+    }
+
     /// Convert the tensor back to a higher precision data type.
     fn dequantize(tensor: QuantizedTensor<B>, dtype: FloatDType) -> FloatTensor<B>;
 
@@ -177,6 +198,9 @@ pub trait QTensorOps<B: Backend> {
 
     /// Converts the tensor to a data structure.
     ///
+    /// Reads the tensor's value as of this call. The caller may queue more work on the same
+    /// stream before awaiting the result.
+    ///
     /// # Arguments
     ///
     /// * `tensor` - The tensor.
@@ -184,9 +208,7 @@ pub trait QTensorOps<B: Backend> {
     /// # Returns
     ///
     /// The data structure with the tensor's data.
-    fn q_into_data(
-        tensor: QuantizedTensor<B>,
-    ) -> impl Future<Output = Result<TensorData, ExecutionError>> + Send;
+    fn q_into_data(tensor: QuantizedTensor<B>) -> impl ReadFuture<TensorData>;
 
     /// Detaches a tensor from the computation graph.
     fn q_detach(tensor: QuantizedTensor<B>) -> QuantizedTensor<B> {
@@ -485,61 +507,29 @@ pub trait QTensorOps<B: Backend> {
         dequant_op_flow!(float_op | tensor | B::float_div_scalar(tensor, rhs), lhs)
     }
 
-    /// Multiplies two tensors together using matrix multiplication.
+    /// Multiplies two tensors, at least one of which is quantized.
     ///
-    /// # Arguments
-    ///
-    /// * `lhs` - The left hand side tensor.
-    /// * `rhs` - The right hand side tensor.
-    ///
-    /// # Returns
-    ///
-    /// The result of multiplying the two tensors together using matrix multiplication.
-    fn q_matmul(lhs: TensorPrimitive<B>, rhs: TensorPrimitive<B>) -> TensorPrimitive<B> {
-        let mut propagation = QuantPropagation::Inhibit;
-        let mut scheme = QuantScheme::default();
-
-        // Pick a target dtype for any dequantization. If either operand is already
-        // a Float tensor, take its dtype so a Float-QFloat (or QFloat-Float) pair
-        // ends up matching after dequantize and `float_matmul` doesn't see a
-        // dtype mismatch. Only when both operands are QFloat do we fall back to
-        // the device default.
-        let target_dtype: Option<FloatDType> = match (&lhs, &rhs) {
-            (TensorPrimitive::Float(t), _) | (_, TensorPrimitive::Float(t)) => {
-                Some(t.dtype().into())
-            }
-            _ => None,
+    /// A floating `out_dtype` requests the matrix product in that dtype. A
+    /// `DType::QFloat(scheme)` requests a quantized result with that scheme and
+    /// leaves intermediate precision to the backend. Kernels may read packed inputs directly.
+    /// The caller resolves quantization propagation before calling this method.
+    fn q_matmul(
+        lhs: TensorPrimitive<B>,
+        rhs: TensorPrimitive<B>,
+        out_dtype: DType,
+    ) -> TensorPrimitive<B> {
+        let dtype = lhs.matmul_float_dtype(&rhs, out_dtype);
+        let to_float = |operand: TensorPrimitive<B>| match operand {
+            TensorPrimitive::QFloat(t) => Self::dequantize(t, dtype),
+            TensorPrimitive::Float(t) if t.dtype() == DType::from(dtype) => t,
+            TensorPrimitive::Float(t) => B::float_cast(t, dtype),
         };
-
-        let lhs = match lhs {
-            TensorPrimitive::Float(lhs) => lhs,
-            TensorPrimitive::QFloat(lhs) => {
-                let settings = get_device_settings::<B>(&lhs.device());
-                propagation = settings.quantization.propagation;
-                scheme = lhs.scheme();
-                let float_dtype = target_dtype.unwrap_or(settings.float_dtype);
-
-                Self::dequantize(lhs, float_dtype)
+        let product = B::float_matmul(to_float(lhs), to_float(rhs));
+        match out_dtype {
+            DType::QFloat(scheme) => {
+                TensorPrimitive::QFloat(Self::quantize_dynamic(product, &scheme))
             }
-        };
-        let rhs = match rhs {
-            TensorPrimitive::Float(rhs) => rhs,
-            TensorPrimitive::QFloat(rhs) => {
-                let settings = get_device_settings::<B>(&rhs.device());
-                propagation = settings.quantization.propagation;
-                scheme = rhs.scheme();
-                let float_dtype = target_dtype.unwrap_or(settings.float_dtype);
-
-                Self::dequantize(rhs, float_dtype)
-            }
-        };
-
-        let out_f = B::float_matmul(lhs, rhs);
-        match propagation {
-            QuantPropagation::Propagate => {
-                TensorPrimitive::QFloat(<Self>::quantize_dynamic(out_f, &scheme))
-            }
-            QuantPropagation::Inhibit => TensorPrimitive::Float(out_f),
+            _ => TensorPrimitive::Float(product),
         }
     }
 
@@ -918,20 +908,17 @@ pub trait QTensorOps<B: Backend> {
     /// # Returns
     ///
     /// A tensor with the concatenated tensors along `dim`.
+    ///
+    /// Under one scheme, with every part a whole number of each level's blocks along `dim`
+    /// ([`QuantJoin::Exact`]), the codes and scales join as they are; otherwise the parts are
+    /// decoded, joined and quantized again under the first part's scheme.
     fn q_cat(tensors: Vec<QuantizedTensor<B>>, dim: usize) -> QuantizedTensor<B> {
-        // Heuristic: prioritize first tensor scheme
-        let first = tensors.first().unwrap();
-        let scheme = first.scheme();
-        let dtype = get_device_settings::<B>(&first.device()).float_dtype;
-
-        let tensor_f = tensors
-            .into_iter()
-            .map(|tensor| Self::dequantize(tensor, dtype))
-            .collect();
-
-        let out_f = B::float_cat(tensor_f, dim);
-
-        Self::quantize_dynamic(out_f, &scheme)
+        let schemes: Vec<QuantScheme> = tensors.iter().map(|tensor| tensor.scheme()).collect();
+        let shapes: Vec<Shape> = tensors.iter().map(|tensor| tensor.shape()).collect();
+        match QuantJoin::of(&schemes, &shapes, dim) {
+            QuantJoin::Exact => cat_exact::<B>(tensors, dim),
+            QuantJoin::Requantize => cat_requantized::<B>(tensors, dim),
+        }
     }
 
     /// Gets the indices of the maximum elements of a tensor along an axis.
@@ -946,7 +933,7 @@ pub trait QTensorOps<B: Backend> {
     ///
     /// A tensor with the indices of the maximum elements of `tensor` along `dim`.
     fn q_argmax(tensor: QuantizedTensor<B>, dim: usize, out_dtype: IntDType) -> IntTensor<B> {
-        let dtype = get_device_settings::<B>(&tensor.device()).float_dtype;
+        let dtype = get_or_init_device_settings::<B>(&tensor.device()).float_dtype;
         let tensor_f = Self::dequantize(tensor, dtype);
         B::float_argmax(tensor_f, dim, out_dtype)
     }
@@ -970,7 +957,7 @@ pub trait QTensorOps<B: Backend> {
         k: usize,
         out_dtype: IntDType,
     ) -> IntTensor<B> {
-        let dtype = get_device_settings::<B>(&tensor.device()).float_dtype;
+        let dtype = get_or_init_device_settings::<B>(&tensor.device()).float_dtype;
         let tensor_f = Self::dequantize(tensor, dtype);
         B::float_argtopk(tensor_f, dim, k, out_dtype)
     }
@@ -1012,9 +999,7 @@ pub trait QTensorOps<B: Backend> {
         k: usize,
         out_dtype: IntDType,
     ) -> (QuantizedTensor<B>, IntTensor<B>) {
-        let device = tensor.device();
-        let dtype = get_device_settings::<B>(&device).int_dtype;
-        let k_indices = B::int_arange(0..k as i64, &device, dtype);
+        let k_indices = B::int_arange(0..k as i64, &tensor.device(), out_dtype);
         let (values, indices) = Self::q_sort_with_indices(tensor, dim, true, out_dtype);
 
         (
@@ -1035,7 +1020,7 @@ pub trait QTensorOps<B: Backend> {
     ///
     /// A tensor with the indices of the minimum elements of `tensor` along `dim`.
     fn q_argmin(tensor: QuantizedTensor<B>, dim: usize, out_dtype: IntDType) -> IntTensor<B> {
-        let dtype = get_device_settings::<B>(&tensor.device()).float_dtype;
+        let dtype = get_or_init_device_settings::<B>(&tensor.device()).float_dtype;
         let tensor_f = Self::dequantize(tensor, dtype);
         B::float_argmin(tensor_f, dim, out_dtype)
     }
@@ -1067,7 +1052,7 @@ pub trait QTensorOps<B: Backend> {
     ///
     /// A tensor with the maximum elements of `tensor` along `dim`.
     fn q_max_dim(tensor: QuantizedTensor<B>, dim: usize) -> QuantizedTensor<B> {
-        let int_dtype = get_device_settings::<B>(&tensor.device()).int_dtype;
+        let int_dtype = crate::internal_index_dtype::<B>(&tensor.device(), tensor.shape()[dim]);
         let index = B::q_argmax(tensor.clone(), dim, int_dtype);
 
         B::q_gather(dim, tensor, index)
@@ -1121,7 +1106,7 @@ pub trait QTensorOps<B: Backend> {
     ///
     /// A tensor with the minimum elements of `tensor` along `dim`.
     fn q_min_dim(tensor: QuantizedTensor<B>, dim: usize) -> QuantizedTensor<B> {
-        let int_dtype = get_device_settings::<B>(&tensor.device()).int_dtype;
+        let int_dtype = crate::internal_index_dtype::<B>(&tensor.device(), tensor.shape()[dim]);
         let index = B::q_argmin(tensor.clone(), dim, int_dtype);
 
         B::q_gather(dim, tensor, index)
@@ -1175,7 +1160,7 @@ pub trait QTensorOps<B: Backend> {
     ///
     /// A tensor with the maximum elements of `tensor` along `dim`.
     fn q_max_abs_dim(tensor: QuantizedTensor<B>, dim: usize) -> QuantizedTensor<B> {
-        let int_dtype = get_device_settings::<B>(&tensor.device()).int_dtype;
+        let int_dtype = crate::internal_index_dtype::<B>(&tensor.device(), tensor.shape()[dim]);
         let index = B::q_argmax(B::q_abs(tensor.clone()), dim, int_dtype);
 
         B::q_gather(dim, tensor, index)
@@ -1191,7 +1176,7 @@ pub trait QTensorOps<B: Backend> {
     ///
     /// A boolean tensor with a single element, True if any element in the tensor is True, False otherwise.
     fn q_any(tensor: QuantizedTensor<B>, out_dtype: BoolDType) -> BoolTensor<B> {
-        let dtype = get_device_settings::<B>(&tensor.device()).float_dtype;
+        let dtype = get_or_init_device_settings::<B>(&tensor.device()).float_dtype;
         let tensor_f = Self::dequantize(tensor, dtype);
         B::float_any(tensor_f, out_dtype)
     }
@@ -1209,7 +1194,7 @@ pub trait QTensorOps<B: Backend> {
     /// where the size is 1. The elem in the `dim` axis is True if any element along this dim in the
     /// input evaluates to True, False otherwise.
     fn q_any_dim(tensor: QuantizedTensor<B>, dim: usize, out_dtype: BoolDType) -> BoolTensor<B> {
-        let dtype = get_device_settings::<B>(&tensor.device()).float_dtype;
+        let dtype = get_or_init_device_settings::<B>(&tensor.device()).float_dtype;
         let tensor_f = Self::dequantize(tensor, dtype);
         B::float_any_dim(tensor_f, dim, out_dtype)
     }
@@ -1225,7 +1210,7 @@ pub trait QTensorOps<B: Backend> {
     /// A boolean tensor `Tensor<B, 1, Bool>` with a single element, True if all elements in the input tensor
     /// evaluate to True, False otherwise.
     fn q_all(tensor: QuantizedTensor<B>, out_dtype: BoolDType) -> BoolTensor<B> {
-        let dtype = get_device_settings::<B>(&tensor.device()).float_dtype;
+        let dtype = get_or_init_device_settings::<B>(&tensor.device()).float_dtype;
         let tensor_f = Self::dequantize(tensor, dtype);
         B::float_all(tensor_f, out_dtype)
     }
@@ -1243,7 +1228,7 @@ pub trait QTensorOps<B: Backend> {
     /// where the size is 1. The elem in the `dim` axis is True if all elements along this dim in the input
     /// evaluates to True, False otherwise.
     fn q_all_dim(tensor: QuantizedTensor<B>, dim: usize, out_dtype: BoolDType) -> BoolTensor<B> {
-        let dtype = get_device_settings::<B>(&tensor.device()).float_dtype;
+        let dtype = get_or_init_device_settings::<B>(&tensor.device()).float_dtype;
         let tensor_f = Self::dequantize(tensor, dtype);
         B::float_all_dim(tensor_f, dim, out_dtype)
     }
@@ -1290,7 +1275,7 @@ pub trait QTensorOps<B: Backend> {
         out_dtype: IntDType,
     ) -> (QuantizedTensor<B>, IntTensor<B>) {
         let scheme = tensor.scheme();
-        let dtype = get_device_settings::<B>(&tensor.device()).float_dtype;
+        let dtype = get_or_init_device_settings::<B>(&tensor.device()).float_dtype;
 
         let tensor_f = Self::dequantize(tensor, dtype);
         let (out_f, indices) = B::float_sort_with_indices(tensor_f, dim, descending, out_dtype);
@@ -1317,8 +1302,58 @@ pub trait QTensorOps<B: Backend> {
         descending: bool,
         out_dtype: IntDType,
     ) -> IntTensor<B> {
-        let dtype = get_device_settings::<B>(&tensor.device()).float_dtype;
+        let dtype = get_or_init_device_settings::<B>(&tensor.device()).float_dtype;
         let tensor_f = Self::dequantize(tensor, dtype);
         B::float_argsort(tensor_f, dim, descending, out_dtype)
     }
+}
+
+/// The bytes of `tensor`, read back on the host, `None` where the host cannot read it back
+/// synchronously.
+fn host_bytes<B: Backend>(tensor: QuantizedTensor<B>) -> Option<QuantizedBytes> {
+    let scheme = tensor.scheme();
+    let data = try_read_sync(B::q_into_data(tensor))?
+        .expect("a quantized tensor should read back to the host");
+    let shape = data.shape().clone();
+    Some(QuantizedBytes {
+        bytes: data.into_bytes(),
+        scheme,
+        shape,
+    })
+}
+
+/// `bytes` as a quantized tensor on `device`.
+fn from_host_bytes<B: Backend>(bytes: QuantizedBytes, device: &Device<B>) -> QuantizedTensor<B> {
+    let data = TensorData::from_bytes(bytes.bytes, bytes.shape, DType::QFloat(bytes.scheme));
+    B::q_from_data(data, device)
+}
+
+/// `tensor` decoded at the device's float precision, then quantized under `scheme`.
+fn requantize<B: Backend>(tensor: QuantizedTensor<B>, scheme: &QuantScheme) -> QuantizedTensor<B> {
+    let dtype = get_or_init_device_settings::<B>(&tensor.device()).float_dtype;
+    B::quantize_dynamic(B::dequantize(tensor, dtype), scheme)
+}
+
+/// [`QTensorOps::q_cat`] of parts [`QuantJoin::of`] names [`Exact`](QuantJoin::Exact): their
+/// codes and scales joined on the host, or decoded and quantized again where the host cannot read
+/// them back synchronously.
+fn cat_exact<B: Backend>(tensors: Vec<QuantizedTensor<B>>, dim: usize) -> QuantizedTensor<B> {
+    let device = tensors[0].device();
+    let parts: Option<Vec<QuantizedBytes>> = tensors.iter().cloned().map(host_bytes::<B>).collect();
+    match parts {
+        Some(parts) => from_host_bytes::<B>(join(parts, dim), &device),
+        None => cat_requantized::<B>(tensors, dim),
+    }
+}
+
+/// [`QTensorOps::q_cat`] decoded at the device's float precision, joined, and quantized again
+/// under the first part's scheme.
+fn cat_requantized<B: Backend>(tensors: Vec<QuantizedTensor<B>>, dim: usize) -> QuantizedTensor<B> {
+    let scheme = tensors[0].scheme();
+    let dtype = get_or_init_device_settings::<B>(&tensors[0].device()).float_dtype;
+    let tensor_f = tensors
+        .into_iter()
+        .map(|tensor| B::dequantize(tensor, dtype))
+        .collect();
+    B::quantize_dynamic(B::float_cat(tensor_f, dim), &scheme)
 }

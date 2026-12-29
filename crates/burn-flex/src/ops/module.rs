@@ -7,9 +7,10 @@ use crate::{Flex, FlexTensor, Layout};
 use burn_backend::{
     DType, Element, TensorMetadata,
     ops::{
-        AttentionModuleOptions, ConvOptions, ConvTransposeOptions, DeformConv2dBackward,
-        DeformConvOptions, FloatTensorOps, IntTensorOps, InterpolateMode, InterpolateOptions,
-        MaxPool2dBackward, MaxPool2dWithIndices, ModuleOps,
+        AttentionCache, AttentionModuleOptions, ConvOptions, ConvTransposeOptions,
+        DeformConv2dBackward, DeformConvOptions, FloatTensorOps, IntTensorOps, InterpolateMode,
+        InterpolateOptions, MaxPool2dBackward, MaxPool2dWithIndices, MaxPool3dBackward,
+        MaxPool3dWithIndices, ModuleOps, conv::pad_asymmetric_conv_input,
     },
     tensor::{BoolTensor, FloatTensor, IntTensor},
 };
@@ -49,6 +50,7 @@ impl ModuleOps<Flex> for Flex {
         bias: Option<FloatTensor<Flex>>,
         options: ConvOptions<1>,
     ) -> FloatTensor<Flex> {
+        let (x, options) = pad_asymmetric_conv_input::<Flex, 1>(x, options);
         match x.dtype() {
             DType::F32 => conv::conv1d_f32(x, weight, bias, &options),
             DType::F64 => conv::conv1d_f64(x, weight, bias, &options),
@@ -64,6 +66,7 @@ impl ModuleOps<Flex> for Flex {
         bias: Option<FloatTensor<Flex>>,
         options: ConvOptions<2>,
     ) -> FloatTensor<Flex> {
+        let (x, options) = pad_asymmetric_conv_input::<Flex, 2>(x, options);
         match x.dtype() {
             DType::F32 => conv::conv2d_f32(x, weight, bias, &options),
             DType::F64 => conv::conv2d_f64(x, weight, bias, &options),
@@ -249,6 +252,7 @@ impl ModuleOps<Flex> for Flex {
         bias: Option<FloatTensor<Flex>>,
         options: ConvOptions<3>,
     ) -> FloatTensor<Flex> {
+        let (x, options) = pad_asymmetric_conv_input::<Flex, 3>(x, options);
         match x.dtype() {
             DType::F32 => conv::conv3d_f32(x, weight, bias, &options),
             DType::F64 => conv::conv3d_f64(x, weight, bias, &options),
@@ -308,6 +312,7 @@ impl ModuleOps<Flex> for Flex {
         kernel_size: [usize; 2],
         stride: [usize; 2],
         padding: [usize; 2],
+        dilation: [usize; 2],
         count_include_pad: bool,
         ceil_mode: bool,
     ) -> FloatTensor<Flex> {
@@ -317,6 +322,7 @@ impl ModuleOps<Flex> for Flex {
                 kernel_size,
                 stride,
                 padding,
+                dilation,
                 count_include_pad,
                 ceil_mode,
             ),
@@ -325,6 +331,7 @@ impl ModuleOps<Flex> for Flex {
                 kernel_size,
                 stride,
                 padding,
+                dilation,
                 count_include_pad,
                 ceil_mode,
             ),
@@ -333,6 +340,7 @@ impl ModuleOps<Flex> for Flex {
                 kernel_size,
                 stride,
                 padding,
+                dilation,
                 count_include_pad,
                 ceil_mode,
             ),
@@ -341,6 +349,7 @@ impl ModuleOps<Flex> for Flex {
                 kernel_size,
                 stride,
                 padding,
+                dilation,
                 count_include_pad,
                 ceil_mode,
             ),
@@ -354,6 +363,7 @@ impl ModuleOps<Flex> for Flex {
         kernel_size: [usize; 2],
         stride: [usize; 2],
         padding: [usize; 2],
+        dilation: [usize; 2],
         count_include_pad: bool,
         _divisor_override: bool,
     ) -> FloatTensor<Flex> {
@@ -364,6 +374,7 @@ impl ModuleOps<Flex> for Flex {
                 kernel_size,
                 stride,
                 padding,
+                dilation,
                 count_include_pad,
             ),
             DType::F64 => pool::avg_pool2d_backward_f64(
@@ -372,6 +383,7 @@ impl ModuleOps<Flex> for Flex {
                 kernel_size,
                 stride,
                 padding,
+                dilation,
                 count_include_pad,
             ),
             DType::F16 => pool::avg_pool2d_backward_f16(
@@ -380,6 +392,7 @@ impl ModuleOps<Flex> for Flex {
                 kernel_size,
                 stride,
                 padding,
+                dilation,
                 count_include_pad,
             ),
             DType::BF16 => pool::avg_pool2d_backward_bf16(
@@ -388,9 +401,111 @@ impl ModuleOps<Flex> for Flex {
                 kernel_size,
                 stride,
                 padding,
+                dilation,
                 count_include_pad,
             ),
             dtype => panic!("avg_pool2d_backward: unsupported dtype {:?}", dtype),
+        }
+    }
+
+    fn avg_pool3d(
+        x: FloatTensor<Flex>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        count_include_pad: bool,
+        ceil_mode: bool,
+    ) -> FloatTensor<Flex> {
+        match x.dtype() {
+            DType::F32 => pool::avg_pool3d_f32(
+                x,
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                count_include_pad,
+                ceil_mode,
+            ),
+            DType::F64 => pool::avg_pool3d_f64(
+                x,
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                count_include_pad,
+                ceil_mode,
+            ),
+            DType::F16 => pool::avg_pool3d_f16(
+                x,
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                count_include_pad,
+                ceil_mode,
+            ),
+            DType::BF16 => pool::avg_pool3d_bf16(
+                x,
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                count_include_pad,
+                ceil_mode,
+            ),
+            dtype => panic!("avg_pool3d: unsupported dtype {:?}", dtype),
+        }
+    }
+
+    fn avg_pool3d_backward(
+        x: FloatTensor<Flex>,
+        grad: FloatTensor<Flex>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        count_include_pad: bool,
+        _ceil_mode: bool,
+    ) -> FloatTensor<Flex> {
+        match x.dtype() {
+            DType::F32 => pool::avg_pool3d_backward_f32(
+                x,
+                grad,
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                count_include_pad,
+            ),
+            DType::F64 => pool::avg_pool3d_backward_f64(
+                x,
+                grad,
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                count_include_pad,
+            ),
+            DType::F16 => pool::avg_pool3d_backward_f16(
+                x,
+                grad,
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                count_include_pad,
+            ),
+            DType::BF16 => pool::avg_pool3d_backward_bf16(
+                x,
+                grad,
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                count_include_pad,
+            ),
+            dtype => panic!("avg_pool3d_backward: unsupported dtype {:?}", dtype),
         }
     }
 
@@ -544,59 +659,157 @@ impl ModuleOps<Flex> for Flex {
         MaxPool2dBackward::new(x_grad)
     }
 
+    fn max_pool3d(
+        x: FloatTensor<Flex>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        ceil_mode: bool,
+    ) -> FloatTensor<Flex> {
+        match x.dtype() {
+            DType::F32 => {
+                pool::max_pool3d_f32(x, kernel_size, stride, padding, dilation, ceil_mode)
+            }
+            DType::F64 => {
+                pool::max_pool3d_f64(x, kernel_size, stride, padding, dilation, ceil_mode)
+            }
+            DType::F16 => {
+                pool::max_pool3d_f16(x, kernel_size, stride, padding, dilation, ceil_mode)
+            }
+            DType::BF16 => {
+                pool::max_pool3d_bf16(x, kernel_size, stride, padding, dilation, ceil_mode)
+            }
+            dtype => panic!("max_pool3d: unsupported dtype {:?}", dtype),
+        }
+    }
+
+    fn max_pool3d_with_indices(
+        x: FloatTensor<Flex>,
+        kernel_size: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        dilation: [usize; 3],
+        ceil_mode: bool,
+        indices_dtype: IntDType,
+    ) -> MaxPool3dWithIndices<Flex> {
+        let (output, mut indices) = match x.dtype() {
+            DType::F32 => pool::max_pool3d_with_indices_f32(
+                x,
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                ceil_mode,
+            ),
+            DType::F64 => pool::max_pool3d_with_indices_f64(
+                x,
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                ceil_mode,
+            ),
+            DType::F16 => pool::max_pool3d_with_indices_f16(
+                x,
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                ceil_mode,
+            ),
+            DType::BF16 => pool::max_pool3d_with_indices_bf16(
+                x,
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                ceil_mode,
+            ),
+            dtype => panic!("max_pool3d_with_indices: unsupported dtype {:?}", dtype),
+        };
+        if indices.dtype() != DType::from(indices_dtype) {
+            indices = Flex::int_cast(indices, indices_dtype);
+        }
+        MaxPool3dWithIndices::new(output, indices)
+    }
+
+    fn max_pool3d_with_indices_backward(
+        x: FloatTensor<Flex>,
+        _kernel_size: [usize; 3],
+        _stride: [usize; 3],
+        _padding: [usize; 3],
+        _dilation: [usize; 3],
+        _ceil_mode: bool,
+        output_grad: FloatTensor<Flex>,
+        indices: IntTensor<Flex>,
+    ) -> MaxPool3dBackward<Flex> {
+        let x_grad = match x.dtype() {
+            DType::F32 => pool::max_pool3d_backward_f32(x, output_grad, indices),
+            DType::F64 => pool::max_pool3d_backward_f64(x, output_grad, indices),
+            DType::F16 => pool::max_pool3d_backward_f16(x, output_grad, indices),
+            DType::BF16 => pool::max_pool3d_backward_bf16(x, output_grad, indices),
+            dtype => panic!(
+                "max_pool3d_with_indices_backward: unsupported dtype {:?}",
+                dtype
+            ),
+        };
+        MaxPool3dBackward::new(x_grad)
+    }
+
     fn interpolate(
         x: FloatTensor<Flex>,
         output_size: [usize; 2],
         options: InterpolateOptions,
     ) -> FloatTensor<Flex> {
         match (options.mode, x.dtype()) {
-            (InterpolateMode::Nearest, DType::F32) => {
-                interpolate::interpolate_nearest_f32(x, output_size, options.align_corners)
+            (InterpolateMode::Nearest | InterpolateMode::NearestExact, DType::F32) => {
+                interpolate::interpolate_nearest_f32(x, output_size, &options)
             }
-            (InterpolateMode::Nearest, DType::F64) => {
-                interpolate::interpolate_nearest_f64(x, output_size, options.align_corners)
+            (InterpolateMode::Nearest | InterpolateMode::NearestExact, DType::F64) => {
+                interpolate::interpolate_nearest_f64(x, output_size, &options)
             }
-            (InterpolateMode::Nearest, DType::F16) => {
-                interpolate::interpolate_nearest_f16(x, output_size, options.align_corners)
+            (InterpolateMode::Nearest | InterpolateMode::NearestExact, DType::F16) => {
+                interpolate::interpolate_nearest_f16(x, output_size, &options)
             }
-            (InterpolateMode::Nearest, DType::BF16) => {
-                interpolate::interpolate_nearest_bf16(x, output_size, options.align_corners)
+            (InterpolateMode::Nearest | InterpolateMode::NearestExact, DType::BF16) => {
+                interpolate::interpolate_nearest_bf16(x, output_size, &options)
             }
-            (InterpolateMode::Bilinear, DType::F32) => {
-                interpolate::interpolate_bilinear_f32(x, output_size, options.align_corners)
+            (InterpolateMode::Bilinear { .. }, DType::F32) => {
+                interpolate::interpolate_bilinear_f32(x, output_size, &options)
             }
-            (InterpolateMode::Bilinear, DType::F64) => {
-                interpolate::interpolate_bilinear_f64(x, output_size, options.align_corners)
+            (InterpolateMode::Bilinear { .. }, DType::F64) => {
+                interpolate::interpolate_bilinear_f64(x, output_size, &options)
             }
-            (InterpolateMode::Bilinear, DType::F16) => {
-                interpolate::interpolate_bilinear_f16(x, output_size, options.align_corners)
+            (InterpolateMode::Bilinear { .. }, DType::F16) => {
+                interpolate::interpolate_bilinear_f16(x, output_size, &options)
             }
-            (InterpolateMode::Bilinear, DType::BF16) => {
-                interpolate::interpolate_bilinear_bf16(x, output_size, options.align_corners)
+            (InterpolateMode::Bilinear { .. }, DType::BF16) => {
+                interpolate::interpolate_bilinear_bf16(x, output_size, &options)
             }
-            (InterpolateMode::Bicubic, DType::F32) => {
-                interpolate::interpolate_bicubic_f32(x, output_size, options.align_corners)
+            (InterpolateMode::Bicubic { .. }, DType::F32) => {
+                interpolate::interpolate_bicubic_f32(x, output_size, &options)
             }
-            (InterpolateMode::Bicubic, DType::F64) => {
-                interpolate::interpolate_bicubic_f64(x, output_size, options.align_corners)
+            (InterpolateMode::Bicubic { .. }, DType::F64) => {
+                interpolate::interpolate_bicubic_f64(x, output_size, &options)
             }
-            (InterpolateMode::Bicubic, DType::F16) => {
-                interpolate::interpolate_bicubic_f16(x, output_size, options.align_corners)
+            (InterpolateMode::Bicubic { .. }, DType::F16) => {
+                interpolate::interpolate_bicubic_f16(x, output_size, &options)
             }
-            (InterpolateMode::Bicubic, DType::BF16) => {
-                interpolate::interpolate_bicubic_bf16(x, output_size, options.align_corners)
+            (InterpolateMode::Bicubic { .. }, DType::BF16) => {
+                interpolate::interpolate_bicubic_bf16(x, output_size, &options)
             }
-            (InterpolateMode::Lanczos3, DType::F32) => {
-                interpolate::interpolate_lanczos3_f32(x, output_size, options.align_corners)
+            (InterpolateMode::Lanczos3 { .. }, DType::F32) => {
+                interpolate::interpolate_lanczos3_f32(x, output_size, &options)
             }
-            (InterpolateMode::Lanczos3, DType::F64) => {
-                interpolate::interpolate_lanczos3_f64(x, output_size, options.align_corners)
+            (InterpolateMode::Lanczos3 { .. }, DType::F64) => {
+                interpolate::interpolate_lanczos3_f64(x, output_size, &options)
             }
-            (InterpolateMode::Lanczos3, DType::F16) => {
-                interpolate::interpolate_lanczos3_f16(x, output_size, options.align_corners)
+            (InterpolateMode::Lanczos3 { .. }, DType::F16) => {
+                interpolate::interpolate_lanczos3_f16(x, output_size, &options)
             }
-            (InterpolateMode::Lanczos3, DType::BF16) => {
-                interpolate::interpolate_lanczos3_bf16(x, output_size, options.align_corners)
+            (InterpolateMode::Lanczos3 { .. }, DType::BF16) => {
+                interpolate::interpolate_lanczos3_bf16(x, output_size, &options)
             }
             (mode, dtype) => panic!(
                 "interpolate: unsupported mode {:?} / dtype {:?}",
@@ -612,101 +825,41 @@ impl ModuleOps<Flex> for Flex {
         options: InterpolateOptions,
     ) -> FloatTensor<Flex> {
         match (options.mode, x.dtype()) {
-            (InterpolateMode::Nearest, DType::F32) => {
-                interpolate::interpolate_nearest_backward_f32(
-                    x,
-                    grad,
-                    output_size,
-                    options.align_corners,
-                )
+            (InterpolateMode::Nearest | InterpolateMode::NearestExact, DType::F32) => {
+                interpolate::interpolate_nearest_backward_f32(x, grad, output_size, &options)
             }
-            (InterpolateMode::Nearest, DType::F64) => {
-                interpolate::interpolate_nearest_backward_f64(
-                    x,
-                    grad,
-                    output_size,
-                    options.align_corners,
-                )
+            (InterpolateMode::Nearest | InterpolateMode::NearestExact, DType::F64) => {
+                interpolate::interpolate_nearest_backward_f64(x, grad, output_size, &options)
             }
-            (InterpolateMode::Nearest, DType::F16) => {
-                interpolate::interpolate_nearest_backward_f16(
-                    x,
-                    grad,
-                    output_size,
-                    options.align_corners,
-                )
+            (InterpolateMode::Nearest | InterpolateMode::NearestExact, DType::F16) => {
+                interpolate::interpolate_nearest_backward_f16(x, grad, output_size, &options)
             }
-            (InterpolateMode::Nearest, DType::BF16) => {
-                interpolate::interpolate_nearest_backward_bf16(
-                    x,
-                    grad,
-                    output_size,
-                    options.align_corners,
-                )
+            (InterpolateMode::Nearest | InterpolateMode::NearestExact, DType::BF16) => {
+                interpolate::interpolate_nearest_backward_bf16(x, grad, output_size, &options)
             }
-            (InterpolateMode::Bilinear, DType::F32) => {
-                interpolate::interpolate_bilinear_backward_f32(
-                    x,
-                    grad,
-                    output_size,
-                    options.align_corners,
-                )
+            (InterpolateMode::Bilinear { .. }, DType::F32) => {
+                interpolate::interpolate_bilinear_backward_f32(x, grad, output_size, &options)
             }
-            (InterpolateMode::Bilinear, DType::F64) => {
-                interpolate::interpolate_bilinear_backward_f64(
-                    x,
-                    grad,
-                    output_size,
-                    options.align_corners,
-                )
+            (InterpolateMode::Bilinear { .. }, DType::F64) => {
+                interpolate::interpolate_bilinear_backward_f64(x, grad, output_size, &options)
             }
-            (InterpolateMode::Bilinear, DType::F16) => {
-                interpolate::interpolate_bilinear_backward_f16(
-                    x,
-                    grad,
-                    output_size,
-                    options.align_corners,
-                )
+            (InterpolateMode::Bilinear { .. }, DType::F16) => {
+                interpolate::interpolate_bilinear_backward_f16(x, grad, output_size, &options)
             }
-            (InterpolateMode::Bilinear, DType::BF16) => {
-                interpolate::interpolate_bilinear_backward_bf16(
-                    x,
-                    grad,
-                    output_size,
-                    options.align_corners,
-                )
+            (InterpolateMode::Bilinear { .. }, DType::BF16) => {
+                interpolate::interpolate_bilinear_backward_bf16(x, grad, output_size, &options)
             }
-            (InterpolateMode::Bicubic, DType::F32) => {
-                interpolate::interpolate_bicubic_backward_f32(
-                    x,
-                    grad,
-                    output_size,
-                    options.align_corners,
-                )
+            (InterpolateMode::Bicubic { .. }, DType::F32) => {
+                interpolate::interpolate_bicubic_backward_f32(x, grad, output_size, &options)
             }
-            (InterpolateMode::Bicubic, DType::F64) => {
-                interpolate::interpolate_bicubic_backward_f64(
-                    x,
-                    grad,
-                    output_size,
-                    options.align_corners,
-                )
+            (InterpolateMode::Bicubic { .. }, DType::F64) => {
+                interpolate::interpolate_bicubic_backward_f64(x, grad, output_size, &options)
             }
-            (InterpolateMode::Bicubic, DType::F16) => {
-                interpolate::interpolate_bicubic_backward_f16(
-                    x,
-                    grad,
-                    output_size,
-                    options.align_corners,
-                )
+            (InterpolateMode::Bicubic { .. }, DType::F16) => {
+                interpolate::interpolate_bicubic_backward_f16(x, grad, output_size, &options)
             }
-            (InterpolateMode::Bicubic, DType::BF16) => {
-                interpolate::interpolate_bicubic_backward_bf16(
-                    x,
-                    grad,
-                    output_size,
-                    options.align_corners,
-                )
+            (InterpolateMode::Bicubic { .. }, DType::BF16) => {
+                interpolate::interpolate_bicubic_backward_bf16(x, grad, output_size, &options)
             }
             (mode, dtype) => {
                 panic!(
@@ -723,37 +876,14 @@ impl ModuleOps<Flex> for Flex {
         value: FloatTensor<Flex>,
         mask: Option<BoolTensor<Flex>>,
         attn_bias: Option<FloatTensor<Flex>>,
+        cache: Option<AttentionCache<Flex>>,
         options: AttentionModuleOptions,
     ) -> FloatTensor<Flex> {
-        crate::ops::attention::attention(query, key, value, mask, attn_bias, options)
-    }
-
-    fn rfft(
-        signal: FloatTensor<Flex>,
-        dim: usize,
-        n: Option<usize>,
-    ) -> (FloatTensor<Flex>, FloatTensor<Flex>) {
-        match signal.dtype() {
-            DType::F32 => crate::ops::fft::rfft_f32(signal, dim, n),
-            DType::F64 => crate::ops::fft::rfft_f64(signal, dim, n),
-            DType::F16 => crate::ops::fft::rfft_f16(signal, dim, n),
-            DType::BF16 => crate::ops::fft::rfft_bf16(signal, dim, n),
-            dtype => panic!("rfft: unsupported dtype {:?}", dtype),
-        }
-    }
-
-    fn irfft(
-        spectrum_re: FloatTensor<Flex>,
-        spectrum_im: FloatTensor<Flex>,
-        dim: usize,
-        n: Option<usize>,
-    ) -> FloatTensor<Flex> {
-        match spectrum_re.dtype() {
-            DType::F32 => crate::ops::fft::irfft_f32(spectrum_re, spectrum_im, dim, n),
-            DType::F64 => crate::ops::fft::irfft_f64(spectrum_re, spectrum_im, dim, n),
-            DType::F16 => crate::ops::fft::irfft_f16(spectrum_re, spectrum_im, dim, n),
-            DType::BF16 => crate::ops::fft::irfft_bf16(spectrum_re, spectrum_im, dim, n),
-            dtype => panic!("irfft: unsupported dtype {:?}", dtype),
+        match cache {
+            Some(cache) => burn_backend::ops::attention::attention_fallback_over_cache::<Flex>(
+                query, key, value, mask, attn_bias, cache, options,
+            ),
+            None => crate::ops::attention::attention(query, key, value, mask, attn_bias, options),
         }
     }
 
@@ -797,6 +927,33 @@ impl ModuleOps<Flex> for Flex {
             &Default::default(),
             dtype.into(),
         );
-        Flex::float_select_add(grad, 0, indices, output_grad)
+        Flex::float_select_assign(
+            grad,
+            0,
+            indices,
+            output_grad,
+            burn_backend::tensor::IndexingUpdateOp::Add,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn_backend::TensorData;
+
+    #[test]
+    fn test_conv3d_asymmetric_end_padding() {
+        let x = FlexTensor::from_data(TensorData::new(
+            vec![1.0f32, 2.0, 3.0, 4.0],
+            vec![1, 1, 1, 1, 4],
+        ));
+        let w = FlexTensor::from_data(TensorData::new(vec![1.0f32, 1.0], vec![1, 1, 1, 1, 2]));
+        let opts =
+            ConvOptions::<3>::new_with_padding([1, 1, 1], [(0, 0), (0, 0), (0, 1)], [1, 1, 1], 1);
+        let out = Flex::conv3d(x, w, None, opts);
+        assert_eq!(out.shape().to_vec(), vec![1, 1, 1, 1, 4]);
+        let values: Vec<f32> = out.into_data().try_into_vec().unwrap();
+        assert_eq!(values, vec![3.0, 5.0, 7.0, 4.0]);
     }
 }

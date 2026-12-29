@@ -9,7 +9,7 @@ use crate::{
     grads::{BackwardMode, Gradients},
     graph::{
         NodeRef, StepBoxed,
-        traversal::{BreadthFirstSearch, TraversalItem},
+        traversal::{GraphTraversal, TraversalItem},
     },
     tensor::NodeRefCount,
 };
@@ -18,7 +18,9 @@ use burn_backend::Backend;
 use burn_backend::tensor::FloatTensor;
 
 #[cfg(feature = "std")]
-use crate::grads::GradSyncContext;
+use crate::{distributed::DistributedGradientRegistration, grads::GradSyncContext};
+#[cfg(feature = "std")]
+use burn_backend::TensorMetadata;
 
 struct TapeResult {
     tape: Vec<Vec<StepBoxed>>,
@@ -66,32 +68,79 @@ impl AutodiffServer {
         node_id: NodeId,
         mode: BackwardMode,
     ) -> Gradients {
-        let step = self.steps.remove(&node_id).expect(
-            "Node should have a step registered, did you forget to call \
-             `Tensor::register_grad` on the tensor where you need gradients?",
-        );
-        let builder = self.actions_builder.remove(&node_id).unwrap();
-
-        let mut consumed = Vec::new();
-        let tape_result = self.build_tape(node_id, step, builder, &mut consumed);
-
-        let grads = match mode {
-            #[cfg(feature = "std")]
-            BackwardMode::Distributed(factory) if tape_result.distributed.is_some() => {
-                let on_register = factory(tape_result.distributed.clone().unwrap());
-                Gradients::new_distributed::<B>(root_node, root_tensor, on_register)
+        // The graph mutex stays locked through validation and consumption. Reject invalid
+        // ancestry before removing even the root so fresh branches survive the rejection.
+        #[cfg(feature = "std")]
+        let mut distributed: Option<GradSyncContext> = None;
+        #[cfg(feature = "std")]
+        let visit = |id, step: &StepBoxed| {
+            if let Some(params) = step.distributed_params() {
+                let (backend, device) = step
+                    .distributed_location()
+                    .expect("distributed parameter location");
+                assert_eq!(
+                    backend,
+                    crate::graph::DistributedBackend::for_tensor::<B>(&root_tensor),
+                    "Distributed backward requires all distributed parameters to use the same backend as the loss"
+                );
+                let ctx = distributed.get_or_insert_with(Default::default);
+                ctx.distributed_params.insert(id, (device, params));
             }
-            _ => Gradients::new::<B>(root_node, root_tensor),
+        };
+        #[cfg(not(feature = "std"))]
+        let visit = |_, _: &StepBoxed| {};
+        let nodes = GraphTraversal
+            .collect_steps(node_id, &self.steps, visit)
+            .unwrap_or_else(|missing| {
+                panic!(
+                    "Cannot run backward: graph tape has already been consumed at {missing}. \
+                     Burn does not support retain_graph. Combine losses before backward or \
+                     recompute the forward pass. Use detach() only to intentionally sever \
+                     gradients through the previous computation."
+                );
+            });
+
+        let tape_result = self.build_tape(
+            &nodes,
+            #[cfg(feature = "std")]
+            distributed,
+        );
+
+        #[cfg(feature = "std")]
+        let grads = {
+            let registration = match (mode, tape_result.distributed) {
+                (BackwardMode::Distributed, Some(ctx)) => {
+                    DistributedGradientRegistration::<B>::new(
+                        ctx.n_required_map,
+                        ctx.distributed_params,
+                        root_tensor.device(),
+                    )
+                }
+                _ => None,
+            };
+            match registration {
+                Some(reg) => Gradients::new_distributed::<B>(
+                    root_node,
+                    root_tensor,
+                    alloc::boxed::Box::new(reg),
+                ),
+                None => Gradients::new::<B>(root_node, root_tensor),
+            }
+        };
+        #[cfg(not(feature = "std"))]
+        let grads = {
+            let _ = mode;
+            Gradients::new::<B>(root_node, root_tensor)
         };
 
         let gradients = Self::execute_steps(tape_result.tape, grads, tape_result.checkpointer);
 
-        self.cleanup::<NC>(&consumed);
+        self.cleanup::<NC>(&nodes);
 
         gradients
     }
 
-    fn cleanup<NC: NodeCleaner>(&mut self, consumed: &Vec<NodeId>) {
+    fn cleanup<NC: NodeCleaner>(&mut self, consumed: &[NodeId]) {
         let mut cleaner = NC::init();
         self.memory_management
             .free_unavailable_nodes(|node_id: &NodeId| {
@@ -114,32 +163,27 @@ impl AutodiffServer {
 
     fn build_tape(
         &mut self,
-        node: NodeId,
-        node_step: StepBoxed,
-        mut builder: CheckpointerBuilder,
-        consumed: &mut Vec<NodeId>,
+        nodes: &[NodeId],
+        #[cfg(feature = "std")] mut distributed: Option<GradSyncContext>,
     ) -> TapeResult {
-        let mut tape = (0..node_step.depth() + 1)
+        let root_depth = self.steps[&nodes[0]].depth();
+        let mut tape = (0..root_depth + 1)
             .map(|_| Vec::with_capacity(1))
             .collect::<Vec<_>>();
 
+        let mut builder = CheckpointerBuilder::default();
         let mut tree = HashMap::default();
 
-        #[cfg(feature = "std")]
-        let mut n_required_map = HashMap::default();
-        #[cfg(feature = "std")]
-        let mut distributed_params = HashMap::default();
-
-        BreadthFirstSearch.traverse(node, node_step, &mut self.steps, |id, step| {
+        // Ancestry and duplicate visits were already handled by collect_steps. Reuse its
+        // order instead of walking the graph again; the same IDs are used for cleanup.
+        for &id in nodes {
+            let step = self
+                .steps
+                .remove(&id)
+                .expect("Validated steps must remain registered until tape construction");
             self.memory_management.consume_node(id);
-            // Clean up consumed node
-            consumed.push(id);
 
             let depth = step.depth();
-
-            #[cfg(feature = "std")]
-            step.distributed_params()
-                .and_then(|params| distributed_params.insert(id, params));
 
             if let Some(steps) = tape.get_mut(depth) {
                 let parents = step
@@ -147,8 +191,8 @@ impl AutodiffServer {
                     .iter()
                     .map(|p| {
                         #[cfg(feature = "std")]
-                        {
-                            *n_required_map.entry(p.id).or_insert(0) += 1;
+                        if let Some(ctx) = distributed.as_mut() {
+                            *ctx.n_required_map.entry(p.id).or_insert(0) += 1;
                         }
                         p.id
                     })
@@ -160,15 +204,9 @@ impl AutodiffServer {
             if let Some(node_builder) = self.actions_builder.remove(&id) {
                 builder.extend(node_builder);
             }
-        });
+        }
 
         let checkpointer = builder.build(NodeTree::new(tree));
-        #[cfg(feature = "std")]
-        let distributed = Some(GradSyncContext {
-            n_required_map,
-            distributed_params,
-        });
-
         TapeResult {
             tape,
             checkpointer,

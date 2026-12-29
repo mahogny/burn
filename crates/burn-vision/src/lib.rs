@@ -1,14 +1,23 @@
 //! Vision ops for burn, with GPU acceleration where possible.
 //!
+//! No execution backend is enabled by default. Select `flex`, `wgpu`, or another
+//! backend feature on this crate. When configuring through `burn`, enable both
+//! `vision` and the backend feature, for example `features = ["vision", "flex"]`.
+//! Enabling only `burn/flex` does not enable this crate's backend implementations.
+//!
 //! # Operations
 //! Operation names are based on `opencv` wherever applicable.
 //!
 //! Currently implemented are:
 //! - `connected_components`
 //! - `connected_components_with_stats`
+//! - morphology (`dilate` / `erode`, with `create_structuring_element`)
 //! - `nms` (Non-Maximum Suppression)
 //! - `filter2d` (depthwise 2D correlation)
 //! - color conversion (`rgb2gray` / `gray2rgb` / `rgb2hsv` / `hsv2rgb`)
+//! - 2D affine transforms (`Transform2D`: rotation, scale, shear, translation)
+//!
+//! With the `loss` feature, `loss` adds a VGG19-based Gram matrix (style) loss.
 //!
 
 #![warn(missing_docs)]
@@ -18,7 +27,7 @@ extern crate alloc;
 macro_rules! cfg_backend {
     ($($item:item)*) => {
         $(
-            #[cfg(any(feature = "cubecl-backend", feature = "tch", feature = "flex"))]
+            #[cfg(any(feature = "cubecl-backend", feature = "flex"))]
             $item
         )*
     }

@@ -1,10 +1,10 @@
 // //! Burn backend tensor tests.
 
-#![recursion_limit = "256"]
 #![cfg(any(
     feature = "vulkan",
     feature = "cuda",
     feature = "rocm",
+    feature = "wgpu-msl",
     feature = "metal",
     feature = "flex"
 ))]

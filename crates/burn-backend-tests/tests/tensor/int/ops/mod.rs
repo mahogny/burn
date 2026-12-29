@@ -13,10 +13,12 @@ mod cartesian_grid;
 mod cast;
 mod cat;
 mod chunk;
+mod clamp;
 mod comparison;
 mod create_like;
 mod cumulative;
 mod div;
+mod einsum;
 mod expand;
 mod flip;
 mod full;
@@ -30,7 +32,20 @@ mod maxmin;
 mod movedim;
 mod mul;
 mod one_hot;
+// WGPU and remote can select a device without 64-bit integer arithmetic in mixed builds.
+#[cfg(all(
+    any(
+        feature = "flex",
+        feature = "cpu",
+        feature = "cuda",
+        feature = "rocm",
+        feature = "metal"
+    ),
+    not(any(feature = "wgpu", feature = "remote")),
+))]
+mod overflow_64bit;
 mod permute;
+mod powi;
 mod random;
 mod remainder;
 mod repeat;

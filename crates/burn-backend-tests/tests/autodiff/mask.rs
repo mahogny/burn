@@ -29,6 +29,23 @@ fn should_diff_mask_fill() {
 }
 
 #[test]
+fn should_diff_mask_fill_broadcast_input_smaller_than_mask() {
+    let device = AutodiffDevice::new();
+    let tensor = TestTensor::<2>::from_data([[1.0, 2.0, 3.0]], &device).require_grad();
+    let mask =
+        TestTensorBool::<2>::from_data([[false, false, true], [false, true, false]], &device);
+    let weights = TestTensor::<2>::from_data([[2.0, 3.0, 5.0], [7.0, 11.0, 13.0]], &device);
+
+    let output = tensor.clone().mask_fill(mask, 0.0);
+    let grads = output.mul(weights).sum().backward();
+    let grad = tensor.grad(&grads).unwrap();
+
+    assert_eq!(grad.dims(), [1, 3]);
+    grad.into_data()
+        .assert_eq(&TensorData::from([[9.0, 3.0, 13.0]]), false);
+}
+
+#[test]
 fn should_diff_mask_where() {
     let device = AutodiffDevice::new();
     let tensor_1 = TestTensor::from_data([[1.0, 7.0], [2.0, 3.0]], &device).require_grad();
@@ -60,4 +77,38 @@ fn should_diff_mask_where() {
     grad_3
         .into_data()
         .assert_approx_eq::<FloatElem>(&expected, tolerance);
+}
+
+#[test]
+fn mask_scatter_routes_gradients_to_input_and_source() {
+    let device = AutodiffDevice::new();
+    let input = TestTensor::<2>::from_data([[1., 2.], [3., 4.]], &device).require_grad();
+    let mask = TestTensorBool::<2>::from_data([[false, true], [true, false]], &device);
+    let source = TestTensor::<1>::from_data([5., 6.], &device).require_grad();
+
+    let output = input.clone().mask_scatter(mask, source.clone());
+    let grads = (output.clone() * output).sum().backward();
+
+    input
+        .grad(&grads)
+        .unwrap()
+        .into_data()
+        .assert_eq(&TensorData::from([[2., 0.], [0., 8.]]), false);
+    source
+        .grad(&grads)
+        .unwrap()
+        .into_data()
+        .assert_eq(&TensorData::from([10., 12.]), false);
+}
+
+#[test]
+fn mask_scatter_keeps_empty_source_gradient() {
+    let device = AutodiffDevice::new();
+    let input = TestTensor::<1>::from_data([1., 2.], &device);
+    let mask = TestTensorBool::<1>::from_data([false, false], &device);
+    let source = TestTensor::<1>::zeros([0], &device).require_grad();
+
+    let grads = input.mask_scatter(mask, source.clone()).sum().backward();
+
+    assert_eq!(source.grad(&grads).unwrap().dims(), [0]);
 }

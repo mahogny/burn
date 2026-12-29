@@ -9,8 +9,8 @@ use common::f32_tensor;
 
 /// Records every materialization, in the order it happened.
 ///
-/// `Arc<Mutex<_>>` rather than `Rc<RefCell<_>>` because a deferred tensor's provider must be
-/// `Send + Sync`: records holding one cross threads through burn-train's async checkpointer.
+/// `Arc<Mutex<_>>` keeps the deferred providers `Send + Sync`, preserving [`Tensor`] as a
+/// thread-safe transport type.
 type Log = Arc<Mutex<Vec<String>>>;
 
 /// A tensor whose bytes are produced on demand, with every knob the tests need to bend.
@@ -180,7 +180,8 @@ fn a_quantized_byte_len_is_not_shape_checked_at_plan_time() {
     entry.values.truncate(2);
     entry.declared_len = 8;
 
-    Writer::new(vec![entry.build()]).into_bytes().unwrap();
+    let bytes = Writer::new(vec![entry.build()]).into_bytes().unwrap();
+    Reader::from_bytes(bytes).unwrap();
 }
 
 /// A `byte_len` consistent with the shape but a provider that produces something else slips
@@ -230,7 +231,7 @@ fn a_plan_time_rejection_creates_no_file() {
     entry.declared_len = 8;
 
     Writer::new(vec![entry.build()])
-        .write_to_file_atomic(&dest)
+        .write_to_file(&dest)
         .unwrap_err();
 
     assert_eq!(
@@ -238,6 +239,25 @@ fn a_plan_time_rejection_creates_no_file() {
         0,
         "a plan-time rejection should create neither destination nor scratch file"
     );
+}
+
+#[test]
+fn an_atomic_write_can_preserve_an_extensionless_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("model");
+
+    let log = Log::default();
+    Writer::new(deferred_tensors(entries(&log)))
+        .auto_extension(false)
+        .write_to_file(&dest)
+        .unwrap();
+
+    assert!(dest.exists(), "the exact requested path should exist");
+    assert!(
+        !dir.path().join("model.bpk").exists(),
+        "disabling auto-extension must not create a second path"
+    );
+    assert!(Reader::from_file_exact(&dest).is_ok());
 }
 
 /// A deferred provider runs during the write, so its failure has to leave the destination as
@@ -253,7 +273,7 @@ fn a_failing_provider_leaves_no_file_behind() {
     entries.last_mut().unwrap().fails = true;
 
     Writer::new(deferred_tensors(entries))
-        .write_to_file_atomic(&dest)
+        .write_to_file(&dest)
         .unwrap_err();
 
     assert!(!dest.exists(), "destination should not have been created");
@@ -272,14 +292,14 @@ fn a_failed_write_leaves_an_existing_file_intact() {
     // A valid container already at the destination.
     let log = Log::default();
     Writer::new(deferred_tensors(entries(&log)))
-        .write_to_file_atomic(&dest)
+        .write_to_file(&dest)
         .unwrap();
     let original = std::fs::read(&dest).unwrap();
 
     let mut entries = entries(&log);
     entries.last_mut().unwrap().fails = true;
     Writer::new(deferred_tensors(entries))
-        .write_to_file_atomic(&dest)
+        .write_to_file(&dest)
         .unwrap_err();
 
     assert_eq!(
@@ -300,7 +320,7 @@ fn a_failed_rename_leaves_no_scratch_file() {
 
     let log = Log::default();
     Writer::new(deferred_tensors(entries(&log)))
-        .write_to_file_atomic(&dest)
+        .write_to_file(&dest)
         .unwrap_err();
 
     assert!(dest.is_dir(), "the destination should be untouched");
@@ -318,10 +338,10 @@ fn a_successful_write_replaces_an_existing_file() {
 
     let log = Log::default();
     Writer::new(vec![LazyEntry::new("old", [4], 1.0, &log).build()])
-        .write_to_file_atomic(&dest)
+        .write_to_file(&dest)
         .unwrap();
     Writer::new(deferred_tensors(entries(&log)))
-        .write_to_file_atomic(&dest)
+        .write_to_file(&dest)
         .unwrap();
 
     let names: Vec<String> = Reader::from_file(&dest)
@@ -339,9 +359,9 @@ fn a_successful_write_replaces_an_existing_file() {
     );
 }
 
-/// The counterpart to the atomicity tests: plain `write_to_file` truncates in place, which is
-/// why a caller with deferred tensors has to ask for the atomic path. Pinning it here keeps
-/// the two methods from quietly converging.
+/// The counterpart to the atomicity tests: `write_to_file_in_place` truncates in place, which
+/// is what the default path exists to avoid. Pinning it here keeps the two methods from
+/// quietly converging.
 #[test]
 fn a_failing_provider_does_truncate_an_existing_file_in_place() {
     let dir = tempfile::tempdir().unwrap();
@@ -349,14 +369,14 @@ fn a_failing_provider_does_truncate_an_existing_file_in_place() {
 
     let log = Log::default();
     Writer::new(deferred_tensors(entries(&log)))
-        .write_to_file(&dest)
+        .write_to_file_in_place(&dest)
         .unwrap();
     let original = std::fs::read(&dest).unwrap();
 
     let mut entries = entries(&log);
     entries.last_mut().unwrap().fails = true;
     Writer::new(deferred_tensors(entries))
-        .write_to_file(&dest)
+        .write_to_file_in_place(&dest)
         .unwrap_err();
 
     let after = std::fs::read(&dest).unwrap();
@@ -369,5 +389,127 @@ fn a_failing_provider_does_truncate_an_existing_file_in_place() {
         "the failed write should have left a short file, got {} vs {}",
         after.len(),
         original.len()
+    );
+}
+
+/// Publishing by rename hands the destination a new inode, which would otherwise carry the
+/// process umask: a container whose permissions were deliberately narrowed must not come back
+/// readable to everyone after a re-save.
+#[cfg(unix)]
+#[test]
+fn an_atomic_write_keeps_the_permissions_of_the_container_it_replaces() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("model.bpk");
+
+    let log = Log::default();
+    Writer::new(deferred_tensors(entries(&log)))
+        .write_to_file(&dest)
+        .unwrap();
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let log = Log::default();
+    Writer::new(deferred_tensors(entries(&log)))
+        .write_to_file(&dest)
+        .unwrap();
+
+    assert_eq!(
+        std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "the rewrite republished the container at the process umask"
+    );
+}
+
+/// A tensor whose provider plants `planted` at `dest` when it runs, i.e. partway through the
+/// write and after any check a caller could have made beforehand.
+fn plants_a_file_mid_write(dest: &std::path::Path, planted: &'static [u8]) -> Tensor {
+    let dest = dest.to_path_buf();
+    Tensor::deferred("t".to_string(), DType::U8, vec![4], None, 4, move || {
+        std::fs::write(&dest, planted).unwrap();
+        Ok(Bytes::from_bytes_vec(vec![1, 2, 3, 4]))
+    })
+}
+
+/// `overwrite(false)` has to hold at the moment of publishing, not only when the write
+/// starts: a file created by someone else in between must survive.
+#[test]
+fn a_no_overwrite_atomic_write_keeps_a_file_that_appears_mid_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("model.bpk");
+
+    let err = Writer::new(vec![plants_a_file_mid_write(&dest, b"theirs")])
+        .overwrite(false)
+        .write_to_file(&dest)
+        .unwrap_err();
+
+    assert!(matches!(err, Error::AlreadyExists(_)), "got {err:?}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"theirs");
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        1,
+        "the scratch file should have been cleaned up"
+    );
+}
+
+#[test]
+fn a_no_overwrite_atomic_write_publishes_when_the_path_is_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("model.bpk");
+
+    let log = Log::default();
+    Writer::new(deferred_tensors(entries(&log)))
+        .overwrite(false)
+        .write_to_file(&dest)
+        .unwrap();
+
+    assert_eq!(
+        Reader::from_file(&dest)
+            .unwrap()
+            .into_tensors()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        1,
+        "no scratch file should survive a successful write"
+    );
+}
+
+#[test]
+fn a_no_overwrite_in_place_write_refuses_an_existing_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("model.bpk");
+    std::fs::write(&dest, b"theirs").unwrap();
+
+    let log = Log::default();
+    let err = Writer::new(deferred_tensors(entries(&log)))
+        .overwrite(false)
+        .write_to_file_in_place(&dest)
+        .unwrap_err();
+
+    assert!(matches!(err, Error::AlreadyExists(_)), "got {err:?}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"theirs");
+}
+
+#[test]
+fn commit_new_refuses_an_existing_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("model.bpk");
+
+    let (scratch, _reserved) = burn_pack::AtomicFile::create(&dest).unwrap();
+    std::fs::write(scratch.path(), b"ours").unwrap();
+    std::fs::write(&dest, b"theirs").unwrap();
+
+    let err = scratch.commit_new().unwrap_err();
+
+    assert!(matches!(err, Error::AlreadyExists(_)), "got {err:?}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"theirs");
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        1,
+        "the scratch file should have been cleaned up"
     );
 }

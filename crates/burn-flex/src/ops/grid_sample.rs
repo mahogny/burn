@@ -8,7 +8,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use burn_backend::element::cast::ToElement;
-use burn_backend::ops::{GridSampleOptions, GridSamplePaddingMode, InterpolateMode};
+use burn_backend::ops::{GridSampleMode, GridSampleOptions, GridSamplePaddingMode};
 use burn_backend::{DType, Element};
 use burn_std::{Bytes, Shape, bf16, f16};
 
@@ -26,11 +26,6 @@ pub fn grid_sample_2d(
     grid: FlexTensor,
     options: GridSampleOptions,
 ) -> FlexTensor {
-    match options.mode {
-        InterpolateMode::Bilinear | InterpolateMode::Nearest => {}
-        other => panic!("grid_sample_2d: {:?} mode is not supported", other),
-    }
-
     let tensor = tensor.to_contiguous();
     let grid = grid.to_contiguous();
 
@@ -149,9 +144,10 @@ where
                     let t_base = b * t_stride_n + c * t_stride_c;
                     let o_idx = b * o_stride_n + c * o_stride_c + y * o_stride_h + x;
 
-                    let val = if matches!(options.mode, InterpolateMode::Nearest) {
-                        let xi = px.round() as i64;
-                        let yi = py.round() as i64;
+                    let val = if matches!(options.mode, GridSampleMode::Nearest) {
+                        // Ties round to even, like PyTorch's `nearbyint`.
+                        let xi = libm::roundeven(px) as i64;
+                        let yi = libm::roundeven(py) as i64;
                         read(t_base, xi, yi)
                     } else {
                         // Bilinear
@@ -234,7 +230,7 @@ fn reflect_coordinate(coord: f64, size: usize, align_corners: bool) -> f64 {
     let period = 2.0 * span;
     let x = (coord - min_val).abs();
     let x_mod = x - (x / period).floor() * period;
-    span - (x_mod - span).abs() + min_val
+    x_mod.min(period - x_mod) + min_val
 }
 
 // Correctness of grid_sample_2d (nearest/bilinear, zeros/border/reflection

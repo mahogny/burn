@@ -1,12 +1,16 @@
+use super::ReadFuture;
 use super::cat::cat_with_slice_assign;
 use super::repeat_dim::repeat_with_slice_assign;
 use super::sort::{argsort, sort, sort_with_indices};
+use crate::RandomKey;
 use crate::tensor::{BoolTensor, Device, FloatTensor, IntTensor};
 use crate::{Backend, Distribution, TensorData, TensorMetadata};
-use crate::{ExecutionError, Scalar, get_device_settings};
+use crate::{Scalar, get_or_init_device_settings};
 use alloc::vec::Vec;
 use burn_std::reader::try_read_sync;
-use burn_std::{BoolDType, FloatDType, IndexingUpdateOp, IntDType, Shape, Slice};
+use burn_std::{
+    BoolDType, FloatDType, IndexingUpdateOp, IntDType, IntRange, PadMode, Shape, Slice,
+};
 use core::ops::Range;
 
 /// Int Tensor API for basic and numeric operations, see
@@ -29,6 +33,9 @@ pub trait IntTensorOps<B: Backend> {
 
     /// Converts the tensor to a data structure.
     ///
+    /// Reads the tensor's value as of this call. The caller may queue more work on the same
+    /// stream before awaiting the result.
+    ///
     /// # Arguments
     ///
     /// * `tensor` - The tensor.
@@ -36,9 +43,7 @@ pub trait IntTensorOps<B: Backend> {
     /// # Returns
     ///
     /// The data structure with the tensor's data.
-    fn int_into_data(
-        tensor: IntTensor<B>,
-    ) -> impl Future<Output = Result<TensorData, ExecutionError>> + Send;
+    fn int_into_data(tensor: IntTensor<B>) -> impl ReadFuture<TensorData>;
 
     /// Creates a tensor from the data structure.
     ///
@@ -171,7 +176,7 @@ pub trait IntTensorOps<B: Backend> {
             // Data-dependent output length, so we defer to `bool_argwhere` (the only pre-existing
             // data-dependent op) to collect the flat indices of the true mask values, then select.
             let n = mask.shape().num_elements();
-            let int_dtype = get_device_settings::<B>(&mask.device()).int_dtype;
+            let int_dtype = get_or_init_device_settings::<B>(&mask.device()).int_dtype;
             let mask = B::bool_reshape(mask, Shape::new([n]));
             let indices = B::bool_argwhere(mask, int_dtype).await; // [count, 1]
             let count = indices.shape()[0];
@@ -190,40 +195,14 @@ pub trait IntTensorOps<B: Backend> {
     /// * `indices` - The indices.
     fn int_gather(dim: usize, tensor: IntTensor<B>, indices: IntTensor<B>) -> IntTensor<B>;
 
-    /// Scatter a given value to the tensor at the given indices using sum reduction.
-    ///
-    /// # Arguments
-    ///
-    /// * `dim` - The dimension to scatter to.
-    /// * `tensor` - The tensor.
-    /// * `indices` - The indices.
-    /// * `value` - The value.
-    ///
-    /// # Returns
-    ///
-    /// The tensor with the values scattered.
-    fn int_scatter_add(
-        dim: usize,
-        tensor: IntTensor<B>,
-        indices: IntTensor<B>,
-        value: IntTensor<B>,
-    ) -> IntTensor<B>;
-
     /// Scatter elements into a tensor using the specified update operation.
-    ///
-    /// Backend implementations may override this to support operations beyond add.
     fn int_scatter(
         dim: usize,
         tensor: IntTensor<B>,
         indices: IntTensor<B>,
         value: IntTensor<B>,
         update: IndexingUpdateOp,
-    ) -> IntTensor<B> {
-        match update {
-            IndexingUpdateOp::Add => Self::int_scatter_add(dim, tensor, indices, value),
-            other => unimplemented!("int_scatter with {other:?} update is not implemented"),
-        }
-    }
+    ) -> IntTensor<B>;
 
     /// Multi-dimensional scatter for int tensors.
     fn int_scatter_nd(
@@ -253,41 +232,14 @@ pub trait IntTensorOps<B: Backend> {
     /// The tensor with the selected elements.
     fn int_select(tensor: IntTensor<B>, dim: usize, indices: IntTensor<B>) -> IntTensor<B>;
 
-    /// Assign the selected elements along the given dimension corresponding to the given indices
-    /// to the given value using sum reduction.
-    ///
-    /// # Arguments
-    ///
-    /// * `tensor` - The tensor.
-    /// * `dim` - The dimension to select from.
-    /// * `indices` - The indices.
-    /// * `value` - The value.
-    ///
-    /// # Returns
-    ///
-    /// The tensor with the selected elements assigned to the given value.
-    fn int_select_add(
-        tensor: IntTensor<B>,
-        dim: usize,
-        indices: IntTensor<B>,
-        value: IntTensor<B>,
-    ) -> IntTensor<B>;
-
     /// Assign selected elements along a dimension using the specified update operation.
-    ///
-    /// Backend implementations may override this to support operations beyond add.
     fn int_select_assign(
         tensor: IntTensor<B>,
         dim: usize,
         indices: IntTensor<B>,
         value: IntTensor<B>,
         update: IndexingUpdateOp,
-    ) -> IntTensor<B> {
-        match update {
-            IndexingUpdateOp::Add => Self::int_select_add(tensor, dim, indices, value),
-            other => unimplemented!("int_select_assign with {other:?} update is not implemented"),
-        }
-    }
+    ) -> IntTensor<B>;
 
     /// Repeats the tensor along the given dimension the given number of times.
     ///
@@ -562,7 +514,7 @@ pub trait IntTensorOps<B: Backend> {
     /// The elements of `lhs` raised to the power of the elements of `rhs`.
     fn int_powi(lhs: IntTensor<B>, rhs: IntTensor<B>) -> IntTensor<B> {
         let dtype = lhs.dtype();
-        let float_dtype = get_device_settings::<B>(&lhs.device()).float_dtype;
+        let float_dtype = get_or_init_device_settings::<B>(&lhs.device()).float_dtype;
         B::float_into_int(
             B::float_powi(B::int_into_float(lhs, float_dtype), rhs),
             dtype.into(),
@@ -625,7 +577,7 @@ pub trait IntTensorOps<B: Backend> {
     /// The elements of `lhs` raised to the value of `rhs`.
     fn int_powi_scalar_impl(lhs: IntTensor<B>, rhs: Scalar) -> IntTensor<B> {
         let dtype = lhs.dtype();
-        let float_dtype = get_device_settings::<B>(&lhs.device()).float_dtype;
+        let float_dtype = get_or_init_device_settings::<B>(&lhs.device()).float_dtype;
         B::float_into_int(
             B::float_powi_scalar_impl(B::int_into_float(lhs, float_dtype), rhs),
             dtype.into(),
@@ -643,7 +595,7 @@ pub trait IntTensorOps<B: Backend> {
     ///
     /// The clamped tensor.
     fn int_clamp_min(tensor: IntTensor<B>, min: Scalar) -> IntTensor<B> {
-        let dtype = get_device_settings::<B>(&tensor.device()).bool_dtype;
+        let dtype = get_or_init_device_settings::<B>(&tensor.device()).bool_dtype;
         let mask = Self::int_lower_elem(tensor.clone(), min, dtype);
         Self::int_mask_fill(tensor, mask, min)
     }
@@ -659,7 +611,7 @@ pub trait IntTensorOps<B: Backend> {
     ///
     /// The clamped tensor.
     fn int_clamp_max(tensor: IntTensor<B>, max: Scalar) -> IntTensor<B> {
-        let dtype = get_device_settings::<B>(&tensor.device()).bool_dtype;
+        let dtype = get_or_init_device_settings::<B>(&tensor.device()).bool_dtype;
         let mask = Self::int_greater_elem(tensor.clone(), max, dtype);
         Self::int_mask_fill(tensor, mask, max)
     }
@@ -751,26 +703,44 @@ pub trait IntTensorOps<B: Backend> {
     /// The result of the division.
     fn int_div_scalar(lhs: IntTensor<B>, rhs: Scalar) -> IntTensor<B>;
 
-    /// Element-wise modulus.
+    /// Element-wise floor modulo.
+    ///
+    /// A nonzero result has the same sign as the divisor and a magnitude less than
+    /// the divisor's magnitude.
+    ///
+    /// # Portability
+    ///
+    /// Portable behavior requires a nonzero divisor and excludes signed `MIN % -1`,
+    /// where `MIN` is the minimum value of the operand dtype. For these excluded
+    /// inputs, no particular result or error behavior is guaranteed across backends.
     ///
     /// # Arguments
-    /// * `lhs` - The left-hand side tensor.
-    /// * `rhs` - The right-hand side scalar.
+    /// * `lhs` - The dividend tensor.
+    /// * `rhs` - The divisor tensor.
     ///
     /// # Returns
     ///
-    /// The result of applying the modulus of the scalar to the tensor.
+    /// The element-wise floor modulo of `lhs` by `rhs`.
     fn int_remainder(lhs: IntTensor<B>, rhs: IntTensor<B>) -> IntTensor<B>;
 
-    /// Element-wise modulus with a scalar.
+    /// Element-wise floor modulo with a scalar.
+    ///
+    /// A nonzero result has the same sign as the divisor and a magnitude less than
+    /// the divisor's magnitude.
+    ///
+    /// # Portability
+    ///
+    /// Portable behavior requires a nonzero divisor and excludes signed `MIN % -1`,
+    /// where `MIN` is the minimum value of the operand dtype. For these excluded
+    /// inputs, no particular result or error behavior is guaranteed across backends.
     ///
     /// # Arguments
-    /// * `lhs` - The left-hand side tensor.
-    /// * `rhs` - The right-hand side scalar.
+    /// * `lhs` - The dividend tensor.
+    /// * `rhs` - The scalar divisor.
     ///
     /// # Returns
     ///
-    /// The result of applying the modulus of the scalar to the tensor.
+    /// The element-wise floor modulo of `lhs` by `rhs`.
     fn int_remainder_scalar(lhs: IntTensor<B>, rhs: Scalar) -> IntTensor<B>;
 
     /// Multiplies two tensors together using matrix multiplication.
@@ -981,11 +951,12 @@ pub trait IntTensorOps<B: Backend> {
     ///
     /// * `tensor` - The tensor to get the maximum indices of.
     /// * `dim` - The dimension to get the maximum indices along.
+    /// * `indices_dtype` - The dtype of the returned indices. It must represent every index along `dim`.
     ///
     /// # Returns
     ///
     /// The indices of the maximum elements along the dimension.
-    fn int_argmax(tensor: IntTensor<B>, dim: usize) -> IntTensor<B>;
+    fn int_argmax(tensor: IntTensor<B>, dim: usize, indices_dtype: IntDType) -> IntTensor<B>;
 
     /// Gets the indices of the k maximum elements along a dimension.
     /// If two elements share the same value, it will be ordered by the lowest
@@ -996,15 +967,24 @@ pub trait IntTensorOps<B: Backend> {
     /// * `tensor` - The tensor to get the maximum indices of.
     /// * `dim` - The dimension to get the maximum indices along.
     /// * `k` - number of maximum elements.
+    /// * `indices_dtype` - The dtype of the returned indices. It must represent every index along `dim`.
     ///
     /// # Returns
     ///
     /// The indices of the maximum elements along the dimension.
-    fn int_argtopk(tensor: IntTensor<B>, dim: usize, k: usize) -> IntTensor<B> {
+    fn int_argtopk(
+        tensor: IntTensor<B>,
+        dim: usize,
+        k: usize,
+        indices_dtype: IntDType,
+    ) -> IntTensor<B> {
         let device = &tensor.device();
-        let dtype = get_device_settings::<B>(device).int_dtype;
-        let k_indices = B::int_arange(0..k as i64, device, dtype);
-        Self::int_select(Self::int_argsort(tensor, dim, true), dim, k_indices)
+        let k_indices = B::int_arange(0..k as i64, device, indices_dtype);
+        Self::int_select(
+            Self::int_argsort(tensor, dim, true, indices_dtype),
+            dim,
+            k_indices,
+        )
     }
 
     /// Gets the values of the k maximum elements along a dimension.
@@ -1019,7 +999,7 @@ pub trait IntTensorOps<B: Backend> {
     /// The values of the maximum elements along the dimension.
     fn int_topk(tensor: IntTensor<B>, dim: usize, k: usize) -> IntTensor<B> {
         let device = &tensor.device();
-        let dtype = get_device_settings::<B>(device).int_dtype;
+        let dtype = crate::internal_index_dtype::<B>(device, k);
         let k_indices = Self::int_arange(0..k as i64, device, dtype);
         Self::int_select(Self::int_sort(tensor, dim, true), dim, k_indices)
     }
@@ -1031,25 +1011,23 @@ pub trait IntTensorOps<B: Backend> {
     /// * `tensor` - The tensor to get the maximum values of.
     /// * `dim` - The dimension to get the maximum values along.
     /// * `k` - number of maximum elements.
+    /// * `indices_dtype` - The dtype of the returned indices. It must represent every index along `dim`.
     ///
     /// # Returns
     ///
     /// A tuple with the values of the k maximum elements along the dimension, and their indices.
     ///
-    /// The default sorts once and keeps the first `k` of each half. It deliberately does not
-    /// compose `int_topk` with `int_argtopk`: those default to a sort each, so that would sort
-    /// twice, and `int_argtopk` has no default at all, so backends that only sort could not
-    /// serve this. Backends whose top-k already carries both results should override this and
-    /// produce them in a single pass.
+    /// The default sorts once and keeps the first `k` values and indices. Backends with a
+    /// top-k kernel that computes both outputs should override this method.
     fn int_topk_with_indices(
         tensor: IntTensor<B>,
         dim: usize,
         k: usize,
+        indices_dtype: IntDType,
     ) -> (IntTensor<B>, IntTensor<B>) {
         let device = tensor.device();
-        let dtype = get_device_settings::<B>(&device).int_dtype;
-        let k_indices = Self::int_arange(0..k as i64, &device, dtype);
-        let (values, indices) = Self::int_sort_with_indices(tensor, dim, true);
+        let k_indices = Self::int_arange(0..k as i64, &device, indices_dtype);
+        let (values, indices) = Self::int_sort_with_indices(tensor, dim, true, indices_dtype);
 
         (
             Self::int_select(values, dim, k_indices.clone()),
@@ -1063,11 +1041,12 @@ pub trait IntTensorOps<B: Backend> {
     ///
     /// * `tensor` - The tensor to get the minimum indices of.
     /// * `dim` - The dimension to get the minimum indices along.
+    /// * `indices_dtype` - The dtype of the returned indices. It must represent every index along `dim`.
     ///
     /// # Returns
     ///
     /// The indices of the minimum elements along the dimension.
-    fn int_argmin(tensor: IntTensor<B>, dim: usize) -> IntTensor<B>;
+    fn int_argmin(tensor: IntTensor<B>, dim: usize, indices_dtype: IntDType) -> IntTensor<B>;
 
     /// Gets the maximum element in the tensor.
     ///
@@ -1096,7 +1075,8 @@ pub trait IntTensorOps<B: Backend> {
     ///
     /// The maximum element in the tensor along the dimension.
     fn int_max_dim(tensor: IntTensor<B>, dim: usize) -> IntTensor<B> {
-        let index = B::int_argmax(tensor.clone(), dim);
+        let dtype = crate::internal_index_dtype::<B>(&tensor.device(), tensor.shape()[dim]);
+        let index = B::int_argmax(tensor.clone(), dim, dtype);
         B::int_gather(dim, tensor, index)
     }
 
@@ -1106,12 +1086,17 @@ pub trait IntTensorOps<B: Backend> {
     ///
     /// * `tensor` - The tensor to get the maximum elements and indices of.
     /// * `dim` - The dimension to get the maximum elements and indices along.
+    /// * `indices_dtype` - The dtype of the returned indices. It must represent every index along `dim`.
     ///
     /// # Returns
     ///
     /// The maximum elements and corresponding indices along the dimension.
-    fn int_max_dim_with_indices(tensor: IntTensor<B>, dim: usize) -> (IntTensor<B>, IntTensor<B>) {
-        let index = B::int_argmax(tensor.clone(), dim);
+    fn int_max_dim_with_indices(
+        tensor: IntTensor<B>,
+        dim: usize,
+        indices_dtype: IntDType,
+    ) -> (IntTensor<B>, IntTensor<B>) {
+        let index = B::int_argmax(tensor.clone(), dim, indices_dtype);
         let values = B::int_gather(dim, tensor, index.clone());
 
         (values, index)
@@ -1174,7 +1159,8 @@ pub trait IntTensorOps<B: Backend> {
     ///
     /// The minimum element in the tensor along the dimension.
     fn int_min_dim(tensor: IntTensor<B>, dim: usize) -> IntTensor<B> {
-        let index = B::int_argmin(tensor.clone(), dim);
+        let dtype = crate::internal_index_dtype::<B>(&tensor.device(), tensor.shape()[dim]);
+        let index = B::int_argmin(tensor.clone(), dim, dtype);
         B::int_gather(dim, tensor, index)
     }
 
@@ -1184,12 +1170,17 @@ pub trait IntTensorOps<B: Backend> {
     ///
     /// * `tensor` - The tensor to get the minimum elements and indices of.
     /// * `dim` - The dimension to get the minimum elements and indices along.
+    /// * `indices_dtype` - The dtype of the returned indices. It must represent every index along `dim`.
     ///
     /// # Returns
     ///
     /// The minimum elements and corresponding indices along the dimension.
-    fn int_min_dim_with_indices(tensor: IntTensor<B>, dim: usize) -> (IntTensor<B>, IntTensor<B>) {
-        let indices = B::int_argmin(tensor.clone(), dim);
+    fn int_min_dim_with_indices(
+        tensor: IntTensor<B>,
+        dim: usize,
+        indices_dtype: IntDType,
+    ) -> (IntTensor<B>, IntTensor<B>) {
+        let indices = B::int_argmin(tensor.clone(), dim, indices_dtype);
         let values = B::int_gather(dim, tensor, indices.clone());
 
         (values, indices)
@@ -1256,41 +1247,36 @@ pub trait IntTensorOps<B: Backend> {
 
     /// Creates a new int tensor with random values.
     ///
-    ///  # Arguments
-    ///  * `shape` - The shape of the tensor.
-    ///  * `distribution` - The distribution to sample from.
-    ///  * `device` - The device to create the tensor on.
+    /// # Arguments
+    /// * `shape` - The shape of the tensor.
+    /// * `distribution` - The distribution to sample from.
+    /// * `device` - The device to create the tensor on.
     /// * `dtype` - The target data type.
+    /// * `key` - Explicit randomness for this operation.
     ///
-    ///  # Returns
+    /// # Returns
     ///
-    ///  The tensor with the given shape and random values.
+    /// The tensor with the given shape and random values.
+    ///
+    /// This must use only the supplied key without reading or changing the backend's implicit
+    /// RNG state. Deferred backends retain the key so scheduling and later reseeding cannot
+    /// affect the draw.
     fn int_random(
         shape: Shape,
         distribution: Distribution,
         device: &Device<B>,
         dtype: IntDType,
+        key: RandomKey,
     ) -> IntTensor<B>;
 
-    /// Creates a new tensor with values from the given range with the given step size.
+    /// Creates a one-dimensional tensor containing the values emitted by `range`.
     ///
-    /// # Arguments
+    /// # Panics
     ///
-    /// * `range` - The range of values.
-    /// * `step` - The step size.
-    /// * `device` - The device to create the tensor on.
-    /// * `dtype` - The target data type.
-    ///
-    /// # Returns
-    ///
-    /// The tensor with the given values.
-    fn int_arange_step(
-        range: Range<i64>,
-        step: usize,
-        device: &Device<B>,
-        dtype: IntDType,
-    ) -> IntTensor<B> {
-        let value = range.step_by(step).collect::<Vec<_>>();
+    /// Panics if an emitted value does not fit the output dtype.
+    fn int_arange_step(range: IntRange, device: &Device<B>, dtype: IntDType) -> IntTensor<B> {
+        range.validate_dtype(dtype);
+        let value = range.iter().collect::<Vec<_>>();
         let shape = Shape::new([value.len()]);
         let data = TensorData::new(value, shape).convert_dtype(dtype.into());
         B::int_from_data(data, device)
@@ -1311,7 +1297,7 @@ pub trait IntTensorOps<B: Backend> {
     ///
     /// Uses `arange_step` with a step size of 1 under the hood.
     fn int_arange(range: Range<i64>, device: &Device<B>, dtype: IntDType) -> IntTensor<B> {
-        Self::int_arange_step(range, 1, device, dtype)
+        Self::int_arange_step(IntRange::new(range, 1), device, dtype)
     }
 
     /// Tests if any element in the int `tensor` evaluates to True.
@@ -1340,7 +1326,7 @@ pub trait IntTensorOps<B: Backend> {
     ///
     /// # Returns
     ///
-    /// A boolean tensor `Tensor<B, D, Bool>` with the same size as input `tensor`, except in the `dim` axis
+    /// A boolean tensor primitive with the same size as input `tensor`, except in the `dim` axis
     /// where the size is 1. The elem in the `dim` axis is True if any element along this dim in the input
     /// evaluates to True, False otherwise.
     fn int_any_dim(tensor: IntTensor<B>, dim: usize, out_dtype: BoolDType) -> BoolTensor<B> {
@@ -1360,7 +1346,7 @@ pub trait IntTensorOps<B: Backend> {
     ///
     /// # Returns
     ///
-    /// A boolean tensor `Tensor<B, 1, Bool>` with a single element, True if all elements in the input tensor
+    /// A boolean tensor primitive with a single element, True if all elements in the input tensor
     /// evaluate to True, False otherwise.
     fn int_all(tensor: IntTensor<B>, out_dtype: BoolDType) -> BoolTensor<B> {
         let int_dtype = tensor.dtype();
@@ -1381,7 +1367,7 @@ pub trait IntTensorOps<B: Backend> {
     ///
     /// # Returns
     ///
-    /// A boolean tensor `Tensor<B, D, Bool>` with the same size as input `tensor`, except in the `dim` axis
+    /// A boolean tensor primitive with the same size as input `tensor`, except in the `dim` axis
     /// where the size is 1. The elem in the `dim` axis is True if all elements along this dim in the input
     /// evaluates to True, False otherwise.
     fn int_all_dim(tensor: IntTensor<B>, dim: usize, out_dtype: BoolDType) -> BoolTensor<B> {
@@ -1405,7 +1391,7 @@ pub trait IntTensorOps<B: Backend> {
     fn int_sign(tensor: IntTensor<B>) -> IntTensor<B> {
         let dtype = tensor.dtype();
         let device = &tensor.device();
-        let bool_dtype = get_device_settings::<B>(&tensor.device()).bool_dtype;
+        let bool_dtype = get_or_init_device_settings::<B>(&tensor.device()).bool_dtype;
         let zeros = B::int_zeros(tensor.shape(), device, dtype.into());
         let less_than_zero = B::int_lower_elem(tensor.clone(), 0.into(), bool_dtype);
         let greater_than_zero = B::int_greater_elem(tensor, 0.into(), bool_dtype);
@@ -1456,6 +1442,8 @@ pub trait IntTensorOps<B: Backend> {
     ///
     /// * `tensor` - The input tensor.
     /// * `dim` - The axis along which to sort.
+    /// * `descending` - The sorting order.
+    /// * `indices_dtype` - The dtype of the returned indices. It must represent every index along `dim`.
     ///
     /// # Returns
     ///
@@ -1465,14 +1453,14 @@ pub trait IntTensorOps<B: Backend> {
         tensor: IntTensor<B>,
         dim: usize,
         descending: bool,
+        indices_dtype: IntDType,
     ) -> (IntTensor<B>, IntTensor<B>) {
-        let dtype = tensor.dtype();
         let device = tensor.device();
         sort_with_indices::<B, _, _, _>(
             tensor,
             dim,
             descending,
-            dtype.into(),
+            indices_dtype,
             device,
             |tensor| {
                 let msg = "Failed to synchronously read tensor data. This operation is not supported until this backend has a GPU sorting implementation.";
@@ -1494,14 +1482,19 @@ pub trait IntTensorOps<B: Backend> {
     /// * `tensor` - The input tensor.
     /// * `dim` - The axis along which to sort.
     /// * `descending` - The sorting order.
+    /// * `indices_dtype` - The dtype of the returned indices. It must represent every index along `dim`.
     ///
     /// # Returns
     ///
     /// A tensor with the same shape as the input tensor the indices map back to the original input tensor.
-    fn int_argsort(tensor: IntTensor<B>, dim: usize, descending: bool) -> IntTensor<B> {
-        let dtype = tensor.dtype();
+    fn int_argsort(
+        tensor: IntTensor<B>,
+        dim: usize,
+        descending: bool,
+        indices_dtype: IntDType,
+    ) -> IntTensor<B> {
         let device = tensor.device();
-        argsort::<B, _, _>(tensor, dim, descending, dtype.into(), device, |tensor| {
+        argsort::<B, _, _>(tensor, dim, descending, indices_dtype, device, |tensor| {
             let msg = "Failed to synchronously read tensor data. This operation is not supported until this backend has a GPU sorting implementation.";
             try_read_sync(B::int_into_data(tensor))
                 .expect(msg)
@@ -1559,7 +1552,8 @@ pub trait IntTensorOps<B: Backend> {
     /// Returns a view of the tensor with all complete windows of size `size` in dimension `dim`;
     /// where windows are advanced by `step` at each index.
     ///
-    /// The number of windows is `max(0, (shape[dim] - size).ceil_div(step))`.
+    /// The number of windows is `0` when `shape[dim] < size`, and otherwise
+    /// `(shape[dim] - size) / step + 1`.
     ///
     /// # Arguments
     ///
@@ -1572,4 +1566,9 @@ pub trait IntTensorOps<B: Backend> {
     ///
     /// A tensor view with shape ``[pre=..., windows, size, post=...]``.
     fn int_unfold(tensor: IntTensor<B>, dim: usize, size: usize, step: usize) -> IntTensor<B>;
+
+    /// Pads a tensor with one `(before, after)` pair per dimension.
+    fn int_pad(tensor: IntTensor<B>, padding: &[(usize, usize)], mode: PadMode) -> IntTensor<B> {
+        super::pad::int_pad::<B>(tensor, padding, mode)
+    }
 }

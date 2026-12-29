@@ -1,12 +1,80 @@
 use crate::module::{
-    AutodiffModule, Content, Module, ModuleDisplay, ModuleDisplayDefault, ModuleMapper,
-    ModuleVisitor,
+    Content, Module, ModuleDisplay, ModuleDisplayDefault, ModuleMapper, ModuleVisitor,
 };
 
-use alloc::{format, string::ToString, vec::Vec};
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
 
 use burn_tensor::Device;
 use core::fmt::Debug;
+
+// Box is transparent to module paths, like Option: owning a child on the heap
+// must not change the child's checkpoint keys or parameter-group paths.
+impl<T: Module> Module for Box<T> {
+    fn num_params(&self) -> usize {
+        (**self).num_params()
+    }
+
+    fn visit<V: ModuleVisitor>(&self, visitor: &mut V) {
+        (**self).visit(visitor)
+    }
+
+    fn map<M: ModuleMapper>(self, mapper: &mut M) -> Self {
+        Box::new((*self).map(mapper))
+    }
+
+    fn collect_devices(&self, devices: Vec<Device>) -> Vec<Device> {
+        (**self).collect_devices(devices)
+    }
+
+    fn to_device(self, device: &Device) -> Self {
+        Box::new((*self).to_device(device))
+    }
+
+    fn fork(self, device: &Device) -> Self {
+        Box::new((*self).fork(device))
+    }
+
+    fn valid(&self) -> Self {
+        Box::new((**self).valid())
+    }
+
+    fn train(self) -> Self {
+        Box::new((*self).train())
+    }
+
+    fn materialize(self) -> Self {
+        Box::new((*self).materialize())
+    }
+}
+
+impl<T: ModuleDisplay + ?Sized> ModuleDisplayDefault for Box<T> {
+    fn content(&self, content: Content) -> Option<Content> {
+        (**self).content(content)
+    }
+
+    fn num_params(&self) -> usize {
+        (**self).num_params()
+    }
+}
+
+impl<T: ModuleDisplay + ?Sized> ModuleDisplay for Box<T> {
+    fn format(&self, settings: crate::module::DisplaySettings) -> String {
+        (**self).format(settings)
+    }
+
+    fn custom_settings(&self) -> Option<crate::module::DisplaySettings> {
+        (**self).custom_settings()
+    }
+
+    fn custom_content(&self, content: Content) -> Option<Content> {
+        (**self).custom_content(content)
+    }
+}
 
 impl<T> Module for Option<T>
 where
@@ -37,6 +105,18 @@ where
 
         devices
     }
+
+    fn valid(&self) -> Self {
+        self.as_ref().map(|module| module.valid())
+    }
+
+    fn train(self) -> Self {
+        self.map(Module::train)
+    }
+
+    fn materialize(self) -> Self {
+        self.map(Module::materialize)
+    }
 }
 
 impl<T: ModuleDisplay> ModuleDisplayDefault for Option<T> {
@@ -49,19 +129,6 @@ impl<T: ModuleDisplay> ModuleDisplayDefault for Option<T> {
 }
 
 impl<T: ModuleDisplay> ModuleDisplay for Option<T> {}
-
-impl<T> AutodiffModule for Option<T>
-where
-    T: AutodiffModule + Debug + Send + Clone,
-{
-    fn valid(&self) -> Self {
-        self.as_ref().map(|module| module.valid())
-    }
-
-    fn from_inner(module: Self) -> Self {
-        module.map(|module| T::from_inner(module))
-    }
-}
 
 impl<T> Module for Vec<T>
 where
@@ -115,6 +182,18 @@ where
 
         devices
     }
+
+    fn valid(&self) -> Self {
+        self.iter().map(|module| module.valid()).collect()
+    }
+
+    fn train(self) -> Self {
+        self.into_iter().map(Module::train).collect()
+    }
+
+    fn materialize(self) -> Self {
+        self.into_iter().map(Module::materialize).collect()
+    }
 }
 
 impl<T: ModuleDisplay> ModuleDisplayDefault for Vec<T> {
@@ -131,22 +210,6 @@ impl<T: ModuleDisplay> ModuleDisplayDefault for Vec<T> {
 }
 
 impl<T: ModuleDisplay> ModuleDisplay for Vec<T> {}
-
-impl<T> AutodiffModule for Vec<T>
-where
-    T: AutodiffModule + Debug + Send + Clone,
-{
-    fn valid(&self) -> Self {
-        self.iter().map(|module| module.valid()).collect()
-    }
-
-    fn from_inner(module: Self) -> Self {
-        module
-            .into_iter()
-            .map(|module| T::from_inner(module))
-            .collect()
-    }
-}
 
 impl<const N: usize, T> Module for [T; N]
 where
@@ -199,6 +262,18 @@ where
     fn fork(self, device: &Device) -> Self {
         self.map(|module| module.fork(device))
     }
+
+    fn valid(&self) -> Self {
+        self.clone().map(|module| module.valid())
+    }
+
+    fn train(self) -> Self {
+        self.map(Module::train)
+    }
+
+    fn materialize(self) -> Self {
+        self.map(Module::materialize)
+    }
 }
 
 impl<const N: usize, T: ModuleDisplay> ModuleDisplayDefault for [T; N] {
@@ -215,19 +290,6 @@ impl<const N: usize, T: ModuleDisplay> ModuleDisplayDefault for [T; N] {
 }
 
 impl<const N: usize, T: ModuleDisplay> ModuleDisplay for [T; N] {}
-
-impl<const N: usize, T> AutodiffModule for [T; N]
-where
-    T: AutodiffModule + Debug + Send + Clone,
-{
-    fn valid(&self) -> Self {
-        self.clone().map(|module| module.valid())
-    }
-
-    fn from_inner(module: Self) -> Self {
-        module.map(|module| T::from_inner(module))
-    }
-}
 
 /// A macro for generating implementations for tuple modules of different sizes.
 /// For example: `impl_module_tuple!([L0, L1][0, 1])`.
@@ -276,18 +338,16 @@ macro_rules! impl_module_tuple {
                 ,)*)
             }
 
-        }
-
-        impl<$($l,)*> AutodiffModule for ($($l,)*)
-        where
-            $($l: AutodiffModule + Debug + Send + Clone,)*
-        {
             fn valid(&self) -> Self {
                 ($(self.$i.valid(),)*)
             }
 
-            fn from_inner(module: Self) -> Self {
-                ($($l::from_inner(module.$i),)*)
+            fn train(self) -> Self {
+                ($(self.$i.train(),)*)
+            }
+
+            fn materialize(self) -> Self {
+                ($(self.$i.materialize(),)*)
             }
         }
 

@@ -19,17 +19,6 @@ fn pytorch_test_path(subdir: &str, filename: &str) -> PathBuf {
         .join(filename)
 }
 
-/// Path to burn-store test data files
-fn test_data_path(filename: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("pytorch")
-        .join("tests")
-        .join("reader")
-        .join("test_data")
-        .join(filename)
-}
-
 /// Path to store test data files
 fn store_test_data_path(filename: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -316,45 +305,6 @@ mod complex_model_tests {
     use super::*;
 
     #[test]
-    fn test_load_with_top_level_key() {
-        let path = test_data_path("checkpoint.pt");
-
-        // Just verify that we can create a store with top-level key
-        let store = PytorchStore::from_file(path)
-            .with_top_level_key("model_state_dict")
-            .allow_partial(true);
-
-        assert_eq!(store.top_level_key, Some("model_state_dict".to_string()));
-    }
-
-    #[test]
-    fn test_load_nested_structure() {
-        let path = test_data_path("complex_structure.pt");
-
-        // Just verify that we can create a store for nested structure
-        let store = PytorchStore::from_file(path).allow_partial(true);
-
-        assert!(store.allow_partial);
-    }
-
-    #[test]
-    fn test_legacy_format() {
-        let path = test_data_path("simple_legacy.pt");
-
-        if !path.exists() {
-            println!("Skipping legacy format test - file not found: {:?}", path);
-            return;
-        }
-
-        // Just verify that we can create a store for legacy format
-        let store = PytorchStore::from_file(path).allow_partial(true);
-
-        assert!(store.allow_partial);
-
-        // Could load into an actual model if we had legacy model structure
-    }
-
-    #[test]
     fn test_key_remap_chained() {
         let path = pytorch_test_path("linear", "linear.pt");
 
@@ -534,31 +484,71 @@ mod error_handling_tests {
     #[test]
     fn test_strict_validation() {
         let path = pytorch_test_path("linear", "linear.pt");
-
-        if !path.exists() {
-            println!(
-                "Skipping strict validation test - file not found: {:?}",
-                path
-            );
-            return;
-        }
-
         let device = Default::default();
         let mut model = SimpleLinearModel::new(&device);
 
-        // Apply very restrictive filter that matches nothing
+        // The checkpoint's fc2 has no bias, but the target model does.
         let mut store = PytorchStore::from_file(path)
-            .with_regex(r"^this_will_never_match$")
+            .with_full_path("fc2.bias")
             .validate(true)
             .allow_partial(false);
 
-        let result = store.apply_to(&mut model);
+        let error = store.apply_to(&mut model).unwrap_err();
+        match error {
+            crate::pytorch::PytorchStoreError::TensorNotFound(message) => {
+                assert!(message.contains("fc2.bias"));
+            }
+            other => panic!("Expected a missing-tensor error, got: {other}"),
+        }
+    }
 
-        // Should fail because no tensors match and allow_partial is false
-        assert!(
-            result.is_err(),
-            "Should fail when no tensors match with allow_partial=false"
-        );
+    #[test]
+    fn test_strict_loading_skips_excluded_missing_parameters() {
+        let path = pytorch_test_path("linear", "linear.pt");
+        let device = Default::default();
+        // Distinct initial values make unintended replacement of skipped tensors visible.
+        let mut model = SimpleLinearModel {
+            fc1: LinearConfig::new(2, 3)
+                .with_initializer(burn_nn::Initializer::Constant { value: 42.0 })
+                .init(&device),
+            fc2: LinearConfig::new(3, 4)
+                .with_initializer(burn_nn::Initializer::Constant { value: 42.0 })
+                .init(&device),
+        };
+        let fc1_weight = model.fc1.weight.val().into_data();
+        let fc1_bias = model.fc1.bias.as_ref().unwrap().val().into_data();
+        let fc2_weight = model.fc2.weight.val().into_data();
+        let fc2_bias = model.fc2.bias.as_ref().unwrap().val().into_data();
+
+        // Load fc1 while excluding fc2, including its absent bias.
+        let mut store = PytorchStore::from_file(path)
+            .with_regex(r"^fc1\.")
+            .validate(true)
+            .allow_partial(false);
+        let mut result = store.apply_to(&mut model).unwrap();
+
+        assert!(result.is_success());
+        assert!(result.missing.is_empty());
+        assert!(result.errors.is_empty());
+        result.applied.sort();
+        assert_eq!(result.applied, ["fc1.bias", "fc1.weight"]);
+        assert_eq!(result.skipped, ["fc2.bias", "fc2.weight"]);
+        assert_ne!(model.fc1.weight.val().into_data(), fc1_weight);
+        assert_ne!(model.fc1.bias.as_ref().unwrap().val().into_data(), fc1_bias);
+        model
+            .fc2
+            .weight
+            .val()
+            .into_data()
+            .assert_eq(&fc2_weight, true);
+        model
+            .fc2
+            .bias
+            .as_ref()
+            .unwrap()
+            .val()
+            .into_data()
+            .assert_eq(&fc2_bias, true);
     }
 }
 
@@ -671,33 +661,38 @@ mod enum_variant_tests {
         }
     }
 
+    /// The traversal has to recognize an enum variant as such. The container stack that
+    /// records it is consumed during the walk rather than kept on the collected tensor, so
+    /// check it through what it controls: the variant name appears in a collected path, and
+    /// `skip_enum_variants` is what takes it back out.
     #[test]
-    fn test_enum_variant_detection_in_container_stack() {
+    fn enum_variant_appears_in_path_unless_skipped() {
         let device = Default::default();
 
         // Create model with enum
         let model = ModelWithEnum::new(&device);
 
-        // Collect snapshots to inspect container stacks
-        let snapshots = model.collect(None, None, false);
+        let names = |skip_enum_variants: bool| {
+            let mut names: Vec<String> = model
+                .collect(None, None, skip_enum_variants)
+                .iter()
+                .map(|t| t.name.clone())
+                .filter(|name| name.starts_with("feature"))
+                .collect();
+            names.sort();
+            names
+        };
 
-        // Find a snapshot from inside the enum
-        let enum_snapshot = snapshots
-            .iter()
-            .find(|s| s.full_path().contains("feature"))
-            .expect("Should have feature snapshots");
-
-        // Verify container stack contains enum marker
-        if let Some(container_stack) = &enum_snapshot.container_stack {
-            let container_str = container_stack.join(".");
-            assert!(
-                container_str.contains("Enum:ConvBlock"),
-                "Container stack should contain Enum:ConvBlock marker. Got: {}",
-                container_str
-            );
-        } else {
-            panic!("Snapshot should have container_stack");
-        }
+        assert_eq!(
+            names(false),
+            vec!["feature.BaseConv.bias", "feature.BaseConv.weight"],
+            "the enum variant should appear in the collected path"
+        );
+        assert_eq!(
+            names(true),
+            vec!["feature.bias", "feature.weight"],
+            "skip_enum_variants should drop the variant it detected"
+        );
     }
 
     #[test]
@@ -763,7 +758,7 @@ mod direct_access_tests {
     use super::*;
 
     #[test]
-    fn test_get_all_snapshots() {
+    fn test_get_all_tensors() {
         let path = pytorch_test_path("linear", "linear.pt");
 
         if !path.exists() {
@@ -772,7 +767,7 @@ mod direct_access_tests {
         }
 
         let mut store = PytorchStore::from_file(path);
-        let snapshots = store.get_all_snapshots().unwrap();
+        let snapshots = store.get_all_tensors().unwrap();
 
         // linear.pt should have fc1.weight, fc1.bias, fc2.weight, fc2.bias
         assert!(!snapshots.is_empty(), "Should have snapshots");
@@ -787,7 +782,7 @@ mod direct_access_tests {
     }
 
     #[test]
-    fn test_get_snapshot_existing() {
+    fn test_get_tensor_existing() {
         let path = pytorch_test_path("linear", "linear.pt");
 
         if !path.exists() {
@@ -798,20 +793,20 @@ mod direct_access_tests {
         let mut store = PytorchStore::from_file(path);
 
         // Get existing snapshot
-        let snapshot = store.get_snapshot("fc1.weight").unwrap();
+        let snapshot = store.get_tensor("fc1.weight").unwrap();
         assert!(snapshot.is_some(), "Should find fc1.weight");
 
         let snapshot = snapshot.unwrap();
         // Linear weight should be 2D
-        assert_eq!(snapshot.shape.len(), 2, "Weight should be 2D tensor");
+        assert_eq!(snapshot.shape().len(), 2, "Weight should be 2D tensor");
 
         // Verify we can load data
         let data = snapshot.to_data().unwrap();
-        assert!(!data.bytes.is_empty(), "Data should not be empty");
+        assert!(!data.bytes().is_empty(), "Data should not be empty");
     }
 
     #[test]
-    fn test_get_snapshot_not_found() {
+    fn test_get_tensor_not_found() {
         let path = pytorch_test_path("linear", "linear.pt");
 
         if !path.exists() {
@@ -822,7 +817,7 @@ mod direct_access_tests {
         let mut store = PytorchStore::from_file(path);
 
         // Get non-existent snapshot
-        let snapshot = store.get_snapshot("nonexistent.weight").unwrap();
+        let snapshot = store.get_tensor("nonexistent.weight").unwrap();
         assert!(snapshot.is_none(), "Should not find nonexistent tensor");
     }
 
@@ -865,8 +860,8 @@ mod direct_access_tests {
         let keys = store.keys().unwrap();
         assert!(!keys.is_empty(), "Should have keys via fast path");
 
-        // Now call get_all_snapshots to populate cache
-        let snapshots = store.get_all_snapshots().unwrap();
+        // Now call get_all_tensors to populate cache
+        let snapshots = store.get_all_tensors().unwrap();
         assert!(!snapshots.is_empty(), "Should have snapshots");
 
         // keys() should now use the cached data
@@ -886,18 +881,18 @@ mod direct_access_tests {
         let mut store = PytorchStore::from_file(path);
 
         // First call populates cache
-        let snapshots1 = store.get_all_snapshots().unwrap();
+        let snapshots1 = store.get_all_tensors().unwrap();
         let count1 = snapshots1.len();
 
         // Second call uses cache
-        let snapshots2 = store.get_all_snapshots().unwrap();
+        let snapshots2 = store.get_all_tensors().unwrap();
         let count2 = snapshots2.len();
 
         assert_eq!(count1, count2, "Cached results should match");
     }
 
     #[test]
-    fn test_get_all_snapshots_with_remapping() {
+    fn test_get_all_tensors_with_remapping() {
         let path = pytorch_test_path("linear", "linear.pt");
 
         if !path.exists() {
@@ -908,7 +903,7 @@ mod direct_access_tests {
         // Create store with key remapping
         let mut store = PytorchStore::from_file(path).with_key_remapping(r"^fc1\.", "linear1.");
 
-        let snapshots = store.get_all_snapshots().unwrap();
+        let snapshots = store.get_all_tensors().unwrap();
 
         // Should have remapped keys
         assert!(
@@ -929,7 +924,7 @@ mod direct_access_tests {
     }
 
     #[test]
-    fn test_get_snapshot_with_remapped_name() {
+    fn test_get_tensor_with_remapped_name() {
         let path = pytorch_test_path("linear", "linear.pt");
 
         if !path.exists() {
@@ -941,11 +936,11 @@ mod direct_access_tests {
         let mut store = PytorchStore::from_file(path).with_key_remapping(r"^fc1\.", "linear1.");
 
         // Should find by remapped name
-        let snapshot = store.get_snapshot("linear1.weight").unwrap();
+        let snapshot = store.get_tensor("linear1.weight").unwrap();
         assert!(snapshot.is_some(), "Should find tensor by remapped name");
 
         // Should NOT find by original name
-        let snapshot_orig = store.get_snapshot("fc1.weight").unwrap();
+        let snapshot_orig = store.get_tensor("fc1.weight").unwrap();
         assert!(
             snapshot_orig.is_none(),
             "Should not find tensor by original name after remapping"
@@ -953,7 +948,7 @@ mod direct_access_tests {
     }
 
     #[test]
-    fn test_get_all_snapshots_ignores_filter() {
+    fn test_get_all_tensors_ignores_filter() {
         let path = pytorch_test_path("linear", "linear.pt");
 
         if !path.exists() {
@@ -964,8 +959,8 @@ mod direct_access_tests {
         // Create store with filter that only matches fc1
         let mut store = PytorchStore::from_file(path).with_regex(r"^fc1\.");
 
-        // get_all_snapshots should return ALL tensors regardless of filter
-        let snapshots = store.get_all_snapshots().unwrap();
+        // get_all_tensors should return ALL tensors regardless of filter
+        let snapshots = store.get_all_tensors().unwrap();
 
         // Should have both fc1 and fc2 tensors
         assert!(
@@ -974,7 +969,7 @@ mod direct_access_tests {
         );
         assert!(
             snapshots.contains_key("fc2.weight"),
-            "Should contain fc2.weight (filter not applied to get_all_snapshots)"
+            "Should contain fc2.weight (filter not applied to get_all_tensors)"
         );
     }
 }
@@ -1198,5 +1193,25 @@ mod map_indices_contiguous_tests {
             !keys_no_mapping.iter().any(|k| k.starts_with("fc.1.")),
             "Without index mapping, should NOT have fc.1 (not in original file)"
         );
+    }
+
+    #[test]
+    fn test_builder_after_read_rebuilds_cache() {
+        let path = pytorch_test_path("non_contiguous_indexes", "non_contiguous_indexes.pt");
+
+        if !path.exists() {
+            println!("Skipping test - file not found: {:?}", path);
+            return;
+        }
+
+        // First read populates the cache with mapped names (fc.2 -> fc.1)
+        let mut store = PytorchStore::from_file(&path);
+        assert!(store.keys().unwrap().contains(&"fc.1.weight".to_string()));
+
+        // Reconfiguring must not serve the stale names
+        let mut store = store.map_indices_contiguous_except(r"^fc$");
+        let keys = store.keys().unwrap();
+        assert!(keys.contains(&"fc.2.weight".to_string()), "{keys:?}");
+        assert!(!keys.contains(&"fc.1.weight".to_string()), "{keys:?}");
     }
 }

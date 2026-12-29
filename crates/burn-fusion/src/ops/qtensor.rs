@@ -1,44 +1,36 @@
+use burn_backend::ops::ReadFuture;
 use std::marker::PhantomData;
 
 use burn_backend::{
-    DType, ExecutionError, FloatDType, Shape, Slice, TensorData, TensorMetadata, TensorPrimitive,
-    get_device_settings,
+    DType, ExecutionError, FloatDType, Shape, Slice, TensorData, TensorPrimitive,
     ops::QTensorOps,
-    quantization::{QuantPropagation, QuantScheme, QuantizationParametersPrimitive},
+    quantization::{QuantScheme, QuantizationParametersPrimitive},
     tensor::{Device, FloatTensor, IntTensor, QuantizedTensor},
 };
 use burn_ir::{
     BaseOperationIr, DequantizeOpIr, FlipOpIr, FloatOperationIr, GatherOpIr, HandleContainer,
-    InitOperationIr, MatmulOpIr, OperationIr, OperationOutput, PermuteOpIr,
-    QuantizationParametersIr, QuantizeOpIr, SelectOpIr, ShapeOpIr, SliceOpIr, SwapDimsOpIr,
+    MatmulOpIr, OperationIr, OperationOutput, PermuteOpIr, QuantizationParametersIr, QuantizeOpIr,
+    SelectOpIr, ShapeOpIr, SliceOpIr, SwapDimsOpIr,
 };
 
 use crate::{
-    Fusion, FusionBackend,
+    Fusion, FusionBackend, FusionTensor,
     client::GlobalFusionClient,
     get_client,
     stream::{StreamId, execution::Operation},
 };
 
-use super::NoOp;
-
 impl<B: FusionBackend> QTensorOps<Self> for Fusion<B> {
     fn q_from_data(data: TensorData, device: &Device<Self>) -> QuantizedTensor<Self> {
         let client = get_client::<B>(device);
-        let dtype = data.dtype;
+        let dtype = data.dtype();
         let tensor = B::q_from_data(data, device);
         let shape = burn_backend::TensorMetadata::shape(&tensor);
 
         let handle = B::quantized_tensor_handle(tensor);
-        let desc = InitOperationIr::create(shape, dtype, || client.register_tensor_handle(handle));
+        let id = client.register_tensor_handle(handle);
 
-        client
-            .register(
-                StreamId::current(),
-                OperationIr::Init(desc),
-                NoOp::<B>::new(),
-            )
-            .output()
+        FusionTensor::new(id, shape, dtype, client, StreamId::current())
     }
 
     fn quantize(
@@ -53,19 +45,24 @@ impl<B: FusionBackend> QTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for QuantizeOp<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_float_tensor::<B>(&self.desc.tensor);
                 let scales = handles.get_float_tensor::<B>(&self.desc.qparams.scales);
-                let global = self
+                let coarser = self
                     .desc
                     .qparams
-                    .global
+                    .coarser
                     .as_ref()
-                    .map(|global| handles.get_float_tensor::<B>(global));
+                    .map(|coarser| handles.get_float_tensor::<B>(coarser));
 
-                let qparams = QuantizationParametersPrimitive { scales, global };
+                let qparams = QuantizationParametersPrimitive { scales, coarser };
                 let output = B::quantize(tensor, &self.desc.scheme, qparams);
                 handles.register_quantized_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -74,7 +71,7 @@ impl<B: FusionBackend> QTensorOps<Self> for Fusion<B> {
         let client = tensor.client.clone();
         let qparams = QuantizationParametersIr {
             scales: qparams.scales.into_ir(),
-            global: qparams.global.map(|global| global.into_ir()),
+            coarser: qparams.coarser.map(|coarser| coarser.into_ir()),
         };
         let desc = QuantizeOpIr::create(tensor.into_ir(), qparams, *scheme, || {
             client.create_empty_handle()
@@ -97,11 +94,16 @@ impl<B: FusionBackend> QTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for DequantizeOp<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_quantized_tensor::<B>(&self.desc.input);
 
                 let output = B::dequantize(tensor, self.desc.out.dtype.into());
                 handles.register_float_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -155,16 +157,22 @@ impl<B: FusionBackend> QTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for ReshapeDimsOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_quantized_tensor::<B>(&self.desc.input);
                 let output = B::q_reshape(input, self.desc.out.shape.clone());
                 handles.register_quantized_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
         let streams = StreamId::current();
 
         let client = tensor.client.clone();
+        let read_only = tensor.is_read_only();
         let desc = ShapeOpIr::reshape(tensor.into_ir(), shape, || client.create_empty_handle());
 
         client
@@ -174,10 +182,11 @@ impl<B: FusionBackend> QTensorOps<Self> for Fusion<B> {
                 ReshapeDimsOps::<B>::new(desc),
             )
             .output()
+            .with_read_only_flag(read_only)
     }
 
-    async fn q_into_data(tensor: QuantizedTensor<Self>) -> Result<TensorData, ExecutionError> {
-        tensor.q_into_data::<B>().await
+    fn q_into_data(tensor: QuantizedTensor<Self>) -> impl ReadFuture<TensorData> {
+        tensor.q_into_data::<B>()
     }
 
     fn q_swap_dims(
@@ -192,16 +201,22 @@ impl<B: FusionBackend> QTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for SwapDimsOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_quantized_tensor::<B>(&self.desc.input);
                 let output = B::q_swap_dims(input, self.desc.dim1, self.desc.dim2);
                 handles.register_quantized_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
         let streams = StreamId::current();
 
         let client = tensor.client.clone();
+        let read_only = tensor.is_read_only();
         let desc = SwapDimsOpIr::create(tensor.into_ir(), dim1, dim2, || {
             client.create_empty_handle()
         });
@@ -213,6 +228,7 @@ impl<B: FusionBackend> QTensorOps<Self> for Fusion<B> {
                 SwapDimsOps::<B>::new(desc),
             )
             .output()
+            .with_read_only_flag(read_only)
     }
 
     fn q_permute(tensor: QuantizedTensor<Self>, axes: &[usize]) -> QuantizedTensor<Self> {
@@ -223,16 +239,22 @@ impl<B: FusionBackend> QTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for PermuteDimsOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_quantized_tensor::<B>(&self.desc.input);
                 let output = B::q_permute(input, self.desc.axes.as_slice());
                 handles.register_quantized_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
         let streams = StreamId::current();
 
         let client = tensor.client.clone();
+        let read_only = tensor.is_read_only();
         let desc = PermuteOpIr::create(tensor.into_ir(), axes.into(), || {
             client.create_empty_handle()
         });
@@ -244,6 +266,7 @@ impl<B: FusionBackend> QTensorOps<Self> for Fusion<B> {
                 PermuteDimsOps::<B>::new(desc),
             )
             .output()
+            .with_read_only_flag(read_only)
     }
 
     fn q_flip(tensor: QuantizedTensor<Self>, axes: &[usize]) -> QuantizedTensor<Self> {
@@ -254,10 +277,15 @@ impl<B: FusionBackend> QTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for FlipOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_quantized_tensor::<B>(&self.desc.input);
                 let output = B::q_flip(input, &self.desc.axes);
                 handles.register_quantized_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -289,12 +317,17 @@ impl<B: FusionBackend> QTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for GatherOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_quantized_tensor::<B>(&self.desc.tensor);
                 let indices = handles.get_int_tensor::<B>(&self.desc.indices);
 
                 let output = B::q_gather(self.desc.dim, tensor, indices);
                 handles.register_quantized_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -326,13 +359,18 @@ impl<B: FusionBackend> QTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for SelectOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_quantized_tensor::<B>(&self.desc.tensor);
                 let indices = handles.get_int_tensor::<B>(&self.desc.indices);
 
                 let output = B::q_select(tensor, self.desc.dim, indices);
 
                 handles.register_quantized_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
@@ -360,18 +398,24 @@ impl<B: FusionBackend> QTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for SliceOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let tensor = handles.get_quantized_tensor::<B>(&self.desc.tensor);
 
                 let output = B::q_slice(tensor, self.desc.ranges.as_slice());
 
                 handles.register_quantized_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
         let streams = StreamId::current();
 
         let client = tensor.client.clone();
+        let read_only = tensor.is_read_only();
         let desc = SliceOpIr::create(tensor.into_ir(), slices.into(), || {
             client.create_empty_handle()
         });
@@ -383,6 +427,7 @@ impl<B: FusionBackend> QTensorOps<Self> for Fusion<B> {
                 SliceOps::<B>::new(desc),
             )
             .output()
+            .with_read_only_flag(read_only)
     }
 
     fn q_expand(tensor: QuantizedTensor<Self>, shape: Shape) -> QuantizedTensor<Self> {
@@ -393,17 +438,23 @@ impl<B: FusionBackend> QTensorOps<Self> for Fusion<B> {
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for ExpandOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
                 let input = handles.get_quantized_tensor::<B>(&self.desc.input);
                 let output = B::q_expand(input, self.desc.out.shape.clone());
 
                 handles.register_quantized_tensor::<B>(&self.desc.out.id, output);
+
+                Ok(())
             }
         }
 
         let streams = StreamId::current();
 
         let client = tensor.client.clone();
+        let read_only = tensor.is_read_only();
         let desc = ShapeOpIr::expand(tensor.into_ir(), shape, || client.create_empty_handle());
 
         client
@@ -413,97 +464,51 @@ impl<B: FusionBackend> QTensorOps<Self> for Fusion<B> {
                 ExpandOps::<B>::new(desc),
             )
             .output()
+            .with_read_only_flag(read_only)
     }
 
-    fn q_matmul(lhs: TensorPrimitive<Self>, rhs: TensorPrimitive<Self>) -> TensorPrimitive<Self> {
+    fn q_matmul(
+        lhs: TensorPrimitive<Self>,
+        rhs: TensorPrimitive<Self>,
+        out_dtype: DType,
+    ) -> TensorPrimitive<Self> {
         #[derive(new, Debug)]
         struct MatmulOps<B: FusionBackend> {
             desc: MatmulOpIr,
-            lhs_quantized: bool,
-            rhs_quantized: bool,
             _b: PhantomData<B>,
         }
 
         impl<B: FusionBackend> Operation<B::FusionRuntime> for MatmulOps<B> {
-            fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
-                let lhs = match self.lhs_quantized {
-                    true => {
-                        TensorPrimitive::QFloat(handles.get_quantized_tensor::<B>(&self.desc.lhs))
-                    }
-                    false => TensorPrimitive::Float(handles.get_float_tensor::<B>(&self.desc.lhs)),
-                };
-                let rhs = match self.rhs_quantized {
-                    true => {
-                        TensorPrimitive::QFloat(handles.get_quantized_tensor::<B>(&self.desc.rhs))
-                    }
-                    false => TensorPrimitive::Float(handles.get_float_tensor::<B>(&self.desc.rhs)),
-                };
-                let output = B::q_matmul(lhs, rhs);
-                match output {
-                    TensorPrimitive::Float(output) => {
-                        handles.register_float_tensor::<B>(&self.desc.out.id, output);
-                    }
-                    TensorPrimitive::QFloat(output) => {
-                        handles.register_quantized_tensor::<B>(&self.desc.out.id, output);
-                    }
-                }
+            fn execute(
+                &self,
+                handles: &mut HandleContainer<B::Handle>,
+            ) -> Result<(), ExecutionError> {
+                let lhs = handles.get_float_primitive::<B>(&self.desc.lhs);
+                let rhs = handles.get_float_primitive::<B>(&self.desc.rhs);
+                let output = B::q_matmul(lhs, rhs, self.desc.out.dtype);
+                handles.register_float_primitive::<B>(&self.desc.out.id, output);
+                Ok(())
             }
         }
 
-        let mut propagation = QuantPropagation::Inhibit;
-        let mut scheme = QuantScheme::default();
         let streams = StreamId::current();
-        let mut lhs_quantized = false;
-        let mut rhs_quantized = false;
-
-        let client = match &lhs {
-            TensorPrimitive::Float(lhs) => lhs.client.clone(),
-            TensorPrimitive::QFloat(lhs) => lhs.client.clone(),
-        };
-
-        let settings = get_device_settings::<Self>(client.device());
-
-        if let TensorPrimitive::QFloat(lhs) = &lhs {
-            propagation = settings.quantization.propagation;
-            scheme = lhs.scheme();
-            lhs_quantized = true;
-        }
-        if let TensorPrimitive::QFloat(rhs) = &rhs {
-            propagation = settings.quantization.propagation;
-            scheme = rhs.scheme();
-            rhs_quantized = true;
-        }
-
-        let dtype = match propagation {
-            QuantPropagation::Propagate => DType::QFloat(scheme),
-            QuantPropagation::Inhibit => match (&lhs, &rhs) {
-                (TensorPrimitive::Float(t), _) | (_, TensorPrimitive::Float(t)) => t.dtype,
-                _ => settings.float_dtype.into(),
-            },
-        };
-
-        let lhs = match lhs {
-            TensorPrimitive::Float(lhs) => lhs.into_ir(),
-            TensorPrimitive::QFloat(lhs) => lhs.into_ir(),
-        };
-        let rhs = match rhs {
-            TensorPrimitive::Float(rhs) => rhs.into_ir(),
-            TensorPrimitive::QFloat(rhs) => rhs.into_ir(),
-        };
-
-        let desc = MatmulOpIr::create_mixed(lhs, rhs, dtype, || client.create_empty_handle());
-
+        let [lhs, rhs] = [lhs, rhs].map(|operand| match operand {
+            TensorPrimitive::Float(t) | TensorPrimitive::QFloat(t) => t,
+        });
+        let client = lhs.client.clone();
+        let desc = MatmulOpIr::create_mixed(lhs.into_ir(), rhs.into_ir(), out_dtype, || {
+            client.create_empty_handle()
+        });
         let out = client
             .register(
                 streams,
-                OperationIr::Float(dtype, FloatOperationIr::Matmul(desc.clone())),
-                MatmulOps::<B>::new(desc, lhs_quantized, rhs_quantized),
+                OperationIr::Float(out_dtype, FloatOperationIr::Matmul(desc.clone())),
+                MatmulOps::<B>::new(desc),
             )
             .output();
-
-        match propagation {
-            QuantPropagation::Propagate => TensorPrimitive::QFloat(out),
-            QuantPropagation::Inhibit => TensorPrimitive::Float(out),
+        match out_dtype {
+            DType::QFloat(_) => TensorPrimitive::QFloat(out),
+            _ => TensorPrimitive::Float(out),
         }
     }
 }

@@ -69,11 +69,16 @@
 //! - [`PathFilter`]: Flexible filtering system for selective tensor loading/saving
 //! - [`KeyRemapper`]: Advanced tensor name remapping with regex patterns
 //! - [`ModuleAdapter`]: Framework adapters for cross-framework compatibility
+//! - [`StoreTensor`]: A tensor on its way from a store to a module, kept as its source handed it over
+//! - [`bridge`]: Conversions between burn-core tensors and the [`burn_pack::Tensor`] entries the stores move around
 //!
 //! ## Feature Flags
 //!
 //! - `std`: Enables file I/O and other std-only features (default)
 //! - `safetensors`: Enables SafeTensors format support (default)
+//! - `pytorch`: Enables loading PyTorch `.pt`/`.pth` files (default)
+//! - `memmap`: Implied by `std` and adds nothing on top of it. Loading a SafeTensors file
+//!   memory-maps it whenever `std` is on, regardless of this flag.
 
 extern crate alloc;
 
@@ -82,62 +87,68 @@ mod applier;
 mod apply_result;
 mod collector;
 mod filter;
-mod tensor_snapshot;
+mod tensor;
 mod traits;
+
+pub mod bridge;
 
 pub use adapter::{
     BurnToPyTorchAdapter, ChainAdapter, FloatCastAdapter, HalfPrecisionAdapter, IdentityAdapter,
-    ModuleAdapter, PyTorchToBurnAdapter,
+    ModuleAdapter, ModuleContext, PyTorchToBurnAdapter,
 };
 pub use applier::Applier;
 pub use apply_result::{ApplyError, ApplyResult};
 pub use collector::Collector;
 pub use filter::PathFilter;
-pub use tensor_snapshot::{DataFn, TensorSnapshot, TensorSnapshotError};
+pub use tensor::StoreTensor;
 pub use traits::{ModuleSnapshot, ModuleStore};
 
 #[cfg(feature = "std")]
 mod keyremapper;
 #[cfg(feature = "std")]
-pub use keyremapper::{KeyRemapper, map_indices_contiguous};
-
-/// Serde-based deserialization of nested values, used for importing model weights from external
-/// formats (e.g. PyTorch's pickle `.pt` files).
-#[cfg(feature = "pytorch")]
-pub mod nested;
+pub use keyremapper::{KeyRemapper, map_indices_contiguous, map_indices_contiguous_except};
 
 #[cfg(feature = "pytorch")]
 pub mod pytorch;
 #[cfg(feature = "pytorch")]
 pub use pytorch::{PytorchStore, PytorchStoreError};
 
+/// The PyTorch checkpoint reader crate, re-exported.
+///
+/// [`PytorchStore`] is built on it, wrapping each of its tensors in a [`StoreTensor`], and
+/// [`bridge::from_pytorch`] turns one into a [`burn_pack::Tensor`]. The crate itself reads
+/// a checkpoint without going through burn-pack at all, and exposes the serde deserializer
+/// behind [`load_config`](pytorch::PytorchReader::load_config) as
+/// [`pytorch_reader::nested`].
+#[cfg(feature = "pytorch")]
+pub use pytorch_reader;
+
 #[cfg(feature = "safetensors")]
 mod safetensors;
 #[cfg(feature = "safetensors")]
-pub use safetensors::{SafetensorsStore, SafetensorsStoreError};
+pub use safetensors::{
+    NoGrouping, QuantizedGroup, SafetensorsDtype, SafetensorsEntry, SafetensorsStore,
+    SafetensorsStoreError, TensorGrouping,
+};
 
-#[cfg(feature = "burnpack")]
-mod bridge;
-#[cfg(feature = "burnpack")]
 mod burnpack;
-#[cfg(feature = "burnpack")]
 pub use burnpack::BurnpackStore;
 
 /// The burnpack format crate, re-exported.
 ///
-/// A [`TensorSnapshot`] converts into a deferred [`burn_pack::Tensor`], so a crate holding
-/// snapshots can drive a [`burn_pack::Writer`] itself instead of going through
-/// [`BurnpackStore`] (useful when the tensors did not come from a
-/// [`Module`](burn_core::module::Module) - weights read out of an ONNX file during codegen,
-/// say). Nothing is materialized by the conversion; each snapshot is read back only when the
-/// writer reaches it:
+/// [`burn_pack::Tensor`] is what [`ModuleSnapshot::collect`] returns, and what
+/// [`ModuleSnapshot::apply`] takes once converted into a [`StoreTensor`]. A crate
+/// holding some can drive a [`burn_pack::Writer`] itself instead of going through
+/// [`BurnpackStore`], which is what you want when the tensors did not come from a
+/// [`Module`](burn_core::module::Module) (weights read out of an ONNX file during codegen,
+/// say). Nothing is materialized by collecting; each tensor is read back only when the writer
+/// reaches it:
 ///
 /// ```
 /// use burn_store::burn_pack::{Bytes, Error, Tensor, Writer};
-/// use burn_store::TensorSnapshot;
 ///
-/// fn pack(snapshots: Vec<TensorSnapshot>) -> Result<Bytes, Error> {
-///     Writer::new(snapshots.into_iter().map(Tensor::from).collect()).into_bytes()
+/// fn pack(tensors: Vec<Tensor>) -> Result<Bytes, Error> {
+///     Writer::new(tensors).into_bytes()
 /// }
 /// ```
 ///
@@ -145,9 +156,6 @@ pub use burnpack::BurnpackStore;
 /// model: it streams to disk instead of building the container in memory. This example uses
 /// [`into_bytes`](burn_pack::Writer::into_bytes) so it compiles in no-std builds too.
 ///
-/// Reach for this rather than depending on `burn-pack` directly. The conversion only applies
-/// for the exact `burn-pack` version burn-store was built against, and a separate dependency
-/// that resolves to a different one fails with a confusing "the trait `From<TensorSnapshot>`
-/// is not implemented" rather than a version conflict.
-#[cfg(feature = "burnpack")]
+/// Reach for this rather than depending on `burn-pack` directly, so the version always matches
+/// the one burn-store was built against.
 pub use burn_pack;

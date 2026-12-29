@@ -7,11 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_has_atomic = "64"))]
 use portable_atomic::{AtomicU64, Ordering};
 
-#[cfg(target_has_atomic = "ptr")]
-use alloc::sync::Arc;
-
-#[cfg(not(target_has_atomic = "ptr"))]
-use portable_atomic_util::Arc;
+use burn_std::sync::Arc;
 
 use crate::checkpoint::retro_forward::RetroForward;
 use crate::runtime::AutodiffClientImpl;
@@ -52,9 +48,44 @@ pub type NodeRef = Arc<Node>;
 #[derive(new, Debug, Clone, PartialEq, Eq)]
 pub struct Parent {
     pub id: NodeId,
+    /// Leaves remain valid gradient endpoints after their no-op root step is consumed.
+    pub is_leaf: bool,
 }
 
 impl Node {
+    /// A node one deeper than the deepest of `parent_nodes`, with the tracked ones as parents.
+    pub fn from_parents(
+        parent_nodes: &[NodeRef],
+        requirement: Requirement,
+        properties: ComputingProperty,
+    ) -> Self {
+        let order = parent_nodes
+            .iter()
+            .map(|node| node.order)
+            .reduce(usize::max)
+            .unwrap_or(0)
+            + 1;
+
+        let client = parent_nodes
+            .first()
+            .map(|node| node.client.clone())
+            .unwrap_or_else(AutodiffClientImpl::new);
+
+        Self::new(
+            parent_nodes
+                .iter()
+                .filter_map(|node| node.clone_if_require_grad())
+                .map(|node| Parent::new(node.id, node.order == 0))
+                .collect(),
+            order,
+            NodeId::new(),
+            requirement,
+            properties,
+            client,
+            None,
+        )
+    }
+
     /// Returns the [node](Node) only if gradients are required.
     pub fn clone_if_require_grad(self: &Arc<Self>) -> Option<NodeRef> {
         match self.requirement.is_none() {
