@@ -53,14 +53,14 @@ fn scaled_softmax_impl<const FMA: bool>(row: &mut [f32], scale: f32) {
     const LANES: usize = 16;
     let mut maxs = [f32::NEG_INFINITY; LANES];
     let mut max = f32::NEG_INFINITY;
-    let mut chunks = row.chunks_exact_mut(LANES);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = row.as_chunks_mut::<LANES>();
+    for chunk in chunks {
         for (m, x) in maxs.iter_mut().zip(chunk) {
             *x *= scale;
             *m = if *x > *m { *x } else { *m };
         }
     }
-    for x in chunks.into_remainder() {
+    for x in remainder {
         *x *= scale;
         max = if *x > max { *x } else { max };
     }
@@ -75,8 +75,8 @@ fn scaled_softmax_impl<const FMA: bool>(row: &mut [f32], scale: f32) {
         *x = exp_f32::<FMA>(*x - max);
     }
     let mut sums = [0f32; LANES];
-    let chunks = row.chunks_exact(LANES);
-    let mut sum = chunks.remainder().iter().sum::<f32>();
+    let (chunks, remainder) = row.as_chunks::<LANES>();
+    let mut sum = remainder.iter().sum::<f32>();
     for chunk in chunks {
         for (s, &y) in sums.iter_mut().zip(chunk) {
             *s += y;

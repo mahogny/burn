@@ -1140,6 +1140,7 @@ dependencies = [
  "burn-cubecl",
  "burn-fusion",
  "cubecl",
+ "llvm-sys",
 ]
 
 [[package]]
